@@ -89,6 +89,26 @@ CREATE INDEX IF NOT EXISTS idx_job_runs_job_time ON job_runs(job_id, ran_at DESC
 CREATE INDEX IF NOT EXISTS idx_job_runs_notified ON job_runs(notified, priority, ran_at DESC);
 `,
 	},
+	{
+		version: 2,
+		name:    "attachments_cache",
+		sql: `
+-- 5. 添付ファイル短期キャッシュ（TTL・件数上限で自動掃除）
+CREATE TABLE IF NOT EXISTS attachments (
+    id           TEXT PRIMARY KEY,
+    source       TEXT NOT NULL,
+    filename     TEXT NOT NULL,
+    content_type TEXT NOT NULL,
+    size_bytes   INTEGER NOT NULL,
+    sha256       TEXT NOT NULL,
+    local_path   TEXT NOT NULL,
+    created_at   DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    expires_at   DATETIME NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_attachments_expires ON attachments(expires_at);
+CREATE INDEX IF NOT EXISTS idx_attachments_created ON attachments(created_at DESC);
+`,
+	},
 }
 
 // Open opens (or creates) the SQLite database at path, applies required PRAGMAs,

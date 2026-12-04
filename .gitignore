@@ -5,6 +5,7 @@
 /data/core.db-wal
 /data/core.db-shm
 /data/job_secrets.env
+/data/attachments/
 /uv-cache/
 /jobs/
 

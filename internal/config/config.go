@@ -14,14 +14,15 @@ import (
 
 // Config holds non-secret Core configuration loaded from config.yaml.
 type Config struct {
-	Timezone   string           `yaml:"timezone"`
-	Paths      PathsConfig      `yaml:"paths"`
-	LLM        LLMConfig        `yaml:"llm"`
-	Bot        BotConfig        `yaml:"bot"`
-	Dispatcher DispatcherConfig `yaml:"dispatcher"`
-	Discord    DiscordConfig    `yaml:"discord"`
-	Webhook    WebhookConfig    `yaml:"webhook"`
-	Runner     RunnerConfig     `yaml:"runner"`
+	Timezone    string            `yaml:"timezone"`
+	Paths       PathsConfig       `yaml:"paths"`
+	LLM         LLMConfig         `yaml:"llm"`
+	Bot         BotConfig         `yaml:"bot"`
+	Dispatcher  DispatcherConfig  `yaml:"dispatcher"`
+	Discord     DiscordConfig     `yaml:"discord"`
+	Webhook     WebhookConfig     `yaml:"webhook"`
+	Runner      RunnerConfig      `yaml:"runner"`
+	Attachments AttachmentsConfig `yaml:"attachments"`
 }
 
 type PathsConfig struct {
@@ -107,6 +108,15 @@ type RunnerConfig struct {
 	MaxEventDepth         int `yaml:"max_event_depth"`
 }
 
+type AttachmentsConfig struct {
+	Dir              string `yaml:"dir"`
+	MaxFileSizeBytes int64  `yaml:"max_file_size_bytes"`
+	MaxPerMessage    int    `yaml:"max_per_message"`
+	TTLHours         int    `yaml:"ttl_hours"`
+	MaxCachedFiles   int    `yaml:"max_cached_files"`
+	ReadMaxChars     int    `yaml:"read_max_chars"`
+}
+
 // CoreSecrets holds secrets exclusively for the Core process.
 // These are loaded from process environment variables and never passed to jobs.
 type CoreSecrets struct {
@@ -160,6 +170,13 @@ func Default() *Config {
 			MinNextRunSeconds:     60,
 			FallbackRetryMinutes:  60,
 			MaxEventDepth:         3,
+		},
+		Attachments: AttachmentsConfig{
+			MaxFileSizeBytes: 25 << 20, // 25MB
+			MaxPerMessage:    5,
+			TTLHours:         24,
+			MaxCachedFiles:   20,
+			ReadMaxChars:     8000,
 		},
 	}
 }
@@ -251,6 +268,21 @@ func (c *Config) Validate() error {
 	if c.Bot.HistoryMaxAgeHours <= 0 {
 		return errors.New("bot.history_max_age_hours must be positive")
 	}
+	if c.Attachments.MaxFileSizeBytes <= 0 {
+		return errors.New("attachments.max_file_size_bytes must be positive")
+	}
+	if c.Attachments.MaxPerMessage <= 0 {
+		return errors.New("attachments.max_per_message must be positive")
+	}
+	if c.Attachments.TTLHours <= 0 {
+		return errors.New("attachments.ttl_hours must be positive")
+	}
+	if c.Attachments.MaxCachedFiles <= 0 {
+		return errors.New("attachments.max_cached_files must be positive")
+	}
+	if c.Attachments.ReadMaxChars <= 0 {
+		return errors.New("attachments.read_max_chars must be positive")
+	}
 	return nil
 }
 
@@ -259,9 +291,18 @@ func (c *Config) CoreDBPath() string {
 	return filepath.Join(c.Paths.DataDir, "core.db")
 }
 
-// EnsureDirs creates runtime directories (data_dir, jobs_dir, uv_cache_dir) if missing.
+// AttachmentsDir returns the configured attachment cache directory,
+// defaulting to <data_dir>/attachments.
+func (c *Config) AttachmentsDir() string {
+	if strings.TrimSpace(c.Attachments.Dir) != "" {
+		return c.Attachments.Dir
+	}
+	return filepath.Join(c.Paths.DataDir, "attachments")
+}
+
+// EnsureDirs creates runtime directories (data_dir, jobs_dir, uv_cache_dir, attachments_dir) if missing.
 func (c *Config) EnsureDirs() error {
-	for _, dir := range []string{c.Paths.DataDir, c.Paths.JobsDir, c.Paths.UVCacheDir} {
+	for _, dir := range []string{c.Paths.DataDir, c.Paths.JobsDir, c.Paths.UVCacheDir, c.AttachmentsDir()} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return fmt.Errorf("create dir %q: %w", dir, err)
 		}

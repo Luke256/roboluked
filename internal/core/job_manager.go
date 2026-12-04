@@ -36,9 +36,12 @@ type draftHashes struct {
 // DraftChangeSummary captures non-sensitive metadata describing what a draft approval
 // will create or modify when promoted to production.
 type DraftChangeSummary struct {
-	Action       string   `json:"action"` // "create" or "update"
-	ChangedFiles []string `json:"changed_files"`
-	Changes      []string `json:"changes,omitempty"`
+	Action          string   `json:"action"` // "create" or "update"
+	ChangedFiles    []string `json:"changed_files"`
+	Changes         []string `json:"changes,omitempty"`
+	AttachmentIDs   []string `json:"attachment_ids,omitempty"`
+	ScriptPreview   string   `json:"script_preview,omitempty"`
+	ScriptTruncated bool     `json:"script_truncated,omitempty"`
 }
 
 // JobManager manages job metadata files (meta.json), drafts (*.draft.*),
@@ -157,12 +160,17 @@ func (jm *JobManager) SaveJob(meta JobMeta) (JobMeta, error) {
 		return JobMeta{}, err
 	}
 	meta.EnvKeys = envKeys
+	attIDs, err := ValidateAttachmentIDs(meta.AttachmentIDs)
+	if err != nil {
+		return JobMeta{}, err
+	}
+	meta.AttachmentIDs = attIDs
 	now := jm.now().In(jm.loc)
 	normalized, err := NormalizeTriggers(meta.Triggers, now, jm.loc)
 	if err != nil {
 		return JobMeta{}, err
 	}
-	meta.Triggers = normalized
+	meta.Triggers = ResolveOnApproveTriggers(normalized, now, jm.loc)
 	if meta.Status == "" {
 		meta.Status = JobStatusDraft
 	}
@@ -218,6 +226,11 @@ func (jm *JobManager) SaveDraft(jobID string, meta *JobMeta, script *string) err
 			return err
 		}
 		m.EnvKeys = envKeys
+		attIDs, err := ValidateAttachmentIDs(m.AttachmentIDs)
+		if err != nil {
+			return err
+		}
+		m.AttachmentIDs = attIDs
 		now := jm.now().In(jm.loc)
 		normalized, err := NormalizeTriggers(m.Triggers, now, jm.loc)
 		if err != nil {
@@ -379,6 +392,13 @@ func (jm *JobManager) SaveDraftPatch(jobID string, metaPatch map[string]any, scr
 				}
 				base.EnvKeys = v
 				changedFields = append(changedFields, key)
+			case "attachment_ids":
+				var v []string
+				if err := decodePatchField(key, rawVal, &v); err != nil {
+					return JobMeta{}, nil, err
+				}
+				base.AttachmentIDs = v
+				changedFields = append(changedFields, key)
 			case "timeout_seconds":
 				var v int
 				if err := decodePatchField(key, rawVal, &v); err != nil {
@@ -415,6 +435,11 @@ func (jm *JobManager) SaveDraftPatch(jobID string, metaPatch map[string]any, scr
 			return JobMeta{}, nil, err
 		}
 		base.EnvKeys = envKeys
+		attIDs, err := ValidateAttachmentIDs(base.AttachmentIDs)
+		if err != nil {
+			return JobMeta{}, nil, err
+		}
+		base.AttachmentIDs = attIDs
 
 		normalized, err := NormalizeTriggers(base.Triggers, now, jm.loc)
 		if err != nil {
@@ -510,7 +535,7 @@ func (jm *JobManager) CreateApprovalRequest(ctx context.Context, jobID, summary,
 	if err != nil {
 		return db.Approval{}, err
 	}
-	changeSummary := buildDraftChangeSummary(dir, hashes.MetaSHA256 != "", hashes.ScriptSHA256 != "")
+	changeSummary := jm.buildDraftChangeSummary(ctx, dir, hashes.MetaSHA256 != "", hashes.ScriptSHA256 != "")
 
 	enrichedPayload, err := embedApprovalMetadata(payloadJSON, hashes, changeSummary)
 	if err != nil {
@@ -606,12 +631,17 @@ func (jm *JobManager) PromoteDraft(ctx context.Context, requestID, resolvedBy st
 			return JobMeta{}, fmt.Errorf("validate draft env_keys: %w", err)
 		}
 		draftMeta.EnvKeys = envKeys
+		attIDs, err := ValidateAttachmentIDs(draftMeta.AttachmentIDs)
+		if err != nil {
+			return JobMeta{}, fmt.Errorf("validate draft attachment_ids: %w", err)
+		}
+		draftMeta.AttachmentIDs = attIDs
 		normalized, err := NormalizeTriggers(draftMeta.Triggers, now, jm.loc)
 		if err != nil {
 			return JobMeta{}, fmt.Errorf("normalize draft triggers: %w", err)
 		}
 		draftMeta.ID = approval.JobID
-		draftMeta.Triggers = normalized
+		draftMeta.Triggers = ResolveOnApproveTriggers(normalized, now, jm.loc)
 		if draftMeta.Status == "" || draftMeta.Status == JobStatusDraft {
 			draftMeta.Status = JobStatusActive
 		}
@@ -1081,7 +1111,7 @@ func ExtractDraftChangeSummary(payloadJSON string) *DraftChangeSummary {
 	return wrapper.ChangeSummary
 }
 
-func buildDraftChangeSummary(dir string, hasMetaDraft, hasScriptDraft bool) DraftChangeSummary {
+func (jm *JobManager) buildDraftChangeSummary(ctx context.Context, dir string, hasMetaDraft, hasScriptDraft bool) DraftChangeSummary {
 	metaProdPath := filepath.Join(dir, "meta.json")
 	metaDraftPath := filepath.Join(dir, "meta.draft.json")
 	scriptProdPath := filepath.Join(dir, "script.py")
@@ -1103,14 +1133,23 @@ func buildDraftChangeSummary(dir string, hasMetaDraft, hasScriptDraft bool) Draf
 		summary.ChangedFiles = append(summary.ChangedFiles, "script.py")
 	}
 
+	var effectiveAttachmentIDs []string
+	if isUpdate {
+		effectiveAttachmentIDs = prodMeta.AttachmentIDs
+	}
+
 	if hasMetaDraft {
 		if draftMeta, err := LoadJobMeta(metaDraftPath); err == nil {
+			effectiveAttachmentIDs = draftMeta.AttachmentIDs
 			if !isUpdate {
 				if tr := FormatTriggersSummary(draftMeta.Triggers); tr != "" {
 					summary.Changes = append(summary.Changes, "triggers: "+tr)
 				}
 				if len(draftMeta.EnvKeys) > 0 {
 					summary.Changes = append(summary.Changes, "env_keys: "+strings.Join(draftMeta.EnvKeys, ", "))
+				}
+				if len(draftMeta.AttachmentIDs) > 0 {
+					summary.Changes = append(summary.Changes, "attachments: "+jm.formatAttachmentLabels(ctx, draftMeta.AttachmentIDs))
 				}
 				if draftMeta.UseDB {
 					summary.Changes = append(summary.Changes, "use_db: true")
@@ -1133,6 +1172,11 @@ func buildDraftChangeSummary(dir string, hasMetaDraft, hasScriptDraft bool) Draf
 				if !equalStringSlices(prodMeta.EnvKeys, draftMeta.EnvKeys) {
 					summary.Changes = append(summary.Changes, fmt.Sprintf("env_keys: [%s] -> [%s]", strings.Join(prodMeta.EnvKeys, ", "), strings.Join(draftMeta.EnvKeys, ", ")))
 				}
+				if !equalStringSlices(prodMeta.AttachmentIDs, draftMeta.AttachmentIDs) {
+					summary.Changes = append(summary.Changes, fmt.Sprintf("attachments: [%s] -> [%s]",
+						jm.formatAttachmentLabels(ctx, prodMeta.AttachmentIDs),
+						jm.formatAttachmentLabels(ctx, draftMeta.AttachmentIDs)))
+				}
 				if prodMeta.UseDB != draftMeta.UseDB {
 					summary.Changes = append(summary.Changes, fmt.Sprintf("use_db: %t -> %t", prodMeta.UseDB, draftMeta.UseDB))
 				}
@@ -1149,6 +1193,11 @@ func buildDraftChangeSummary(dir string, hasMetaDraft, hasScriptDraft bool) Draf
 		}
 	}
 
+	if len(effectiveAttachmentIDs) > 0 {
+		summary.AttachmentIDs = append([]string(nil), effectiveAttachmentIDs...)
+	}
+
+	var previewSourcePath string
 	if hasScriptDraft {
 		newLines := countFileLines(scriptDraftPath)
 		if fileExists(scriptProdPath) {
@@ -1157,9 +1206,60 @@ func buildDraftChangeSummary(dir string, hasMetaDraft, hasScriptDraft bool) Draf
 		} else {
 			summary.Changes = append(summary.Changes, fmt.Sprintf("script.py を新規作成 (%d行)", newLines))
 		}
+		previewSourcePath = scriptDraftPath
+	} else if len(effectiveAttachmentIDs) > 0 && fileExists(scriptProdPath) {
+		previewSourcePath = scriptProdPath
+	}
+
+	if previewSourcePath != "" {
+		if preview, truncated := jm.readRedactedScriptPreview(previewSourcePath, 1500); preview != "" {
+			summary.ScriptPreview = preview
+			summary.ScriptTruncated = truncated
+		}
 	}
 
 	return summary
+}
+
+func (jm *JobManager) formatAttachmentLabels(ctx context.Context, ids []string) string {
+	if len(ids) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(ids))
+	for _, id := range ids {
+		label := id
+		if jm.db != nil {
+			if rec, err := jm.db.GetAttachment(ctx, id); err == nil && strings.TrimSpace(rec.Filename) != "" {
+				label = fmt.Sprintf("%s (%s)", id, rec.Filename)
+			}
+		}
+		parts = append(parts, label)
+	}
+	return strings.Join(parts, ", ")
+}
+
+func (jm *JobManager) readRedactedScriptPreview(path string, maxRunes int) (string, bool) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", false
+	}
+	text := strings.TrimSpace(string(raw))
+	if text == "" {
+		return "", false
+	}
+	if jm.cfg != nil {
+		secretVals := loadSecretValuesForRedaction(jm.cfg.Paths.JobSecretsFile)
+		for _, sec := range secretVals {
+			if strings.Contains(text, sec) {
+				text = strings.ReplaceAll(text, sec, redactedPlaceholder)
+			}
+		}
+	}
+	runes := []rune(text)
+	if maxRunes > 0 && len(runes) > maxRunes {
+		return string(runes[:maxRunes]), true
+	}
+	return text, false
 }
 
 // FormatTriggersSummary renders a concise human-readable description of a job's triggers.
@@ -1173,7 +1273,9 @@ func FormatTriggersSummary(triggers []Trigger) string {
 		case "schedule":
 			parts = append(parts, fmt.Sprintf("schedule(%s)", tr.Expr))
 		case "once":
-			if tr.At != "" {
+			if tr.OnApprove {
+				parts = append(parts, "once(on_approve)")
+			} else if tr.At != "" {
 				parts = append(parts, fmt.Sprintf("once(%s)", tr.At))
 			} else {
 				parts = append(parts, fmt.Sprintf("once(after %s)", tr.After))

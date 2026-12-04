@@ -52,3 +52,10 @@ runner:
   min_next_run_seconds: 60      # next_run の最短間隔下限（秒）
   fallback_retry_minutes: 60    # 自己スケジュール型ジョブ異常終了時の再予約間隔（分）
   max_event_depth: 3            # emit_events の連鎖ループ防止
+
+attachments:
+  max_file_size_bytes: 26214400 # 1ファイル上限 (25MB)
+  max_per_message: 5            # 1メッセージあたりの最大添付数
+  ttl_hours: 24                 # 短期キャッシュ保持時間
+  max_cached_files: 20          # 短期キャッシュ最大保持件数
+  read_max_chars: 8000          # read_attachment の最大読み取り文字数

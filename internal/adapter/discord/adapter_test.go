@@ -2,8 +2,11 @@ package discord
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -856,5 +859,142 @@ func TestDiscordAlwaysRespondChannelAndCommandBypass(t *testing.T) {
 		if strings.HasPrefix(m.Content, "/") || m.Content == "他人からの投稿" {
 			t.Errorf("unexpected message recorded in timeline: %+v", m)
 		}
+	}
+}
+
+func TestDiscordAttachmentIngestionAndEmptyBodyHandling(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/memo.txt":
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			_, _ = w.Write([]byte("hello from discord attachment"))
+		case "/big.bin":
+			_, _ = w.Write(make([]byte, 512))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	mock := &mockLLM{
+		responses: []llm.GenerateResponse{
+			{Text: `{"action":"reply","text":"ファイル受け取ったよ"}`},
+			{Text: `{"action":"reply","text":"添付のみのメッセージも見たよ"}`},
+		},
+	}
+	adapter, sess, eng := setupDiscordTest(t, mock)
+	adapter.cfg.Discord.AlwaysRespondChannelIDs = []string{"ch-auto-333"}
+	adapter.cfg.Attachments.MaxFileSizeBytes = 100
+	adapter.httpClient = srv.Client()
+	adapter.allowAnyAttachmentHost = true
+
+	// 1. Mention with one valid attachment and one oversized attachment.
+	adapter.handleMessageCreate(&discordgo.Message{
+		ID:        "m-att-1",
+		ChannelID: "ch-default-111",
+		Author:    &discordgo.User{ID: "owner-1"},
+		Mentions:  []*discordgo.User{{ID: "bot-999"}},
+		Content:   "<@bot-999> これ見て",
+		Attachments: []*discordgo.MessageAttachment{
+			{ID: "1", Filename: "memo.txt", ContentType: "text/plain", Size: 29, URL: srv.URL + "/memo.txt"},
+			{ID: "2", Filename: "big.bin", ContentType: "application/octet-stream", Size: 512, URL: srv.URL + "/big.bin"},
+		},
+	})
+
+	active, err := eng.Attachments().ListActive(ctx)
+	if err != nil {
+		t.Fatalf("ListActive: %v", err)
+	}
+	if len(active) != 1 || active[0].Filename != "memo.txt" {
+		t.Fatalf("expected 1 cached attachment memo.txt, got %+v", active)
+	}
+
+	// Verify messages table stores metadata only (not raw file body) and skip status for oversized file.
+	msgs, err := eng.DB().ListRecentMessages(ctx, db.DefaultSessionID, 10, nil)
+	if err != nil {
+		t.Fatalf("ListRecentMessages: %v", err)
+	}
+	foundMeta := false
+	for _, m := range msgs {
+		if m.Role == "user" && strings.Contains(m.Content, active[0].ID) && strings.Contains(m.Content, "サイズ上限超過") {
+			foundMeta = true
+			if strings.Contains(m.Content, "hello from discord attachment") {
+				t.Fatalf("raw attachment body must NOT be inlined into messages table: %q", m.Content)
+			}
+		}
+	}
+	if !foundMeta {
+		t.Fatalf("expected attachment metadata and skip reason in messages table, got %+v", msgs)
+	}
+
+	// 2. Empty-body message with attachment only in always-respond channel triggers Agent.
+	adapter.handleMessageCreate(&discordgo.Message{
+		ID:        "m-att-2",
+		ChannelID: "ch-auto-333",
+		Author:    &discordgo.User{ID: "owner-1"},
+		Content:   "",
+		Attachments: []*discordgo.MessageAttachment{
+			{ID: "3", Filename: "memo.txt", ContentType: "text/plain", Size: 29, URL: srv.URL + "/memo.txt"},
+		},
+	})
+	if len(sess.sent) != 2 || sess.sent[1].content != "添付のみのメッセージも見たよ" {
+		t.Fatalf("expected reply to empty-body attachment message, got %+v", sess.sent)
+	}
+
+	// 3. Production host allowlist rejects non-Discord domains.
+	adapter.allowAnyAttachmentHost = false
+	if adapter.isAllowedAttachmentURL("https://evil.example.com/file.db") {
+		t.Fatalf("expected non-Discord host to be rejected")
+	}
+	if !adapter.isAllowedAttachmentURL("https://cdn.discordapp.com/attachments/1/2/sample.db") {
+		t.Fatalf("expected cdn.discordapp.com to be allowed")
+	}
+}
+
+func TestApprovalMessageIncludesScriptPreviewWithinDiscordLimit(t *testing.T) {
+	// 1. Short script with triple backticks inside is safely escaped and closed.
+	shortPayload, _ := json.Marshal(map[string]any{
+		"change_summary": core.DraftChangeSummary{
+			Action:        "create",
+			ChangedFiles:  []string{"meta.json", "script.py"},
+			Changes:       []string{"attachments: att_1234 (sample.db)", "script.py を新規作成 (3行)"},
+			ScriptPreview: "print('hello')\n# ```tricky```",
+		},
+	})
+	msg := formatApprovalMessage(core.ApprovalPrompt{
+		RequestID: "apr_short",
+		JobID:     "inspect_db",
+		Summary:   "SQLite確認",
+		Payload:   string(shortPayload),
+	})
+	if !strings.Contains(msg, "```python\n") || !strings.HasSuffix(msg, "\n```") {
+		t.Fatalf("expected properly fenced python code block, got:\n%s", msg)
+	}
+	if strings.Contains(msg, "```tricky") {
+		t.Fatalf("triple backticks inside script were not escaped:\n%s", msg)
+	}
+
+	// 2. Long script is cleanly truncated within 2000 runes with intact closing fence.
+	longScript := strings.Repeat("print('line of python code for testing')\n", 100)
+	longPayload, _ := json.Marshal(map[string]any{
+		"change_summary": core.DraftChangeSummary{
+			Action:        "create",
+			ChangedFiles:  []string{"script.py"},
+			Changes:       []string{"script.py を新規作成 (100行)"},
+			ScriptPreview: longScript,
+		},
+	})
+	longMsg := formatApprovalMessage(core.ApprovalPrompt{
+		RequestID: "apr_long",
+		JobID:     "inspect_big",
+		Summary:   "長いスクリプトのプレビューテスト",
+		Payload:   string(longPayload),
+	})
+	if runeLen := len([]rune(longMsg)); runeLen > discordMaxMsgRunes {
+		t.Fatalf("formatted approval message exceeded %d runes: got %d", discordMaxMsgRunes, runeLen)
+	}
+	if !strings.HasSuffix(longMsg, "\n# ... (省略)\n```") {
+		t.Fatalf("expected clean truncation note and closing fence, got tail: %q", longMsg[len(longMsg)-40:])
 	}
 }

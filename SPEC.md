@@ -28,8 +28,9 @@ Raspberry Pi 4 上で常駐し、日常の定点観測・情報収集・気配�
 ./
 ├── data/
 │   ├── config.yaml           # Core設定ファイル（シークレット以外の設定）
-│   ├── core.db               # Core専用SQLite（会話ログ・記憶・承認・実行履歴）
-│   └── job_secrets.env       # ジョブに貸し出してよい外部APIキー群（Core用とは分離）
+│   ├── core.db               # Core専用SQLite（会話ログ・記憶・承認・実行履歴・添付キャッシュ）
+│   ├── job_secrets.env       # ジョブに貸し出してよい外部APIキー群（Core用とは分離）
+│   └── attachments/          # 受信添付ファイルの短期キャッシュ（TTL・件数上限で自動掃除）
 ├── uv-cache/                 # uvのパッケージキャッシュ（SSD永続化）
 └── jobs/
     └── <job_id>/
@@ -118,6 +119,13 @@ runner:
   min_next_run_seconds: 60      # next_run の最短間隔下限
   fallback_retry_minutes: 60    # 自己スケジュール型ジョブ異常終了時の再予約間隔
   max_event_depth: 3            # emit_events の連鎖ループ防止
+
+attachments:
+  max_file_size_bytes: 26214400 # 1ファイル上限 (25MB)
+  max_per_message: 5            # 1メッセージあたりの最大添付数
+  ttl_hours: 24                 # 短期キャッシュ保持時間
+  max_cached_files: 20          # 短期キャッシュ最大保持件数
+  read_max_chars: 8000          # read_attachment 1回あたりの最大読み取り文字数
 ```
 
 ---
@@ -162,8 +170,9 @@ runner:
 
 ### トリガー仕様（`triggers` 配列）
 * **`schedule`**: `expr` に cron 式（`"0 7 * * *"`）またはインターバル（`"@every 30m"`）を指定。
-* **`once`**: 登録時は `after`（例：`"30m"`）または `at`（ISO8601）を受け付け、保存時に必ず絶対時刻 `at` へ変換して記録する。実行後は `archived` へ遷移。
+* **`once`**: 登録時は `after`（例：`"30m"`）、`at`（ISO8601）、または `on_approve: true`（承認直後に即時実行）を受け付け、本番昇格時に必ず絶対時刻 `at` へ変換して記録する。実行後は `archived` へ遷移。
   * **再起動時の期限切れ `once`:** 予定時刻を過ぎていた場合、遅延1時間以内なら即実行、それ以上なら遅延通知のみ出して `archived`。
+* **`attachment_ids`（任意）**: ジョブが参照を要求するキャッシュ済み添付ファイル ID 配列。`dry_run` では実ファイルを渡さず、承認後の本番実行時のみ `runTmpDir/attachments/` へ読み取り専用コピーを配置して `context.attachments` で渡す。
 * **`event`**: `name`（例：`"home.arrived"`）を指定。Webhook または他ジョブの `emit_events` で発火。
 
 ### ドラフト昇格（承認時）
@@ -247,6 +256,14 @@ type Reply struct {
 * `request_approval`: 人間へ承認リクエストを送信（`approvals` 登録＋フロント通知）
 * `save_memory` / `delete_memory`: `memories` テーブルへの長期記憶（`preference` / `fact`）の読み書き
 * `fetch_url`: 読み取り専用の Web ページ取得（ニュース深掘り用）
+* `list_attachments`: 短期キャッシュ中の有効な添付ファイル一覧（メタ情報のみ）を取得
+* `read_attachment`: テキスト系添付ファイルの読み取り専用・部分取得（`offset` / `max_chars` 上限あり、バイナリは自動判定して拒否）
+
+### 添付ファイルの取り扱いと承認プレビュー
+* **短期キャッシュ:** Discord 添付ファイルは受信時に即時ダウンロードして `data/attachments/` に保存し、会話履歴やプロンプトにはメタ情報（ID・ファイル名・サイズ・種別）のみ記録する（本文は自動展開しない）。
+* **テキスト系:** `read_attachment` で必要な文字数だけ安全に読み取る。
+* **バイナリ・特殊形式（SQLite / PDF / Excel 等）や大型ファイル集計:** Agent が `attachment_ids` と `triggers: [{"type":"once","on_approve":true}]` を指定した一度限りの解析ジョブを作成し、`request_approval` で人間の承認を求める。
+* **承認カード（Discord）:** 変更概要・参照する添付ファイルに加え、実行されるスクリプト本文（2000文字制限内でコードブロック表示）を提示し、承認後にのみ実ファイルコピーを渡して実行・`mode: "agent"` で結果をフィードバック後、自動 `archived` とする。
 
 ### 通知制御（`Dispatcher`）
 * `priority: "urgent"` は常時即座に送信。
@@ -315,6 +332,21 @@ CREATE TABLE IF NOT EXISTS job_runs (
 );
 CREATE INDEX IF NOT EXISTS idx_job_runs_job_time ON job_runs(job_id, ran_at DESC);
 CREATE INDEX IF NOT EXISTS idx_job_runs_notified ON job_runs(notified, priority, ran_at DESC);
+
+-- 5. 添付ファイル短期キャッシュ（TTL・件数上限で自動掃除）
+CREATE TABLE IF NOT EXISTS attachments (
+    id           TEXT PRIMARY KEY,
+    source       TEXT NOT NULL,
+    filename     TEXT NOT NULL,
+    content_type TEXT NOT NULL,
+    size_bytes   INTEGER NOT NULL,
+    sha256       TEXT NOT NULL,
+    local_path   TEXT NOT NULL,
+    created_at   DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    expires_at   DATETIME NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_attachments_expires ON attachments(expires_at);
+CREATE INDEX IF NOT EXISTS idx_attachments_created ON attachments(created_at DESC);
 ```
 
 ---

@@ -14,6 +14,7 @@ import (
 type IncomingMessage struct {
 	Source        string // "discord", "web", etc.
 	Content       string
+	Attachments   []IncomingAttachment
 	Addressed     bool // true if explicitly mentioned or matched bot.names
 	AlwaysRespond bool // true in channels where unaddressed messages are still evaluated by Agent
 }
@@ -176,13 +177,27 @@ func (e *Engine) HandleIncomingMessage(ctx context.Context, msg IncomingMessage)
 		return Reply{Action: ReplyActionSilent}, nil
 	}
 
+	userText := strings.TrimSpace(msg.Content)
+	attSummary := FormatIncomingAttachments(msg.Attachments)
+	fullContent := userText
+	if attSummary != "" {
+		if fullContent == "" {
+			fullContent = attSummary
+		} else {
+			fullContent = fullContent + "\n\n" + attSummary
+		}
+	}
+	if fullContent == "" {
+		return Reply{Action: ReplyActionSilent}, nil
+	}
+
 	var savedID int64
 	if e.db != nil {
 		id, err := e.db.InsertMessage(ctx, db.Message{
 			SessionID: db.DefaultSessionID,
 			Role:      "user",
 			Source:    source,
-			Content:   msg.Content,
+			Content:   fullContent,
 			CreatedAt: e.now().UTC(),
 		})
 		if err != nil {
@@ -191,7 +206,7 @@ func (e *Engine) HandleIncomingMessage(ctx context.Context, msg IncomingMessage)
 		savedID = id
 	}
 
-	addressed := msg.Addressed || MatchesBotName(msg.Content, e.cfg.Bot.Names)
+	addressed := msg.Addressed || MatchesBotName(userText, e.cfg.Bot.Names)
 	if !addressed && !msg.AlwaysRespond {
 		return Reply{Action: ReplyActionSilent}, nil
 	}
@@ -206,9 +221,9 @@ func (e *Engine) HandleIncomingMessage(ctx context.Context, msg IncomingMessage)
 		err   error
 	)
 	if addressed {
-		reply, err = agent.RunChat(ctx, msg.Content, savedID)
+		reply, err = agent.RunChat(ctx, fullContent, savedID)
 	} else {
-		reply, err = agent.RunAmbientChat(ctx, msg.Content, savedID)
+		reply, err = agent.RunAmbientChat(ctx, fullContent, savedID)
 	}
 	if err != nil {
 		return Reply{}, err

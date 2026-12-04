@@ -126,8 +126,8 @@ func NewStandardToolRegistry(eng *Engine, httpClient *http.Client, fetchMaxChars
 			"type": "object",
 			"properties": map[string]any{
 				"job_id":       map[string]any{"type": "string", "description": "Job ID (safe directory name)"},
-				"meta":         map[string]any{"type": "object", "description": "Optional meta.draft.json object or partial patch (name, description, status, triggers [{type:'once'|'schedule'|'event', after, at, expr, name}], args, use_db, env_keys, timeout_seconds, max_consecutive_failures)"},
-				"script":       map[string]any{"type": "string", "description": "Optional PEP 723 Python script for script.draft.py (stdout must print a single JSON object; include notify:true to send notifications)"},
+				"meta":         map[string]any{"type": "object", "description": "Optional meta.draft.json object or partial patch (name, description, status, triggers [{type:'once'|'schedule'|'event', after, at, on_approve, expr, name}], args, use_db, env_keys, attachment_ids, timeout_seconds, max_consecutive_failures)"},
+				"script":       map[string]any{"type": "string", "description": "Optional PEP 723 Python script for script.draft.py. Reads JSON input from sys.stdin ({args, context:{trigger, dry_run, attachments}}) — NOT env vars; stdout must print a single JSON object (include notify:true to send notifications)."},
 				"replace_meta": map[string]any{"type": "boolean", "description": "If true, replace meta.draft.json instead of merging into existing job metadata (default false)"},
 			},
 			"required": []string{"job_id"},
@@ -196,6 +196,9 @@ func NewStandardToolRegistry(eng *Engine, httpClient *http.Client, fetchMaxChars
 		summary := stringArg(args, "summary")
 		if summary == "" {
 			return nil, errors.New("summary must not be empty")
+		}
+		if err := validateSavedDraftBeforeApproval(eng, jobID); err != nil {
+			return nil, err
 		}
 		approval, err := eng.RequestApproval(ctx, jobID, summary, "{}")
 		if err != nil {
@@ -311,6 +314,81 @@ func NewStandardToolRegistry(eng *Engine, httpClient *http.Client, fetchMaxChars
 		}, nil
 	})
 
+	// 10. list_attachments
+	reg.Register(llm.ToolDef{
+		Name:        "list_attachments",
+		Description: "List currently cached non-expired uploaded file attachments (metadata only, newest first).",
+		Parameters: map[string]any{
+			"type":       "object",
+			"properties": map[string]any{},
+		},
+	}, func(ctx context.Context, _ map[string]any) (map[string]any, error) {
+		if eng.Attachments() == nil {
+			return map[string]any{"attachments": []any{}}, nil
+		}
+		items, err := eng.Attachments().ListActive(ctx)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]map[string]any, 0, len(items))
+		for _, a := range items {
+			out = append(out, map[string]any{
+				"id":           a.ID,
+				"filename":     a.Filename,
+				"content_type": a.ContentType,
+				"size_bytes":   a.SizeBytes,
+				"created_at":   a.CreatedAt.In(eng.loc).Format(time.RFC3339),
+				"expires_at":   a.ExpiresAt.In(eng.loc).Format(time.RFC3339),
+			})
+		}
+		return map[string]any{"attachments": out}, nil
+	})
+
+	// 11. read_attachment
+	reg.Register(llm.ToolDef{
+		Name:        "read_attachment",
+		Description: "Read a bounded UTF-8 text slice from a cached attachment (read-only). Automatically rejects binary/special formats (e.g. SQLite, PDF, Excel) with is_binary=true.",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"attachment_id": map[string]any{"type": "string", "description": "Attachment ID (e.g. att_...)"},
+				"offset":        map[string]any{"type": "integer", "description": "Optional starting character offset (default 0)"},
+				"max_chars":     map[string]any{"type": "integer", "description": "Optional max characters to read (default 4000, capped by config attachments.read_max_chars)"},
+			},
+			"required": []string{"attachment_id"},
+		},
+	}, func(ctx context.Context, args map[string]any) (map[string]any, error) {
+		if eng.Attachments() == nil {
+			return nil, errors.New("attachment manager is not configured")
+		}
+		attID := stringArg(args, "attachment_id")
+		offset := intArg(args, "offset")
+		maxChars := intArg(args, "max_chars")
+		res, err := eng.Attachments().ReadText(ctx, attID, offset, maxChars)
+		if err != nil {
+			return nil, err
+		}
+		out := map[string]any{
+			"id":           res.ID,
+			"filename":     res.Filename,
+			"content_type": res.ContentType,
+			"size_bytes":   res.SizeBytes,
+			"is_binary":    res.IsBinary,
+			"offset":       res.Offset,
+			"chars_read":   res.CharsRead,
+			"truncated":    res.Truncated,
+		}
+		if res.IsBinary {
+			out["hint"] = res.Hint
+		} else {
+			out["content"] = res.Content
+			if res.Truncated {
+				out["next_offset"] = res.NextOffset
+			}
+		}
+		return redactToolOutput(eng, out), nil
+	})
+
 	return reg
 }
 
@@ -349,15 +427,16 @@ func toolListJobs(eng *Engine) (map[string]any, error) {
 			meta = JobMeta{ID: e.Name(), Status: JobStatusDraft}
 		}
 		items = append(items, map[string]any{
-			"id":          meta.ID,
-			"name":        meta.Name,
-			"description": meta.Description,
-			"status":      meta.Status,
-			"triggers":    meta.Triggers,
-			"use_db":      meta.UseDB,
-			"env_keys":    meta.EnvKeys,
-			"state":       meta.State,
-			"has_draft":   hasDraft,
+			"id":             meta.ID,
+			"name":           meta.Name,
+			"description":    meta.Description,
+			"status":         meta.Status,
+			"triggers":       meta.Triggers,
+			"use_db":         meta.UseDB,
+			"env_keys":       meta.EnvKeys,
+			"attachment_ids": meta.AttachmentIDs,
+			"state":          meta.State,
+			"has_draft":      hasDraft,
 		})
 	}
 	sort.Slice(items, func(i, j int) bool {
@@ -418,6 +497,9 @@ func toolSaveDraft(eng *Engine, args map[string]any) (map[string]any, error) {
 		if !ok {
 			return nil, errors.New("script must be a string")
 		}
+		if strings.TrimSpace(s) == "" {
+			return nil, errors.New("script must not be empty")
+		}
 		scriptPtr = &s
 	}
 	replaceMeta := false
@@ -428,16 +510,33 @@ func toolSaveDraft(eng *Engine, args map[string]any) (map[string]any, error) {
 		}
 		replaceMeta = b
 	}
+
+	effectiveAttIDs := resolveEffectiveDraftAttachmentIDs(eng, jobID, metaPatch, replaceMeta)
+	if scriptPtr != nil {
+		if err := validateAgentDraftScript(effectiveAttIDs, *scriptPtr); err != nil {
+			return nil, err
+		}
+	}
+
 	savedMeta, changedFields, err := eng.Jobs().SaveDraftPatch(jobID, metaPatch, scriptPtr, replaceMeta)
 	if err != nil {
 		return nil, err
 	}
-	return redactToolOutput(eng, map[string]any{
+
+	resp := map[string]any{
 		"ok":             true,
 		"job_id":         jobID,
 		"changed_fields": changedFields,
 		"meta":           savedMeta,
-	}), nil
+	}
+	if scriptPtr == nil && len(savedMeta.AttachmentIDs) > 0 {
+		if existingScript, ok := readEffectiveJobScript(eng, jobID); ok {
+			if err := validateAgentDraftScript(savedMeta.AttachmentIDs, existingScript); err != nil {
+				resp["warnings"] = []string{err.Error()}
+			}
+		}
+	}
+	return redactToolOutput(eng, resp), nil
 }
 
 func toolDryRun(ctx context.Context, eng *Engine, args map[string]any) (map[string]any, error) {
@@ -461,6 +560,18 @@ func toolDryRun(ctx context.Context, eng *Engine, args map[string]any) (map[stri
 		}
 	}
 
+	var effectiveJob JobMeta
+	var hasEffectiveJob bool
+	if useDraft && fileExists(filepath.Join(dir, "meta.draft.json")) {
+		if m, err := LoadJobMeta(filepath.Join(dir, "meta.draft.json")); err == nil {
+			effectiveJob = m
+			hasEffectiveJob = true
+		}
+	} else if m, err := eng.Jobs().GetJob(jobID); err == nil {
+		effectiveJob = m
+		hasEffectiveJob = true
+	}
+
 	res, runErr := eng.DryRunJob(ctx, jobID, RunScriptInput{
 		Trigger:      "manual",
 		EventName:    stringArg(args, "event_name"),
@@ -478,14 +589,139 @@ func toolDryRun(ctx context.Context, eng *Engine, args map[string]any) (map[stri
 		"stderr":      truncateRunes(res.Stderr, 4000),
 		"output":      res.Output,
 	}
+	if hasEffectiveJob {
+		stdinArgs := effectiveJob.Args
+		if argsOverride != nil {
+			stdinArgs = argsOverride
+		}
+		if stdinArgs == nil {
+			stdinArgs = map[string]any{}
+		}
+		var dryAtts []ScriptAttachment
+		if len(effectiveJob.AttachmentIDs) > 0 {
+			if resolved, err := eng.resolveJobAttachments(ctx, effectiveJob.AttachmentIDs, false); err == nil {
+				dryAtts = resolved
+			}
+		}
+		out["stdin_input"] = ScriptInput{
+			Args: stdinArgs,
+			Context: ScriptContext{
+				Trigger:      "manual",
+				EventName:    stringArg(args, "event_name"),
+				EventPayload: args["event_payload"],
+				DryRun:       true,
+				Attachments:  dryAtts,
+			},
+		}
+	}
 	if runErr != nil {
 		out["error"] = runErr.Error()
-	} else if res.Output != nil && !res.Output.Notify && strings.TrimSpace(res.Output.Message) != "" {
-		out["warnings"] = []string{
-			"output.message is set, but output.notify is false; scheduled runs will NOT send notifications unless the script outputs \"notify\": true",
+	} else if res.Output != nil {
+		var warnings []string
+		hasAttachmentIDs := hasEffectiveJob && len(effectiveJob.AttachmentIDs) > 0
+		if hasAttachmentIDs && res.Output.Notify {
+			warnings = append(warnings,
+				"attachment_ids is set, but dry_run returned notify=true; ensure the script reads input from sys.stdin (json.load(sys.stdin)['context']) rather than os.environ, and returns notify=false early when context['dry_run'] is true")
+		}
+		if !hasAttachmentIDs && !res.Output.Notify && strings.TrimSpace(res.Output.Message) != "" {
+			warnings = append(warnings,
+				"output.message is set, but output.notify is false; scheduled runs will NOT send notifications unless the script outputs \"notify\": true")
+		}
+		if len(warnings) > 0 {
+			out["warnings"] = warnings
 		}
 	}
 	return redactToolOutput(eng, out), nil
+}
+
+var nonexistentJobEnvVars = []string{
+	"JOB_CONTEXT",
+	"JOB_ARGS",
+	"JOB_ATTACHMENTS",
+	"JOB_ATTACHMENTS_JSON",
+	"ATTACHMENT_PATH",
+	"ATTACHMENTS_JSON",
+}
+
+func validateAgentDraftScript(attachmentIDs []string, script string) error {
+	for _, badEnv := range nonexistentJobEnvVars {
+		if strings.Contains(script, badEnv) {
+			return fmt.Errorf(
+				"script references non-existent environment variable %q; roboluked passes args, context, and attachments via sys.stdin JSON: payload = json.load(sys.stdin); ctx = payload.get('context', {}); atts = ctx.get('attachments', [])",
+				badEnv,
+			)
+		}
+	}
+	if len(attachmentIDs) > 0 {
+		if !strings.Contains(script, "stdin") {
+			return errors.New("job declares attachment_ids, but script does not read sys.stdin; read input via `payload = json.load(sys.stdin)` and use `payload['context']['attachments']` (each item has id, filename, path, available)")
+		}
+		if !strings.Contains(script, "dry_run") {
+			return errors.New("job declares attachment_ids, but script does not check context['dry_run']; during dry_run attachments are not mounted (available=False), so return early with notify=false when `payload['context'].get('dry_run')` is True")
+		}
+	}
+	return nil
+}
+
+func validateSavedDraftBeforeApproval(eng *Engine, jobID string) error {
+	dir, err := eng.Jobs().JobDir(jobID)
+	if err != nil {
+		return err
+	}
+	var meta JobMeta
+	if fileExists(filepath.Join(dir, "meta.draft.json")) {
+		if m, err := LoadJobMeta(filepath.Join(dir, "meta.draft.json")); err == nil {
+			meta = m
+		}
+	} else if m, err := eng.Jobs().GetJob(jobID); err == nil {
+		meta = m
+	}
+	if script, ok := readEffectiveJobScript(eng, jobID); ok {
+		return validateAgentDraftScript(meta.AttachmentIDs, script)
+	}
+	return nil
+}
+
+func resolveEffectiveDraftAttachmentIDs(eng *Engine, jobID string, metaPatch map[string]any, replaceMeta bool) []string {
+	if metaPatch != nil {
+		if raw, exists := metaPatch["attachment_ids"]; exists {
+			var ids []string
+			if err := decodePatchField("attachment_ids", raw, &ids); err == nil {
+				return ids
+			}
+			return nil
+		}
+		if replaceMeta {
+			return nil
+		}
+	}
+	dir, err := eng.Jobs().JobDir(jobID)
+	if err != nil {
+		return nil
+	}
+	if fileExists(filepath.Join(dir, "meta.draft.json")) {
+		if m, err := LoadJobMeta(filepath.Join(dir, "meta.draft.json")); err == nil {
+			return m.AttachmentIDs
+		}
+	}
+	if m, err := eng.Jobs().GetJob(jobID); err == nil {
+		return m.AttachmentIDs
+	}
+	return nil
+}
+
+func readEffectiveJobScript(eng *Engine, jobID string) (string, bool) {
+	dir, err := eng.Jobs().JobDir(jobID)
+	if err != nil {
+		return "", false
+	}
+	for _, name := range []string{"script.draft.py", "script.py"} {
+		p := filepath.Join(dir, name)
+		if b, err := os.ReadFile(p); err == nil {
+			return string(b), true
+		}
+	}
+	return "", false
 }
 
 const redactedPlaceholder = "[REDACTED]"

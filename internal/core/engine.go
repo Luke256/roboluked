@@ -79,6 +79,7 @@ type Engine struct {
 	cfg            *config.Config
 	db             *db.DB
 	jobs           *JobManager
+	attachments    *AttachmentManager
 	scheduler      *Scheduler
 	dispatcher     *Dispatcher
 	loc            *time.Location
@@ -143,21 +144,27 @@ func NewEngine(cfg *config.Config, coreDB *db.DB, opts ...EngineOption) (*Engine
 	if err != nil {
 		return nil, err
 	}
+	am, err := NewAttachmentManager(cfg, coreDB, e.now)
+	if err != nil {
+		return nil, err
+	}
 	disp, err := NewDispatcher(cfg, coreDB, e.now)
 	if err != nil {
 		return nil, err
 	}
 	e.jobs = jm
+	e.attachments = am
 	e.dispatcher = disp
 	e.scheduler = NewScheduler(jm, loc, e.now, e.onScheduledTrigger, e.onExpiredOnce)
 	return e, nil
 }
 
-func (e *Engine) Config() *config.Config  { return e.cfg }
-func (e *Engine) DB() *db.DB              { return e.db }
-func (e *Engine) Jobs() *JobManager       { return e.jobs }
-func (e *Engine) Scheduler() *Scheduler   { return e.scheduler }
-func (e *Engine) Dispatcher() *Dispatcher { return e.dispatcher }
+func (e *Engine) Config() *config.Config          { return e.cfg }
+func (e *Engine) DB() *db.DB                      { return e.db }
+func (e *Engine) Jobs() *JobManager               { return e.jobs }
+func (e *Engine) Attachments() *AttachmentManager { return e.attachments }
+func (e *Engine) Scheduler() *Scheduler           { return e.scheduler }
+func (e *Engine) Dispatcher() *Dispatcher         { return e.dispatcher }
 
 // SetAgent attaches the unified Agent used for chat, mode="agent", and mode="llm_wrap".
 func (e *Engine) SetAgent(a *Agent) {
@@ -186,6 +193,12 @@ func (e *Engine) Start(ctx context.Context) error {
 	}
 	runCtx := e.runCtx
 	e.lifecycleMu.Unlock()
+
+	if e.attachments != nil {
+		if err := e.attachments.Cleanup(runCtx); err != nil {
+			log.Printf("engine: initial attachment cleanup failed: %v", err)
+		}
+	}
 
 	return e.scheduler.Start(runCtx)
 }
@@ -461,6 +474,14 @@ func (e *Engine) DryRunJob(ctx context.Context, jobID string, input RunScriptInp
 			return RunScriptResult{}, err
 		}
 	}
+	if len(job.AttachmentIDs) > 0 && len(input.Attachments) == 0 {
+		// DryRun receives metadata only (SourcePath omitted; real files are never staged before approval).
+		atts, err := e.resolveJobAttachments(ctx, job.AttachmentIDs, false)
+		if err != nil {
+			return RunScriptResult{}, err
+		}
+		input.Attachments = atts
+	}
 	return e.runner(ctx, e.cfg, job, input)
 }
 
@@ -550,6 +571,14 @@ func (e *Engine) ExecuteJob(ctx context.Context, jobID string, input RunScriptIn
 		return RunScriptResult{}, nil
 	}
 
+	if !input.DryRun && len(job.AttachmentIDs) > 0 && len(input.Attachments) == 0 {
+		atts, err := e.resolveJobAttachments(ctx, job.AttachmentIDs, true)
+		if err != nil {
+			return RunScriptResult{}, err
+		}
+		input.Attachments = atts
+	}
+
 	res, runErr := e.runner(ctx, e.cfg, job, input)
 	if input.DryRun {
 		return res, runErr
@@ -569,6 +598,33 @@ func (e *Engine) ExecuteJob(ctx context.Context, jobID string, input RunScriptIn
 
 	e.handleJobSuccess(ctx, job, triggerType, ranAt, durationMS, res)
 	return res, nil
+}
+
+func (e *Engine) resolveJobAttachments(ctx context.Context, ids []string, includeSourcePath bool) ([]ScriptAttachment, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	if e.attachments == nil {
+		return nil, errors.New("attachment manager is not configured")
+	}
+	out := make([]ScriptAttachment, 0, len(ids))
+	for _, id := range ids {
+		rec, err := e.attachments.Get(ctx, id)
+		if err != nil {
+			return nil, fmt.Errorf("resolve job attachment %q: %w", id, err)
+		}
+		sa := ScriptAttachment{
+			ID:          rec.ID,
+			Filename:    rec.Filename,
+			ContentType: rec.ContentType,
+			SizeBytes:   rec.SizeBytes,
+		}
+		if includeSourcePath {
+			sa.SourcePath = rec.LocalPath
+		}
+		out = append(out, sa)
+	}
+	return out, nil
 }
 
 func (e *Engine) handleJobFailure(ctx context.Context, job JobMeta, triggerType string, ranAt time.Time, durationMS int64, res RunScriptResult, runErr error) {

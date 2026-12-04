@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"os/exec"
@@ -27,6 +28,18 @@ var (
 	ErrInvalidScriptOutput = errors.New("script stdout is not valid JSON")
 )
 
+// ScriptAttachment describes an attachment exposed to a job script in stdin context.attachments.
+// SourcePath is internal-only and is staged into a read-only copy ONLY when DryRun is false.
+type ScriptAttachment struct {
+	ID          string `json:"id"`
+	Filename    string `json:"filename"`
+	ContentType string `json:"content_type"`
+	SizeBytes   int64  `json:"size_bytes"`
+	Path        string `json:"path,omitempty"`
+	Available   bool   `json:"available"`
+	SourcePath  string `json:"-"`
+}
+
 // RunScriptInput specifies invocation parameters for RunScript.
 type RunScriptInput struct {
 	Trigger      string
@@ -35,6 +48,7 @@ type RunScriptInput struct {
 	DryRun       bool
 	UseDraft     bool
 	ArgsOverride map[string]any
+	Attachments  []ScriptAttachment
 }
 
 // ScriptInput is the JSON document passed to the script on stdin.
@@ -45,10 +59,11 @@ type ScriptInput struct {
 
 // ScriptContext is the "context" object passed to the script on stdin.
 type ScriptContext struct {
-	Trigger      string `json:"trigger"`
-	EventName    string `json:"event_name"`
-	EventPayload any    `json:"event_payload"`
-	DryRun       bool   `json:"dry_run"`
+	Trigger      string             `json:"trigger"`
+	EventName    string             `json:"event_name"`
+	EventPayload any                `json:"event_payload"`
+	DryRun       bool               `json:"dry_run"`
+	Attachments  []ScriptAttachment `json:"attachments,omitempty"`
 }
 
 // MemoryNote represents an optional TTL memory emitted by a job script.
@@ -131,12 +146,12 @@ func RunScript(ctx context.Context, cfg *config.Config, job JobMeta, input RunSc
 		return RunScriptResult{}, fmt.Errorf("create uv_cache_dir %q: %w", uvCacheDir, err)
 	}
 
-	// Per-run isolated temp directory (for HOME, Windows TEMP, and dry-run DB copy).
+	// Per-run isolated temp directory (for HOME, Windows TEMP, dry-run DB copy, and read-only attachment copies).
 	runTmpDir, err := os.MkdirTemp("", "roboluked-run-*")
 	if err != nil {
 		return RunScriptResult{}, fmt.Errorf("create run temp dir: %w", err)
 	}
-	defer func() { _ = os.RemoveAll(runTmpDir) }()
+	defer func() { removeDirWritable(runTmpDir) }()
 
 	homeDir := filepath.Join(runTmpDir, "home")
 	if err := os.MkdirAll(homeDir, 0o700); err != nil {
@@ -162,6 +177,11 @@ func RunScript(ctx context.Context, cfg *config.Config, job JobMeta, input RunSc
 		return RunScriptResult{}, err
 	}
 
+	ctxAttachments, err := stageScriptAttachments(runTmpDir, input.DryRun, input.Attachments)
+	if err != nil {
+		return RunScriptResult{}, err
+	}
+
 	args := job.Args
 	if input.ArgsOverride != nil {
 		args = input.ArgsOverride
@@ -176,6 +196,7 @@ func RunScript(ctx context.Context, cfg *config.Config, job JobMeta, input RunSc
 			EventName:    input.EventName,
 			EventPayload: input.EventPayload,
 			DryRun:       input.DryRun,
+			Attachments:  ctxAttachments,
 		},
 	}
 	stdinBytes, err := json.Marshal(stdinPayload)
@@ -362,6 +383,95 @@ func writeLastRunLog(logPath string, res RunScriptResult) error {
 	fmt.Fprintf(&b, "=== stdout (truncated=%t) ===\n%s\n", res.StdoutTruncated, res.Stdout)
 	fmt.Fprintf(&b, "=== stderr (truncated=%t) ===\n%s\n", res.StderrTruncated, res.Stderr)
 	return os.WriteFile(logPath, []byte(b.String()), 0o600)
+}
+
+func stageScriptAttachments(runTmpDir string, dryRun bool, attachments []ScriptAttachment) ([]ScriptAttachment, error) {
+	if len(attachments) == 0 {
+		return nil, nil
+	}
+	out := make([]ScriptAttachment, 0, len(attachments))
+	if dryRun {
+		// Unapproved dry_run NEVER stages or reveals real attachment file paths.
+		for _, att := range attachments {
+			out = append(out, ScriptAttachment{
+				ID:          att.ID,
+				Filename:    att.Filename,
+				ContentType: att.ContentType,
+				SizeBytes:   att.SizeBytes,
+				Path:        "",
+				Available:   false,
+			})
+		}
+		return out, nil
+	}
+
+	attRoot := filepath.Join(runTmpDir, "attachments")
+	for _, att := range attachments {
+		if err := ValidateAttachmentID(att.ID); err != nil {
+			return nil, fmt.Errorf("stage attachment %q: %w", att.ID, err)
+		}
+		if strings.TrimSpace(att.SourcePath) == "" {
+			return nil, fmt.Errorf("stage attachment %q: source path unavailable", att.ID)
+		}
+		dstDir := filepath.Join(attRoot, att.ID)
+		if err := os.MkdirAll(dstDir, 0o700); err != nil {
+			return nil, fmt.Errorf("create attachment stage dir for %q: %w", att.ID, err)
+		}
+		dstPath := filepath.Join(dstDir, sanitizeAttachmentFilename(att.Filename))
+		if err := copyTempAttachmentFile(att.SourcePath, dstPath); err != nil {
+			return nil, fmt.Errorf("copy attachment %q: %w", att.ID, err)
+		}
+		out = append(out, ScriptAttachment{
+			ID:          att.ID,
+			Filename:    att.Filename,
+			ContentType: att.ContentType,
+			SizeBytes:   att.SizeBytes,
+			Path:        dstPath,
+			Available:   true,
+		})
+	}
+	return out, nil
+}
+
+// copyTempAttachmentFile copies a cached attachment into the per-run disposable temp directory.
+// Keeping the temp copy 0o600 prevents SQLite WAL-mode files from failing with readonly errors
+// while the original cached file in data/attachments remains completely isolated and untouched.
+func copyTempAttachmentFile(srcPath, dstPath string) error {
+	src, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+
+	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(dst, src); err != nil {
+		_ = dst.Close()
+		_ = os.Remove(dstPath)
+		return err
+	}
+	if err := dst.Close(); err != nil {
+		_ = os.Remove(dstPath)
+		return err
+	}
+	return nil
+}
+
+func removeDirWritable(root string) {
+	_ = filepath.Walk(root, func(p string, info os.FileInfo, err error) error {
+		if err != nil || info == nil {
+			return nil
+		}
+		if info.IsDir() {
+			_ = os.Chmod(p, 0o700)
+		} else {
+			_ = os.Chmod(p, 0o600)
+		}
+		return nil
+	})
+	_ = os.RemoveAll(root)
 }
 
 // limitedBuffer stores up to limit bytes and silently discards excess bytes so the child

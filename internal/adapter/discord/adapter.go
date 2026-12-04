@@ -5,9 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/bwmarrin/discordgo"
 
@@ -42,10 +45,12 @@ type discordSession interface {
 // Adapter connects Discord (via discordgo) to the Core Engine as both an input adapter
 // and a FrontendSink output adapter.
 type Adapter struct {
-	cfg     *config.Config
-	engine  *core.Engine
-	session discordSession
-	rawSess *discordgo.Session
+	cfg                    *config.Config
+	engine                 *core.Engine
+	session                discordSession
+	rawSess                *discordgo.Session
+	httpClient             *http.Client
+	allowAnyAttachmentHost bool
 
 	mu                 sync.RWMutex
 	botUserID          string
@@ -77,6 +82,7 @@ func NewAdapter(cfg *config.Config, eng *core.Engine, token string) (*Adapter, e
 		engine:             eng,
 		session:            dg,
 		rawSess:            dg,
+		httpClient:         core.NewSafeHTTPClient(),
 		latestMsgByChannel: make(map[string]string),
 	}
 	dg.AddHandler(func(s *discordgo.Session, r *discordgo.Ready) {
@@ -109,6 +115,7 @@ func newAdapterWithSession(cfg *config.Config, eng *core.Engine, sess discordSes
 		cfg:                cfg,
 		engine:             eng,
 		session:            sess,
+		httpClient:         core.NewSafeHTTPClient(),
 		botUserID:          botUserID,
 		latestMsgByChannel: make(map[string]string),
 		runCtx:             ctx,
@@ -249,28 +256,13 @@ func (a *Adapter) SendNotification(_ context.Context, n core.Notification) error
 }
 
 // SendApprovalRequest implements core.FrontendSink, posting an interactive message
-// with Approve and Reject buttons.
+// with Approve and Reject buttons, change summary, and script preview.
 func (a *Adapter) SendApprovalRequest(_ context.Context, req core.ApprovalPrompt) error {
 	chID, err := a.resolveChannel("default", core.PriorityUrgent)
 	if err != nil {
 		return err
 	}
-	var b strings.Builder
-	fmt.Fprintf(&b, "**承認リクエスト** (`%s`)\nジョブ: `%s`\n概要: %s", req.RequestID, req.JobID, req.Summary)
-	if cs := core.ExtractDraftChangeSummary(req.Payload); cs != nil {
-		actionLabel := "新規作成"
-		if cs.Action == "update" {
-			actionLabel = "既存更新"
-		}
-		fmt.Fprintf(&b, "\n種別: %s", actionLabel)
-		if len(cs.ChangedFiles) > 0 {
-			fmt.Fprintf(&b, " (%s)", strings.Join(cs.ChangedFiles, ", "))
-		}
-		for _, ch := range cs.Changes {
-			fmt.Fprintf(&b, "\n- %s", ch)
-		}
-	}
-	content := clampDiscordText(b.String())
+	content := formatApprovalMessage(req)
 
 	msg := &discordgo.MessageSend{
 		Content: content,
@@ -340,7 +332,7 @@ func (a *Adapter) handleMessageCreate(m *discordgo.Message) {
 	}
 
 	content := strings.TrimSpace(m.Content)
-	if content == "" {
+	if content == "" && len(m.Attachments) == 0 {
 		return
 	}
 
@@ -349,9 +341,15 @@ func (a *Adapter) handleMessageCreate(m *discordgo.Message) {
 	isAlwaysRespond := a.isAlwaysRespondChannel(m.ChannelID)
 
 	ctx := a.baseContext()
+	var incomingAtts []core.IncomingAttachment
+	if len(m.Attachments) > 0 {
+		incomingAtts = a.downloadMessageAttachments(ctx, m.Attachments)
+	}
+
 	reply, err := a.engine.HandleIncomingMessage(ctx, core.IncomingMessage{
 		Source:        "discord",
 		Content:       cleaned,
+		Attachments:   incomingAtts,
 		Addressed:     isMention,
 		AlwaysRespond: isAlwaysRespond,
 	})
@@ -569,4 +567,229 @@ func clampDiscordText(s string) string {
 		return s
 	}
 	return string(r[:discordMaxMsgRunes-3]) + "..."
+}
+
+func formatApprovalMessage(req core.ApprovalPrompt) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "**承認リクエスト** (`%s`)\nジョブ: `%s`\n概要: %s", req.RequestID, req.JobID, req.Summary)
+	cs := core.ExtractDraftChangeSummary(req.Payload)
+	if cs != nil {
+		actionLabel := "新規作成"
+		if cs.Action == "update" {
+			actionLabel = "既存更新"
+		}
+		fmt.Fprintf(&b, "\n種別: %s", actionLabel)
+		if len(cs.ChangedFiles) > 0 {
+			fmt.Fprintf(&b, " (%s)", strings.Join(cs.ChangedFiles, ", "))
+		}
+		for _, ch := range cs.Changes {
+			fmt.Fprintf(&b, "\n- %s", ch)
+		}
+	}
+
+	header := clampDiscordText(b.String())
+	if cs == nil || strings.TrimSpace(cs.ScriptPreview) == "" {
+		return header
+	}
+
+	headerRunes := len([]rune(header))
+	const (
+		codePrefix    = "\n```python\n"
+		codeSuffix    = "\n```"
+		truncNote     = "\n# ... (省略)"
+		minCodeBudget = 40
+	)
+	overhead := len([]rune(codePrefix)) + len([]rune(codeSuffix))
+	remaining := discordMaxMsgRunes - headerRunes - overhead
+	if remaining < minCodeBudget {
+		return header
+	}
+
+	safeCode := strings.ReplaceAll(cs.ScriptPreview, "```", "`\u200b``")
+	codeRunes := []rune(safeCode)
+	truncated := cs.ScriptTruncated
+	truncNoteLen := len([]rune(truncNote))
+	if len(codeRunes) > remaining {
+		truncated = true
+		cut := remaining - truncNoteLen
+		if cut < 1 {
+			cut = 1
+		}
+		codeRunes = codeRunes[:cut]
+	} else if truncated && len(codeRunes)+truncNoteLen > remaining {
+		cut := remaining - truncNoteLen
+		if cut < 1 {
+			cut = 1
+		}
+		codeRunes = codeRunes[:cut]
+	}
+
+	var out strings.Builder
+	out.WriteString(header)
+	out.WriteString(codePrefix)
+	out.WriteString(strings.TrimRight(string(codeRunes), "\r\n"))
+	if truncated {
+		out.WriteString(truncNote)
+	}
+	out.WriteString(codeSuffix)
+	return out.String()
+}
+
+func (a *Adapter) downloadMessageAttachments(ctx context.Context, atts []*discordgo.MessageAttachment) []core.IncomingAttachment {
+	if len(atts) == 0 {
+		return nil
+	}
+	maxPerMsg := a.cfg.Attachments.MaxPerMessage
+	if maxPerMsg <= 0 {
+		maxPerMsg = 5
+	}
+	maxBytes := a.cfg.Attachments.MaxFileSizeBytes
+	if maxBytes <= 0 {
+		maxBytes = 25 << 20
+	}
+	am := a.engine.Attachments()
+	client := a.httpClient
+	if client == nil {
+		client = core.NewSafeHTTPClient()
+	}
+
+	out := make([]core.IncomingAttachment, 0, len(atts))
+	for i, att := range atts {
+		if att == nil {
+			continue
+		}
+		name := strings.TrimSpace(att.Filename)
+		if name == "" {
+			name = "attachment.bin"
+		}
+		size := int64(att.Size)
+		if i >= maxPerMsg {
+			out = append(out, core.IncomingAttachment{
+				Filename:   name,
+				SizeBytes:  size,
+				SkipReason: fmt.Sprintf("1メッセージ上限(%d件)超過のため未保存", maxPerMsg),
+			})
+			continue
+		}
+		if am == nil {
+			out = append(out, core.IncomingAttachment{
+				Filename:   name,
+				SizeBytes:  size,
+				SkipReason: "添付キャッシュ未構成のため未保存",
+			})
+			continue
+		}
+		if size > maxBytes {
+			out = append(out, core.IncomingAttachment{
+				Filename:   name,
+				SizeBytes:  size,
+				SkipReason: "サイズ上限超過のため未保存",
+			})
+			continue
+		}
+
+		rawURL := strings.TrimSpace(att.URL)
+		if rawURL == "" {
+			rawURL = strings.TrimSpace(att.ProxyURL)
+		}
+		if !a.isAllowedAttachmentURL(rawURL) {
+			log.Printf("discord: blocked attachment download URL %q", rawURL)
+			out = append(out, core.IncomingAttachment{
+				Filename:   name,
+				SizeBytes:  size,
+				SkipReason: "許可されていないURLのため未保存",
+			})
+			continue
+		}
+
+		dlCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, rawURL, nil)
+		if err != nil {
+			cancel()
+			log.Printf("discord: build attachment request for %q failed: %v", name, err)
+			out = append(out, core.IncomingAttachment{
+				Filename:   name,
+				SizeBytes:  size,
+				SkipReason: "ダウンロード失敗のため未保存",
+			})
+			continue
+		}
+		req.Header.Set("User-Agent", "roboluked/1.0")
+
+		resp, err := client.Do(req)
+		if err != nil {
+			cancel()
+			log.Printf("discord: download attachment %q failed: %v", name, err)
+			out = append(out, core.IncomingAttachment{
+				Filename:   name,
+				SizeBytes:  size,
+				SkipReason: "ダウンロード失敗のため未保存",
+			})
+			continue
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			_ = resp.Body.Close()
+			cancel()
+			log.Printf("discord: download attachment %q returned status %d", name, resp.StatusCode)
+			out = append(out, core.IncomingAttachment{
+				Filename:   name,
+				SizeBytes:  size,
+				SkipReason: fmt.Sprintf("HTTP %d のため未保存", resp.StatusCode),
+			})
+			continue
+		}
+
+		ct := strings.TrimSpace(att.ContentType)
+		if ct == "" {
+			ct = strings.TrimSpace(resp.Header.Get("Content-Type"))
+		}
+		rec, saveErr := am.SaveFromReader(dlCtx, "discord", name, ct, resp.Body, size)
+		_ = resp.Body.Close()
+		cancel()
+		if saveErr != nil {
+			reason := "保存失敗のため未保存"
+			if errors.Is(saveErr, core.ErrAttachmentTooLarge) {
+				reason = "サイズ上限超過のため未保存"
+			}
+			log.Printf("discord: save attachment %q failed: %v", name, saveErr)
+			out = append(out, core.IncomingAttachment{
+				Filename:   name,
+				SizeBytes:  size,
+				SkipReason: reason,
+			})
+			continue
+		}
+
+		out = append(out, core.IncomingAttachment{
+			ID:          rec.ID,
+			Filename:    rec.Filename,
+			ContentType: rec.ContentType,
+			SizeBytes:   rec.SizeBytes,
+		})
+	}
+	return out
+}
+
+func (a *Adapter) isAllowedAttachmentURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u == nil {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return false
+	}
+	if a.allowAnyAttachmentHost {
+		return scheme == "http" || scheme == "https"
+	}
+	if scheme != "https" {
+		return false
+	}
+	switch host {
+	case "cdn.discordapp.com", "media.discordapp.net", "attachments.discordapp.net":
+		return true
+	default:
+		return false
+	}
 }

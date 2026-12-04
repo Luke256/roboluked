@@ -22,11 +22,12 @@ const (
 
 // Trigger defines when a job should execute (schedule, once, or event).
 type Trigger struct {
-	Type  string `json:"type"`
-	Expr  string `json:"expr,omitempty"`
-	At    string `json:"at,omitempty"`
-	After string `json:"after,omitempty"`
-	Name  string `json:"name,omitempty"`
+	Type      string `json:"type"`
+	Expr      string `json:"expr,omitempty"`
+	At        string `json:"at,omitempty"`
+	After     string `json:"after,omitempty"`
+	OnApprove bool   `json:"on_approve,omitempty"`
+	Name      string `json:"name,omitempty"`
 }
 
 // JobState holds mutable runtime state persisted in meta.json.
@@ -46,6 +47,7 @@ type JobMeta struct {
 	Args                   map[string]any `json:"args"`
 	UseDB                  bool           `json:"use_db"`
 	EnvKeys                []string       `json:"env_keys"`
+	AttachmentIDs          []string       `json:"attachment_ids,omitempty"`
 	TimeoutSeconds         int            `json:"timeout_seconds"`
 	MaxConsecutiveFailures int            `json:"max_consecutive_failures"`
 	State                  JobState       `json:"state"`
@@ -201,8 +203,17 @@ func NormalizeTriggers(triggers []Trigger, now time.Time, loc *time.Location) ([
 		case "once":
 			hasAt := strings.TrimSpace(tr.At) != ""
 			hasAfter := strings.TrimSpace(tr.After) != ""
+			if tr.OnApprove {
+				if hasAt || hasAfter {
+					return nil, fmt.Errorf("trigger[%d]: once trigger with on_approve cannot specify 'at' or 'after'", i)
+				}
+				tr.At = ""
+				tr.After = ""
+				out[i] = tr
+				continue
+			}
 			if !hasAt && !hasAfter {
-				return nil, fmt.Errorf("trigger[%d]: once trigger requires 'at' or 'after'", i)
+				return nil, fmt.Errorf("trigger[%d]: once trigger requires 'at', 'after', or 'on_approve'", i)
 			}
 			if hasAt && hasAfter {
 				return nil, fmt.Errorf("trigger[%d]: once trigger cannot specify both 'at' and 'after'", i)
@@ -237,6 +248,24 @@ func NormalizeTriggers(triggers []Trigger, now time.Time, loc *time.Location) ([
 		out[i] = tr
 	}
 	return out, nil
+}
+
+// ResolveOnApproveTriggers converts any `once` trigger marked `on_approve: true` into an
+// immediate absolute `at` timestamp at approval/activation time.
+func ResolveOnApproveTriggers(triggers []Trigger, now time.Time, loc *time.Location) []Trigger {
+	if loc == nil {
+		loc = time.UTC
+	}
+	out := make([]Trigger, len(triggers))
+	for i, tr := range triggers {
+		if tr.Type == "once" && tr.OnApprove {
+			tr.At = formatRFC3339(now.In(loc))
+			tr.After = ""
+			tr.OnApprove = false
+		}
+		out[i] = tr
+	}
+	return out
 }
 
 func parseTimestamp(raw string) (time.Time, error) {

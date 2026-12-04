@@ -118,6 +118,12 @@ func TestLoadConfigPartialUsesDefaults(t *testing.T) {
 	if cfg.Runner.MaxOutputBytes != 1048576 {
 		t.Errorf("MaxOutputBytes = %d, want 1048576", cfg.Runner.MaxOutputBytes)
 	}
+	if cfg.Attachments.MaxFileSizeBytes != 25<<20 || cfg.Attachments.TTLHours != 24 || cfg.Attachments.MaxCachedFiles != 20 || cfg.Attachments.ReadMaxChars != 8000 {
+		t.Errorf("unexpected default Attachments = %+v", cfg.Attachments)
+	}
+	if got, want := cfg.AttachmentsDir(), filepath.Join(cfg.Paths.DataDir, "attachments"); got != want {
+		t.Errorf("AttachmentsDir() = %q, want %q", got, want)
+	}
 }
 
 func TestLoadConfigLegacyDiscordChannelsFallback(t *testing.T) {
@@ -153,6 +159,8 @@ func TestLoadConfigValidationErrors(t *testing.T) {
 		{name: "bad timezone", yaml: `timezone: "Not/A_Zone"`},
 		{name: "bad quiet hours", yaml: "dispatcher:\n  quiet_hours:\n    enabled: true\n    start: \"25:99\"\n    end: \"07:00\"\n"},
 		{name: "non-positive timeout", yaml: "runner:\n  default_timeout_seconds: 0\n"},
+		{name: "non-positive attachment max size", yaml: "attachments:\n  max_file_size_bytes: 0\n"},
+		{name: "non-positive attachment ttl", yaml: "attachments:\n  ttl_hours: 0\n"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
