@@ -32,15 +32,24 @@ Raspberry Pi 4 上で常駐し、日常の定点観測・情報収集・気配�
 │   ├── job_secrets.env       # ジョブに貸し出してよい外部APIキー群（Core用とは分離）
 │   └── attachments/          # 受信添付ファイルの短期キャッシュ（TTL・件数上限で自動掃除）
 ├── uv-cache/                 # uvのパッケージキャッシュ（SSD永続化）
-└── jobs/
-    └── <job_id>/
-        ├── meta.json         # 本番メタデータ（トリガー・権限・状態等）
+├── jobs/
+│   └── <job_id>/
+│       ├── meta.json         # 本番メタデータ（トリガー・権限・状態等）
+│       ├── meta.draft.json   # 変更案メタデータ（承認前）
+│       ├── meta.json.prev    # 直前の本番メタデータ（簡易ロールバック用）
+│       ├── script.py         # 本番スクリプト（PEP 723形式）
+│       ├── script.draft.py   # 下書き・修正案（承認前）
+│       ├── script.py.prev    # 直前の本番スクリプト
+│       ├── data.db           # ジョブ専用SQLite（use_db: true のときのみ使用）
+│       └── last_run.log      # 直近の実行ログ（stdout / stderr）
+└── tools/
+    └── <tool_id>/
+        ├── meta.json         # 本番メタデータ（parameters JSON Schema・accepts_attachments・env_keys等）
         ├── meta.draft.json   # 変更案メタデータ（承認前）
-        ├── meta.json.prev    # 直前の本番メタデータ（簡易ロールバック用）
+        ├── meta.json.prev    # 直前の本番メタデータ（ロールバック用）
         ├── script.py         # 本番スクリプト（PEP 723形式）
         ├── script.draft.py   # 下書き・修正案（承認前）
         ├── script.py.prev    # 直前の本番スクリプト
-        ├── data.db           # ジョブ専用SQLite（use_db: true のときのみ使用）
         └── last_run.log      # 直近の実行ログ（stdout / stderr）
 ```
 
@@ -80,6 +89,7 @@ timezone: "Asia/Tokyo"
 paths:
   data_dir: "./data"
   jobs_dir: "./jobs"
+  tools_dir: "./tools"
   uv_cache_dir: "./uv-cache"
   job_secrets_file: "./data/job_secrets.env"
 
@@ -235,7 +245,7 @@ attachments:
 ## 8. 統一 Agent・チャット・通知の振る舞い
 
 ### チャットの振り分け
-1. **定型コマンド（`/jobs`, `/pause <id>`, `/resume <id>`, `/archive <id>`, `/delete <id>`, `/rollback <id>`, `/run <id>`, 承認ボタン）:** Core が直接処理（LLM 障害時の緊急停止弁）。
+1. **定型コマンド（`/jobs`, `/pause <id>`, `/resume <id>`, `/archive <id>`, `/delete <id>`, `/rollback <id>`, `/run <id>`, `/tools`, `/tool <disable|enable|rollback|delete> <id>`, 承認ボタン）:** Core が直接処理（LLM 障害時の緊急停止弁）。
 2. **メンション または `bot.names` を含む発言:** `messages` に保存後、`Agent` を起動して応答。
 3. **それ以外の通常発言:** LLM は呼ばず、`messages` テーブルに静かに記録してスルー。
 
@@ -258,6 +268,8 @@ type Reply struct {
 * `fetch_url`: 読み取り専用の Web ページ取得（ニュース深掘り用）
 * `list_attachments`: 短期キャッシュ中の有効な添付ファイル一覧（メタ情報のみ）を取得
 * `read_attachment`: テキスト系添付ファイルの読み取り専用・部分取得（`offset` / `max_chars` 上限あり、バイナリは自動判定して拒否）
+* `list_tools` / `read_tool` / `save_tool_draft` / `discard_tool_draft` / `dry_run_tool` / `request_tool_approval`: 再利用可能なカスタムツール（`tools/<tool_id>/`）の作成・更新・検証・承認依頼
+* `tool_<tool_id>`（動的登録）: 承認済みかつ `status == "active"` のカスタムツールを LLM の Function Calling ツールとして直接公開。`stdin` JSON（`{"args": {...}, "context": {"dry_run": false, "attachments": [...]}}`）で入力を受け、`stdout` の任意 JSON オブジェクトをそのままツール結果として返す（`accepts_attachments: true` のツールのみ `attachment_ids` 受け渡し可）。
 
 ### 添付ファイルの取り扱いと承認プレビュー
 * **短期キャッシュ:** Discord 添付ファイルは受信時に即時ダウンロードして `data/attachments/` に保存し、会話履歴やプロンプトにはメタ情報（ID・ファイル名・サイズ・種別）のみ記録する（本文は自動展開しない）。

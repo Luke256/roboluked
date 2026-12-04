@@ -62,6 +62,7 @@ var reservedEnvKeys = map[string]struct{}{
 	"HOME":         {},
 	"JOB_ID":       {},
 	"JOB_DB_PATH":  {},
+	"TOOL_ID":      {},
 	"USERPROFILE":  {},
 	"TEMP":         {},
 	"TMP":          {},

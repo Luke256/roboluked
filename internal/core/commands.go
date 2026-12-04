@@ -57,6 +57,8 @@ func MatchesBotName(content string, names []string) bool {
 //   - /delete <id>
 //   - /rollback <id>
 //   - /run <id>
+//   - /tools
+//   - /tool <disable|enable|rollback|delete> <id>
 func (e *Engine) HandleCommand(ctx context.Context, text string) (bool, string, error) {
 	trimmed := strings.TrimSpace(text)
 	if !strings.HasPrefix(trimmed, "/") {
@@ -159,6 +161,65 @@ func (e *Engine) HandleCommand(ctx context.Context, text string) (bool, string, 
 			msg = " / " + res.Output.Message
 		}
 		return true, fmt.Sprintf("ジョブ `%s` を実行しました (%dms)%s%s", fields[1], res.Duration.Milliseconds(), note, msg), nil
+
+	case "/tools":
+		tools, err := e.customTools.ListTools()
+		if err != nil {
+			return true, "", err
+		}
+		if len(tools) == 0 {
+			return true, "登録されているカスタムツールはありません。", nil
+		}
+		var b strings.Builder
+		b.WriteString("登録カスタムツール一覧:\n")
+		for _, t := range tools {
+			fmt.Fprintf(&b, "- `%s` (%s) [%s]", t.ID, toolDisplayName(t), t.Status)
+			if t.AcceptsAttachments {
+				b.WriteString(" attachments=on")
+			}
+			if len(t.EnvKeys) > 0 {
+				fmt.Fprintf(&b, " env=[%s]", strings.Join(t.EnvKeys, ","))
+			}
+			if desc := strings.TrimSpace(t.Description); desc != "" {
+				fmt.Fprintf(&b, " — %s", truncateRunes(desc, 80))
+			}
+			b.WriteByte('\n')
+		}
+		return true, strings.TrimSpace(b.String()), nil
+
+	case "/tool":
+		if len(fields) < 3 {
+			return true, "使い方: `/tool <disable|enable|rollback|delete> <tool_id>`", nil
+		}
+		subcmd := strings.ToLower(fields[1])
+		toolID := fields[2]
+		switch subcmd {
+		case "disable":
+			meta, err := e.DisableTool(toolID)
+			if err != nil {
+				return true, fmt.Sprintf("ツール `%s` の無効化に失敗しました: %v", toolID, err), nil
+			}
+			return true, fmt.Sprintf("ツール `%s` (%s) を無効化しました。", meta.ID, toolDisplayName(meta)), nil
+		case "enable":
+			meta, err := e.EnableTool(toolID)
+			if err != nil {
+				return true, fmt.Sprintf("ツール `%s` の有効化に失敗しました: %v", toolID, err), nil
+			}
+			return true, fmt.Sprintf("ツール `%s` (%s) を有効化しました。", meta.ID, toolDisplayName(meta)), nil
+		case "rollback":
+			meta, err := e.RollbackTool(toolID)
+			if err != nil {
+				return true, fmt.Sprintf("ツール `%s` のロールバックに失敗しました: %v", toolID, err), nil
+			}
+			return true, fmt.Sprintf("ツール `%s` (%s) を直前のバックアップへロールバックしました。", meta.ID, toolDisplayName(meta)), nil
+		case "delete":
+			if err := e.DeleteTool(ctx, toolID, "command:/tool delete"); err != nil {
+				return true, fmt.Sprintf("ツール `%s` の削除に失敗しました: %v", toolID, err), nil
+			}
+			return true, fmt.Sprintf("ツール `%s` を削除しました。", toolID), nil
+		default:
+			return true, "使い方: `/tool <disable|enable|rollback|delete> <tool_id>`", nil
+		}
 
 	default:
 		return false, "", nil

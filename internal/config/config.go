@@ -29,6 +29,7 @@ type Config struct {
 type PathsConfig struct {
 	DataDir        string `yaml:"data_dir"`
 	JobsDir        string `yaml:"jobs_dir"`
+	ToolsDir       string `yaml:"tools_dir"`
 	UVCacheDir     string `yaml:"uv_cache_dir"`
 	JobSecretsFile string `yaml:"job_secrets_file"`
 }
@@ -323,9 +324,21 @@ func (c *Config) AttachmentsDir() string {
 	return filepath.Join(c.Paths.DataDir, "attachments")
 }
 
-// EnsureDirs creates runtime directories (data_dir, jobs_dir, uv_cache_dir, attachments_dir) if missing.
+// ToolsDir returns the configured custom tools directory,
+// defaulting to a "tools" sibling of jobs_dir (e.g. "./tools").
+func (c *Config) ToolsDir() string {
+	if strings.TrimSpace(c.Paths.ToolsDir) != "" {
+		return c.Paths.ToolsDir
+	}
+	if strings.TrimSpace(c.Paths.JobsDir) != "" {
+		return filepath.Join(filepath.Dir(filepath.Clean(c.Paths.JobsDir)), "tools")
+	}
+	return "./tools"
+}
+
+// EnsureDirs creates runtime directories (data_dir, jobs_dir, tools_dir, uv_cache_dir, attachments_dir) if missing.
 func (c *Config) EnsureDirs() error {
-	for _, dir := range []string{c.Paths.DataDir, c.Paths.JobsDir, c.Paths.UVCacheDir, c.AttachmentsDir()} {
+	for _, dir := range []string{c.Paths.DataDir, c.Paths.JobsDir, c.ToolsDir(), c.Paths.UVCacheDir, c.AttachmentsDir()} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return fmt.Errorf("create dir %q: %w", dir, err)
 		}

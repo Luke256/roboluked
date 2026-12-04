@@ -7,6 +7,7 @@ timezone: "Asia/Tokyo"
 paths:
   data_dir: "./data"
   jobs_dir: "./jobs"
+  tools_dir: "./tools"
   uv_cache_dir: "./uv-cache"
   job_secrets_file: "./data/job_secrets.env"
 

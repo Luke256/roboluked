@@ -27,8 +27,10 @@ type registeredTool struct {
 
 // ToolRegistry manages tools exposed to the unified Agent.
 type ToolRegistry struct {
-	order []string
-	tools map[string]registeredTool
+	order       []string
+	tools       map[string]registeredTool
+	dynamicDefs func() []llm.ToolDef
+	dynamicExec func(ctx context.Context, name string, args map[string]any) (map[string]any, bool, error)
 }
 
 // NewToolRegistry creates an empty ToolRegistry.
@@ -46,25 +48,33 @@ func (r *ToolRegistry) Register(def llm.ToolDef, handler ToolHandler) {
 	r.tools[def.Name] = registeredTool{def: def, handler: handler}
 }
 
-// Definitions returns all registered tool schemas in registration order.
+// Definitions returns all registered tool schemas in registration order,
+// followed by any active dynamic custom tools.
 func (r *ToolRegistry) Definitions() []llm.ToolDef {
 	defs := make([]llm.ToolDef, 0, len(r.order))
 	for _, name := range r.order {
 		defs = append(defs, r.tools[name].def)
+	}
+	if r.dynamicDefs != nil {
+		defs = append(defs, r.dynamicDefs()...)
 	}
 	return defs
 }
 
 // Execute invokes the named tool. Errors are returned both via map or error for caller formatting.
 func (r *ToolRegistry) Execute(ctx context.Context, name string, args map[string]any) (map[string]any, error) {
-	t, ok := r.tools[name]
-	if !ok {
-		return nil, fmt.Errorf("unknown tool %q", name)
-	}
 	if args == nil {
 		args = map[string]any{}
 	}
-	return t.handler(ctx, args)
+	if t, ok := r.tools[name]; ok {
+		return t.handler(ctx, args)
+	}
+	if r.dynamicExec != nil {
+		if out, handled, err := r.dynamicExec(ctx, name, args); handled {
+			return out, err
+		}
+	}
+	return nil, fmt.Errorf("unknown tool %q", name)
 }
 
 // NewStandardToolRegistry builds the 9 standard tools specified in SPEC.md Section 8.
@@ -388,6 +398,9 @@ func NewStandardToolRegistry(eng *Engine, httpClient *http.Client, fetchMaxChars
 		}
 		return redactToolOutput(eng, out), nil
 	})
+
+	// 12. Custom tool management + dynamic tool_<id> execution
+	registerCustomToolManagementTools(reg, eng)
 
 	return reg
 }

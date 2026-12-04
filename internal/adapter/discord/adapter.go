@@ -417,7 +417,7 @@ func (a *Adapter) handleInteractionCreate(i *discordgo.Interaction) {
 	)
 	if isApprove {
 		reqID := strings.TrimPrefix(customID, approvalApprovePrefix)
-		meta, err := a.engine.Approve(ctx, reqID, actor)
+		res, err := a.engine.ApproveRequest(ctx, reqID, actor)
 		if err != nil {
 			switch {
 			case errors.Is(err, db.ErrApprovalNotPending):
@@ -431,10 +431,14 @@ func (a *Adapter) handleInteractionCreate(i *discordgo.Interaction) {
 				clearButtons = false
 			}
 		} else {
-			if strings.TrimSpace(meta.Name) != "" {
-				msg = fmt.Sprintf("承認完了 (`%s`): ジョブ `%s` (%s) を本番へ昇格しました。", reqID, meta.ID, meta.Name)
+			kindLabel := "ジョブ"
+			if res.Kind == "tool" {
+				kindLabel = "ツール"
+			}
+			if strings.TrimSpace(res.Name) != "" {
+				msg = fmt.Sprintf("承認完了 (`%s`): %s `%s` (%s) を本番へ昇格しました。", reqID, kindLabel, res.ID, res.Name)
 			} else {
-				msg = fmt.Sprintf("承認完了 (`%s`): ジョブ `%s` を本番へ昇格しました。", reqID, meta.ID)
+				msg = fmt.Sprintf("承認完了 (`%s`): %s `%s` を本番へ昇格しました。", reqID, kindLabel, res.ID)
 			}
 			clearButtons = true
 		}
@@ -450,7 +454,13 @@ func (a *Adapter) handleInteractionCreate(i *discordgo.Interaction) {
 				clearButtons = false
 			}
 		} else {
-			msg = fmt.Sprintf("却下完了 (`%s`): ジョブ `%s` の変更案を却下しました。", reqID, approval.JobID)
+			kindLabel := "ジョブ"
+			targetID := approval.JobID
+			if toolID, isTool := core.ParseToolApprovalTarget(approval.JobID); isTool {
+				kindLabel = "ツール"
+				targetID = toolID
+			}
+			msg = fmt.Sprintf("却下完了 (`%s`): %s `%s` の変更案を却下しました。", reqID, kindLabel, targetID)
 			clearButtons = true
 		}
 	}
@@ -587,7 +597,13 @@ func clampDiscordText(s string) string {
 
 func formatApprovalMessage(req core.ApprovalPrompt) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "**承認リクエスト** (`%s`)\nジョブ: `%s`\n概要: %s", req.RequestID, req.JobID, req.Summary)
+	kindLabel := "ジョブ"
+	targetID := req.JobID
+	if toolID, isTool := core.ParseToolApprovalTarget(req.JobID); isTool {
+		kindLabel = "ツール"
+		targetID = toolID
+	}
+	fmt.Fprintf(&b, "**承認リクエスト** (`%s`)\n%s: `%s`\n概要: %s", req.RequestID, kindLabel, targetID, req.Summary)
 	cs := core.ExtractDraftChangeSummary(req.Payload)
 	if cs != nil {
 		actionLabel := "新規作成"

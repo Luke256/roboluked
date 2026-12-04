@@ -1102,3 +1102,52 @@ func TestDiscordApprovalInNotificationOnlyChannel(t *testing.T) {
 		t.Fatalf("promoted job = (%+v, %v), want active", meta, err)
 	}
 }
+
+func TestCustomToolApprovalCardAndInteraction(t *testing.T) {
+	ctx := context.Background()
+	mock := &mockLLM{}
+	adapter, sess, eng := setupDiscordTest(t, mock)
+
+	script := "# /// script\n# dependencies = []\n# ///\nimport json\nprint(json.dumps({'ok': True}))\n"
+	if _, _, err := eng.CustomTools().SaveDraftPatch("sqlite_query", map[string]any{
+		"name":                "SQLite読み取り",
+		"description":         "SQLiteを読む",
+		"accepts_attachments": true,
+	}, &script, false); err != nil {
+		t.Fatalf("SaveDraftPatch: %v", err)
+	}
+	ap, err := eng.RequestToolApproval(ctx, "sqlite_query", "SQLite読み取りツールを作成します", "{}")
+	if err != nil {
+		t.Fatalf("RequestToolApproval: %v", err)
+	}
+
+	if len(sess.sent) != 1 {
+		t.Fatalf("sent approval cards = %d, want 1", len(sess.sent))
+	}
+	card := sess.sent[0].content
+	for _, want := range []string{"ツール: `sqlite_query`", "accepts_attachments: true", "```python"} {
+		if !strings.Contains(card, want) {
+			t.Errorf("approval card missing %q:\n%s", want, card)
+		}
+	}
+
+	// Simulate owner clicking Approve button on the Discord card.
+	inter := &discordgo.Interaction{
+		Type: discordgo.InteractionMessageComponent,
+		Member: &discordgo.Member{
+			User: &discordgo.User{ID: "owner-1"},
+		},
+		Data: discordgo.MessageComponentInteractionData{
+			CustomID: approvalApprovePrefix + ap.RequestID,
+		},
+	}
+	adapter.handleInteractionCreate(inter)
+
+	if len(sess.interactionEdits) != 1 || sess.interactionEdits[0].Content == nil || !strings.Contains(*sess.interactionEdits[0].Content, "ツール `sqlite_query` (SQLite読み取り) を本番へ昇格しました") {
+		t.Fatalf("unexpected approval interaction edit: %+v", sess.interactionEdits)
+	}
+	promoted, err := eng.CustomTools().GetTool("sqlite_query")
+	if err != nil || promoted.Status != core.ToolStatusActive {
+		t.Fatalf("promoted tool = (%+v, %v), want active", promoted, err)
+	}
+}

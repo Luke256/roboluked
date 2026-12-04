@@ -42,6 +42,18 @@ func EventDepth(ctx context.Context) int {
 // ScriptRunnerFunc matches RunScript's signature for dependency injection in tests if desired.
 type ScriptRunnerFunc func(ctx context.Context, cfg *config.Config, job JobMeta, input RunScriptInput) (RunScriptResult, error)
 
+// ToolRunnerFunc matches RunToolScript's signature for dependency injection in tests if desired.
+type ToolRunnerFunc func(ctx context.Context, cfg *config.Config, tool ToolMeta, input RunToolInput) (RunToolResult, error)
+
+// ApprovalResult describes the promoted target of an approval request (either "job" or "tool").
+type ApprovalResult struct {
+	Kind string    // "job" or "tool"
+	ID   string    // job ID or tool ID
+	Name string    // display name
+	Job  *JobMeta  // populated when Kind == "job"
+	Tool *ToolMeta // populated when Kind == "tool"
+}
+
 // EngineOption customizes Engine construction (primarily for deterministic clocks or hooks).
 type EngineOption func(*Engine)
 
@@ -63,6 +75,15 @@ func WithScriptRunner(fn ScriptRunnerFunc) EngineOption {
 	}
 }
 
+// WithToolRunner overrides the custom tool execution function (defaults to RunToolScript).
+func WithToolRunner(fn ToolRunnerFunc) EngineOption {
+	return func(e *Engine) {
+		if fn != nil {
+			e.toolRunner = fn
+		}
+	}
+}
+
 // WithBusyRetryDelay overrides the retry interval when a `once` or `next_run`
 // trigger fires while the same job is already running.
 func WithBusyRetryDelay(d time.Duration) EngineOption {
@@ -79,12 +100,14 @@ type Engine struct {
 	cfg            *config.Config
 	db             *db.DB
 	jobs           *JobManager
+	customTools    *CustomToolManager
 	attachments    *AttachmentManager
 	scheduler      *Scheduler
 	dispatcher     *Dispatcher
 	loc            *time.Location
 	now            func() time.Time
 	runner         ScriptRunnerFunc
+	toolRunner     ToolRunnerFunc
 	busyRetryDelay time.Duration
 
 	agentMu sync.RWMutex
@@ -131,6 +154,7 @@ func NewEngine(cfg *config.Config, coreDB *db.DB, opts ...EngineOption) (*Engine
 		loc:            loc,
 		now:            time.Now,
 		runner:         RunScript,
+		toolRunner:     RunToolScript,
 		busyRetryDelay: 1 * time.Second,
 		running:        make(map[string]bool),
 		lastEventAt:    make(map[string]time.Time),
@@ -144,6 +168,10 @@ func NewEngine(cfg *config.Config, coreDB *db.DB, opts ...EngineOption) (*Engine
 	if err != nil {
 		return nil, err
 	}
+	tm, err := NewCustomToolManager(cfg, coreDB, e.now)
+	if err != nil {
+		return nil, err
+	}
 	am, err := NewAttachmentManager(cfg, coreDB, e.now)
 	if err != nil {
 		return nil, err
@@ -153,6 +181,7 @@ func NewEngine(cfg *config.Config, coreDB *db.DB, opts ...EngineOption) (*Engine
 		return nil, err
 	}
 	e.jobs = jm
+	e.customTools = tm
 	e.attachments = am
 	e.dispatcher = disp
 	e.scheduler = NewScheduler(jm, loc, e.now, e.onScheduledTrigger, e.onExpiredOnce)
@@ -162,6 +191,7 @@ func NewEngine(cfg *config.Config, coreDB *db.DB, opts ...EngineOption) (*Engine
 func (e *Engine) Config() *config.Config          { return e.cfg }
 func (e *Engine) DB() *db.DB                      { return e.db }
 func (e *Engine) Jobs() *JobManager               { return e.jobs }
+func (e *Engine) CustomTools() *CustomToolManager { return e.customTools }
 func (e *Engine) Attachments() *AttachmentManager { return e.attachments }
 func (e *Engine) Scheduler() *Scheduler           { return e.scheduler }
 func (e *Engine) Dispatcher() *Dispatcher         { return e.dispatcher }
@@ -408,6 +438,164 @@ func (e *Engine) Approve(ctx context.Context, requestID, resolvedBy string) (Job
 		requestID, resolvedBy, meta.ID, meta.Status, FormatTriggersSummary(meta.Triggers))
 	e.scheduler.SyncJob(meta)
 	return meta, nil
+}
+
+// ApproveRequest atomically approves a pending job or custom tool approval request,
+// promotes its draft files, and returns a unified ApprovalResult.
+func (e *Engine) ApproveRequest(ctx context.Context, requestID, resolvedBy string) (ApprovalResult, error) {
+	if e.db == nil {
+		return ApprovalResult{}, errors.New("core db is not configured")
+	}
+	ap, err := e.db.GetApproval(ctx, requestID)
+	if err != nil {
+		return ApprovalResult{}, err
+	}
+	if _, isTool := ParseToolApprovalTarget(ap.JobID); isTool {
+		meta, err := e.customTools.PromoteDraft(ctx, requestID, resolvedBy)
+		if err != nil {
+			return ApprovalResult{}, err
+		}
+		log.Printf("engine: approved tool request %q by %s -> promoted tool %q (status=%s accepts_attachments=%t)",
+			requestID, resolvedBy, meta.ID, meta.Status, meta.AcceptsAttachments)
+		return ApprovalResult{
+			Kind: "tool",
+			ID:   meta.ID,
+			Name: meta.Name,
+			Tool: &meta,
+		}, nil
+	}
+	meta, err := e.Approve(ctx, requestID, resolvedBy)
+	if err != nil {
+		return ApprovalResult{}, err
+	}
+	return ApprovalResult{
+		Kind: "job",
+		ID:   meta.ID,
+		Name: meta.Name,
+		Job:  &meta,
+	}, nil
+}
+
+// RequestToolApproval creates a pending approval record for a custom tool draft and notifies all FrontendSinks.
+func (e *Engine) RequestToolApproval(ctx context.Context, toolID, summary, payloadJSON string) (db.Approval, error) {
+	approval, err := e.customTools.CreateApprovalRequest(ctx, toolID, summary, payloadJSON)
+	if err != nil {
+		return db.Approval{}, err
+	}
+	if err := e.dispatcher.DispatchApprovalRequest(ctx, ApprovalPrompt{
+		RequestID: approval.RequestID,
+		JobID:     approval.JobID,
+		Summary:   approval.Summary,
+		Payload:   approval.PayloadJSON,
+	}); err != nil {
+		return approval, err
+	}
+	return approval, nil
+}
+
+// DiscardToolDraft removes saved draft files for toolID and marks pending tool approvals as revised.
+func (e *Engine) DiscardToolDraft(ctx context.Context, toolID, resolvedBy string) (bool, error) {
+	return e.customTools.DiscardDraft(ctx, toolID, resolvedBy)
+}
+
+// DisableTool transitions a custom tool to disabled status so Agent cannot invoke it.
+func (e *Engine) DisableTool(toolID string) (ToolMeta, error) {
+	return e.customTools.DisableTool(toolID)
+}
+
+// EnableTool transitions a custom tool back to active status.
+func (e *Engine) EnableTool(toolID string) (ToolMeta, error) {
+	return e.customTools.EnableTool(toolID)
+}
+
+// RollbackTool restores a custom tool from its *.prev backup files.
+func (e *Engine) RollbackTool(toolID string) (ToolMeta, error) {
+	meta, err := e.customTools.RollbackTool(toolID)
+	if err != nil {
+		return ToolMeta{}, err
+	}
+	log.Printf("engine: rolled back tool %q from .prev backup (status=%s)", meta.ID, meta.Status)
+	return meta, nil
+}
+
+// DeleteTool removes a custom tool directory completely.
+func (e *Engine) DeleteTool(ctx context.Context, toolID, resolvedBy string) error {
+	if err := e.customTools.DeleteTool(ctx, toolID, resolvedBy); err != nil {
+		return err
+	}
+	log.Printf("engine: deleted tool %q (by=%s)", toolID, resolvedBy)
+	return nil
+}
+
+// DryRunCustomTool executes a custom tool in dry_run mode (without exposing real attachment files).
+func (e *Engine) DryRunCustomTool(ctx context.Context, toolID string, input RunToolInput, attachmentIDs []string) (RunToolResult, error) {
+	input.DryRun = true
+	dir, err := e.customTools.ToolDir(toolID)
+	if err != nil {
+		return RunToolResult{}, err
+	}
+	var tool ToolMeta
+	if input.UseDraft && fileExists(filepath.Join(dir, "meta.draft.json")) {
+		tool, err = LoadToolMeta(filepath.Join(dir, "meta.draft.json"))
+		if err != nil {
+			return RunToolResult{}, err
+		}
+	} else {
+		tool, err = e.customTools.GetTool(toolID)
+		if err != nil {
+			return RunToolResult{}, err
+		}
+	}
+	if len(attachmentIDs) > 0 {
+		if !tool.AcceptsAttachments {
+			return RunToolResult{}, fmt.Errorf("tool %q does not accept attachments (accepts_attachments=false)", tool.ID)
+		}
+		atts, err := e.resolveJobAttachments(ctx, attachmentIDs, false)
+		if err != nil {
+			return RunToolResult{}, err
+		}
+		input.Attachments = atts
+	}
+	return e.toolRunner(ctx, e.cfg, tool, input)
+}
+
+// ExecuteCustomTool executes an approved active custom tool synchronously on behalf of the Agent,
+// returning its parsed JSON output directly without dispatching notifications or mutating schedules.
+func (e *Engine) ExecuteCustomTool(ctx context.Context, toolID string, args map[string]any, attachmentIDs []string) (RunToolResult, error) {
+	tool, err := e.customTools.GetTool(toolID)
+	if err != nil {
+		return RunToolResult{}, err
+	}
+	if tool.Status != ToolStatusActive {
+		return RunToolResult{}, fmt.Errorf("%w: %s (status=%s)", ErrToolDisabled, tool.ID, tool.Status)
+	}
+	var atts []ScriptAttachment
+	if len(attachmentIDs) > 0 {
+		if !tool.AcceptsAttachments {
+			return RunToolResult{}, fmt.Errorf("tool %q does not accept attachments (accepts_attachments=false)", tool.ID)
+		}
+		validatedIDs, err := ValidateAttachmentIDs(attachmentIDs)
+		if err != nil {
+			return RunToolResult{}, err
+		}
+		resolved, err := e.resolveJobAttachments(ctx, validatedIDs, true)
+		if err != nil {
+			return RunToolResult{}, err
+		}
+		atts = resolved
+	}
+	res, runErr := e.toolRunner(ctx, e.cfg, tool, RunToolInput{
+		Args:        args,
+		DryRun:      false,
+		UseDraft:    false,
+		Attachments: atts,
+	})
+	if runErr != nil {
+		log.Printf("engine: custom tool %q failed in %dms (exit=%d): %v", tool.ID, res.Duration.Milliseconds(), res.ExitCode, runErr)
+	} else {
+		log.Printf("engine: custom tool %q succeeded in %dms", tool.ID, res.Duration.Milliseconds())
+	}
+	return res, runErr
 }
 
 // Reject atomically rejects a pending approval request.

@@ -109,6 +109,62 @@ type RunScriptResult struct {
 	StderrTruncated bool
 }
 
+// RunToolInput specifies invocation parameters for RunToolScript.
+type RunToolInput struct {
+	Args        map[string]any
+	DryRun      bool
+	UseDraft    bool
+	Attachments []ScriptAttachment
+}
+
+// ToolScriptContext is the "context" object passed to a custom tool script on stdin.
+type ToolScriptContext struct {
+	DryRun      bool               `json:"dry_run"`
+	Attachments []ScriptAttachment `json:"attachments,omitempty"`
+}
+
+// ToolScriptInput is the JSON document passed to a custom tool script on stdin.
+type ToolScriptInput struct {
+	Args    map[string]any    `json:"args"`
+	Context ToolScriptContext `json:"context"`
+}
+
+// RunToolResult captures a custom tool execution outcome, logs, timing, and parsed JSON output.
+type RunToolResult struct {
+	Output          map[string]any
+	Stdout          string
+	Stderr          string
+	ExitCode        int
+	Duration        time.Duration
+	TimedOut        bool
+	StdoutTruncated bool
+	StderrTruncated bool
+}
+
+type sandboxSpec struct {
+	workDir     string
+	scriptPath  string
+	idEnvName   string
+	idValue     string
+	envKeys     []string
+	useDB       bool
+	timeoutSec  int
+	dryRun      bool
+	attachments []ScriptAttachment
+	buildStdin  func(staged []ScriptAttachment) ([]byte, error)
+}
+
+type sandboxResult struct {
+	stdoutBytes     []byte
+	stdout          string
+	stderr          string
+	exitCode        int
+	duration        time.Duration
+	timedOut        bool
+	stdoutTruncated bool
+	stderrTruncated bool
+}
+
 // RunScript executes a job's Python script via `uv run` with strict environment variable
 // whitelist isolation, timeout enforcement, output size capping, dry-run DB copy protection,
 // and stdin/stdout JSON serialization.
@@ -124,63 +180,7 @@ func RunScript(ctx context.Context, cfg *config.Config, job JobMeta, input RunSc
 	if err != nil {
 		return RunScriptResult{}, fmt.Errorf("resolve job dir: %w", err)
 	}
-	scriptPath := filepath.Join(jobDir, "script.py")
-	if input.UseDraft {
-		draftScriptPath := filepath.Join(jobDir, "script.draft.py")
-		if fileExists(draftScriptPath) {
-			scriptPath = draftScriptPath
-		} else if !fileExists(scriptPath) {
-			// Preserve explicit draft path in error when neither draft nor production script exists.
-			scriptPath = draftScriptPath
-		}
-	}
-	if _, err := os.Stat(scriptPath); err != nil {
-		return RunScriptResult{}, fmt.Errorf("script %q unavailable: %w", scriptPath, err)
-	}
-
-	uvCacheDir, err := filepath.Abs(cfg.Paths.UVCacheDir)
-	if err != nil {
-		return RunScriptResult{}, fmt.Errorf("resolve uv_cache_dir: %w", err)
-	}
-	if err := os.MkdirAll(uvCacheDir, 0o755); err != nil {
-		return RunScriptResult{}, fmt.Errorf("create uv_cache_dir %q: %w", uvCacheDir, err)
-	}
-
-	// Per-run isolated temp directory (for HOME, Windows TEMP, dry-run DB copy, and read-only attachment copies).
-	runTmpDir, err := os.MkdirTemp("", "roboluked-run-*")
-	if err != nil {
-		return RunScriptResult{}, fmt.Errorf("create run temp dir: %w", err)
-	}
-	defer func() { removeDirWritable(runTmpDir) }()
-
-	homeDir := filepath.Join(runTmpDir, "home")
-	if err := os.MkdirAll(homeDir, 0o700); err != nil {
-		return RunScriptResult{}, fmt.Errorf("create isolated home dir: %w", err)
-	}
-
-	var jobDBPath string
-	if job.UseDB {
-		prodDBPath := filepath.Join(jobDir, "data.db")
-		if input.DryRun {
-			tmpDBPath := filepath.Join(runTmpDir, "data.db")
-			if err := snapshotSQLiteIfExists(ctx, prodDBPath, tmpDBPath); err != nil {
-				return RunScriptResult{}, fmt.Errorf("prepare dry-run db copy: %w", err)
-			}
-			jobDBPath = tmpDBPath
-		} else {
-			jobDBPath = prodDBPath
-		}
-	}
-
-	env, err := buildWhitelistedEnv(cfg, job, homeDir, runTmpDir, uvCacheDir, jobDBPath)
-	if err != nil {
-		return RunScriptResult{}, err
-	}
-
-	ctxAttachments, err := stageScriptAttachments(runTmpDir, input.DryRun, input.Attachments)
-	if err != nil {
-		return RunScriptResult{}, err
-	}
+	scriptPath := resolveScriptPath(jobDir, input.UseDraft)
 
 	args := job.Args
 	if input.ArgsOverride != nil {
@@ -189,22 +189,196 @@ func RunScript(ctx context.Context, cfg *config.Config, job JobMeta, input RunSc
 	if args == nil {
 		args = map[string]any{}
 	}
-	stdinPayload := ScriptInput{
-		Args: args,
-		Context: ScriptContext{
-			Trigger:      input.Trigger,
-			EventName:    input.EventName,
-			EventPayload: input.EventPayload,
-			DryRun:       input.DryRun,
-			Attachments:  ctxAttachments,
+
+	sres, runErr := runPythonSandbox(ctx, cfg, sandboxSpec{
+		workDir:     jobDir,
+		scriptPath:  scriptPath,
+		idEnvName:   "JOB_ID",
+		idValue:     job.ID,
+		envKeys:     job.EnvKeys,
+		useDB:       job.UseDB,
+		timeoutSec:  job.TimeoutSeconds,
+		dryRun:      input.DryRun,
+		attachments: input.Attachments,
+		buildStdin: func(staged []ScriptAttachment) ([]byte, error) {
+			return json.Marshal(ScriptInput{
+				Args: args,
+				Context: ScriptContext{
+					Trigger:      input.Trigger,
+					EventName:    input.EventName,
+					EventPayload: input.EventPayload,
+					DryRun:       input.DryRun,
+					Attachments:  staged,
+				},
+			})
 		},
+	})
+	res := RunScriptResult{
+		Stdout:          sres.stdout,
+		Stderr:          sres.stderr,
+		ExitCode:        sres.exitCode,
+		Duration:        sres.duration,
+		TimedOut:        sres.timedOut,
+		StdoutTruncated: sres.stdoutTruncated,
+		StderrTruncated: sres.stderrTruncated,
 	}
-	stdinBytes, err := json.Marshal(stdinPayload)
-	if err != nil {
-		return RunScriptResult{}, fmt.Errorf("marshal stdin payload: %w", err)
+	if runErr != nil {
+		return res, runErr
 	}
 
-	timeoutSec := job.TimeoutSeconds
+	trimmed := bytes.TrimSpace(sres.stdoutBytes)
+	if len(trimmed) == 0 {
+		return res, fmt.Errorf("%w: empty stdout", ErrInvalidScriptOutput)
+	}
+	var out *ScriptOutput
+	if err := json.Unmarshal(trimmed, &out); err != nil {
+		return res, fmt.Errorf("%w: %v", ErrInvalidScriptOutput, err)
+	}
+	if out == nil {
+		return res, fmt.Errorf("%w: expected a JSON object, got null", ErrInvalidScriptOutput)
+	}
+	res.Output = out
+	return res, nil
+}
+
+// RunToolScript executes a custom tool's Python script via the shared `uv run` sandbox.
+// Unlike jobs, custom tools return any JSON object on stdout directly to the Agent.
+func RunToolScript(ctx context.Context, cfg *config.Config, tool ToolMeta, input RunToolInput) (RunToolResult, error) {
+	if cfg == nil {
+		return RunToolResult{}, errors.New("config must not be nil")
+	}
+	if err := ValidateToolID(tool.ID); err != nil {
+		return RunToolResult{}, err
+	}
+
+	toolDir, err := filepath.Abs(filepath.Join(cfg.ToolsDir(), tool.ID))
+	if err != nil {
+		return RunToolResult{}, fmt.Errorf("resolve tool dir: %w", err)
+	}
+	scriptPath := resolveScriptPath(toolDir, input.UseDraft)
+
+	args := input.Args
+	if args == nil {
+		args = map[string]any{}
+	}
+
+	sres, runErr := runPythonSandbox(ctx, cfg, sandboxSpec{
+		workDir:     toolDir,
+		scriptPath:  scriptPath,
+		idEnvName:   "TOOL_ID",
+		idValue:     tool.ID,
+		envKeys:     tool.EnvKeys,
+		useDB:       false,
+		timeoutSec:  tool.TimeoutSeconds,
+		dryRun:      input.DryRun,
+		attachments: input.Attachments,
+		buildStdin: func(staged []ScriptAttachment) ([]byte, error) {
+			return json.Marshal(ToolScriptInput{
+				Args: args,
+				Context: ToolScriptContext{
+					DryRun:      input.DryRun,
+					Attachments: staged,
+				},
+			})
+		},
+	})
+	res := RunToolResult{
+		Stdout:          sres.stdout,
+		Stderr:          sres.stderr,
+		ExitCode:        sres.exitCode,
+		Duration:        sres.duration,
+		TimedOut:        sres.timedOut,
+		StdoutTruncated: sres.stdoutTruncated,
+		StderrTruncated: sres.stderrTruncated,
+	}
+	if runErr != nil {
+		return res, runErr
+	}
+
+	trimmed := bytes.TrimSpace(sres.stdoutBytes)
+	if len(trimmed) == 0 {
+		return res, fmt.Errorf("%w: empty stdout", ErrInvalidScriptOutput)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(trimmed, &out); err != nil {
+		return res, fmt.Errorf("%w: %v", ErrInvalidScriptOutput, err)
+	}
+	if out == nil {
+		return res, fmt.Errorf("%w: expected a JSON object, got null", ErrInvalidScriptOutput)
+	}
+	res.Output = out
+	return res, nil
+}
+
+func resolveScriptPath(dir string, useDraft bool) string {
+	scriptPath := filepath.Join(dir, "script.py")
+	if useDraft {
+		draftScriptPath := filepath.Join(dir, "script.draft.py")
+		if fileExists(draftScriptPath) {
+			return draftScriptPath
+		}
+		if !fileExists(scriptPath) {
+			return draftScriptPath
+		}
+	}
+	return scriptPath
+}
+
+func runPythonSandbox(ctx context.Context, cfg *config.Config, spec sandboxSpec) (sandboxResult, error) {
+	if _, err := os.Stat(spec.scriptPath); err != nil {
+		return sandboxResult{}, fmt.Errorf("script %q unavailable: %w", spec.scriptPath, err)
+	}
+
+	uvCacheDir, err := filepath.Abs(cfg.Paths.UVCacheDir)
+	if err != nil {
+		return sandboxResult{}, fmt.Errorf("resolve uv_cache_dir: %w", err)
+	}
+	if err := os.MkdirAll(uvCacheDir, 0o755); err != nil {
+		return sandboxResult{}, fmt.Errorf("create uv_cache_dir %q: %w", uvCacheDir, err)
+	}
+
+	// Per-run isolated temp directory (for HOME, Windows TEMP, dry-run DB copy, and read-only attachment copies).
+	runTmpDir, err := os.MkdirTemp("", "roboluked-run-*")
+	if err != nil {
+		return sandboxResult{}, fmt.Errorf("create run temp dir: %w", err)
+	}
+	defer func() { removeDirWritable(runTmpDir) }()
+
+	homeDir := filepath.Join(runTmpDir, "home")
+	if err := os.MkdirAll(homeDir, 0o700); err != nil {
+		return sandboxResult{}, fmt.Errorf("create isolated home dir: %w", err)
+	}
+
+	var jobDBPath string
+	if spec.useDB {
+		prodDBPath := filepath.Join(spec.workDir, "data.db")
+		if spec.dryRun {
+			tmpDBPath := filepath.Join(runTmpDir, "data.db")
+			if err := snapshotSQLiteIfExists(ctx, prodDBPath, tmpDBPath); err != nil {
+				return sandboxResult{}, fmt.Errorf("prepare dry-run db copy: %w", err)
+			}
+			jobDBPath = tmpDBPath
+		} else {
+			jobDBPath = prodDBPath
+		}
+	}
+
+	env, err := buildWhitelistedEnv(cfg, spec.idEnvName, spec.idValue, spec.envKeys, spec.useDB, homeDir, runTmpDir, uvCacheDir, jobDBPath)
+	if err != nil {
+		return sandboxResult{}, err
+	}
+
+	ctxAttachments, err := stageScriptAttachments(runTmpDir, spec.dryRun, spec.attachments)
+	if err != nil {
+		return sandboxResult{}, err
+	}
+
+	stdinBytes, err := spec.buildStdin(ctxAttachments)
+	if err != nil {
+		return sandboxResult{}, fmt.Errorf("marshal stdin payload: %w", err)
+	}
+
+	timeoutSec := spec.timeoutSec
 	if timeoutSec <= 0 {
 		timeoutSec = cfg.Runner.DefaultTimeoutSeconds
 	}
@@ -221,9 +395,9 @@ func RunScript(ctx context.Context, cfg *config.Config, job JobMeta, input RunSc
 	stdoutBuf := newLimitedBuffer(maxOutputBytes)
 	stderrBuf := newLimitedBuffer(maxOutputBytes)
 
-	cmd := exec.CommandContext(runCtx, "uv", "run", "--no-project", "--quiet", scriptPath)
-	cmd.Dir = jobDir
-	if input.DryRun {
+	cmd := exec.CommandContext(runCtx, "uv", "run", "--no-project", "--quiet", spec.scriptPath)
+	cmd.Dir = spec.workDir
+	if spec.dryRun {
 		cmd.Dir = runTmpDir
 	}
 	cmd.Env = env
@@ -235,53 +409,46 @@ func RunScript(ctx context.Context, cfg *config.Config, job JobMeta, input RunSc
 	runErr := runProcess(cmd)
 	duration := time.Since(start)
 
-	res := RunScriptResult{
-		Stdout:          stdoutBuf.String(),
-		Stderr:          stderrBuf.String(),
-		Duration:        duration,
-		StdoutTruncated: stdoutBuf.truncated,
-		StderrTruncated: stderrBuf.truncated,
+	res := sandboxResult{
+		stdoutBytes:     stdoutBuf.Bytes(),
+		stdout:          stdoutBuf.String(),
+		stderr:          stderrBuf.String(),
+		duration:        duration,
+		stdoutTruncated: stdoutBuf.truncated,
+		stderrTruncated: stderrBuf.truncated,
 	}
 
-	if !input.DryRun {
-		_ = writeLastRunLog(filepath.Join(jobDir, "last_run.log"), res)
+	if !spec.dryRun {
+		_ = writeLastRunLog(filepath.Join(spec.workDir, "last_run.log"), RunScriptResult{
+			Stdout:          res.stdout,
+			Stderr:          res.stderr,
+			StdoutTruncated: res.stdoutTruncated,
+			StderrTruncated: res.stderrTruncated,
+		})
 	}
 
 	if runErr != nil {
 		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-			res.TimedOut = true
-			res.ExitCode = -1
+			res.timedOut = true
+			res.exitCode = -1
 			return res, fmt.Errorf("%w after %ds", ErrScriptTimeout, timeoutSec)
 		}
 		var exitErr *exec.ExitError
 		if errors.As(runErr, &exitErr) {
-			res.ExitCode = exitErr.ExitCode()
-			return res, fmt.Errorf("%w (exit code %d)", ErrScriptFailed, res.ExitCode)
+			res.exitCode = exitErr.ExitCode()
+			return res, fmt.Errorf("%w (exit code %d)", ErrScriptFailed, res.exitCode)
 		}
-		res.ExitCode = -1
-		return res, fmt.Errorf("run script %q: %w", job.ID, runErr)
+		res.exitCode = -1
+		return res, fmt.Errorf("run script %q: %w", spec.idValue, runErr)
 	}
 
-	if res.StdoutTruncated {
+	if res.stdoutTruncated {
 		return res, fmt.Errorf("%w (%d bytes)", ErrOutputLimitExceeded, maxOutputBytes)
 	}
-
-	trimmed := bytes.TrimSpace(stdoutBuf.Bytes())
-	if len(trimmed) == 0 {
-		return res, fmt.Errorf("%w: empty stdout", ErrInvalidScriptOutput)
-	}
-	var out *ScriptOutput
-	if err := json.Unmarshal(trimmed, &out); err != nil {
-		return res, fmt.Errorf("%w: %v", ErrInvalidScriptOutput, err)
-	}
-	if out == nil {
-		return res, fmt.Errorf("%w: expected a JSON object, got null", ErrInvalidScriptOutput)
-	}
-	res.Output = out
 	return res, nil
 }
 
-func buildWhitelistedEnv(cfg *config.Config, job JobMeta, homeDir, runTmpDir, uvCacheDir, jobDBPath string) ([]string, error) {
+func buildWhitelistedEnv(cfg *config.Config, idEnvName, idValue string, envKeys []string, useDB bool, homeDir, runTmpDir, uvCacheDir, jobDBPath string) ([]string, error) {
 	tz := cfg.Timezone
 	if strings.TrimSpace(tz) == "" {
 		tz = "UTC"
@@ -293,7 +460,7 @@ func buildWhitelistedEnv(cfg *config.Config, job JobMeta, homeDir, runTmpDir, uv
 		"TZ=" + tz,
 		"UV_CACHE_DIR=" + uvCacheDir,
 		"HOME=" + homeDir,
-		"JOB_ID=" + job.ID,
+		idEnvName + "=" + idValue,
 	}
 
 	if runtime.GOOS == "windows" {
@@ -312,11 +479,11 @@ func buildWhitelistedEnv(cfg *config.Config, job JobMeta, homeDir, runTmpDir, uv
 		}
 	}
 
-	if job.UseDB && jobDBPath != "" {
+	if useDB && jobDBPath != "" {
 		env = append(env, "JOB_DB_PATH="+jobDBPath)
 	}
 
-	if len(job.EnvKeys) > 0 {
+	if len(envKeys) > 0 {
 		var secrets map[string]string
 		if cfg.Paths.JobSecretsFile != "" {
 			loaded, err := config.LoadJobSecrets(cfg.Paths.JobSecretsFile)
@@ -325,14 +492,14 @@ func buildWhitelistedEnv(cfg *config.Config, job JobMeta, homeDir, runTmpDir, uv
 			}
 			secrets = loaded
 		}
-		seen := make(map[string]struct{}, len(job.EnvKeys))
-		for _, key := range job.EnvKeys {
+		seen := make(map[string]struct{}, len(envKeys))
+		for _, key := range envKeys {
 			key = strings.TrimSpace(key)
 			if key == "" {
 				continue
 			}
 			if _, reserved := reservedEnvKeys[strings.ToUpper(key)]; reserved {
-				return nil, fmt.Errorf("job %q env_keys contains reserved variable %q", job.ID, key)
+				return nil, fmt.Errorf("%q env_keys contains reserved variable %q", idValue, key)
 			}
 			if _, dup := seen[key]; dup {
 				continue

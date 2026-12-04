@@ -8,6 +8,7 @@
 /data/attachments/
 /uv-cache/
 /jobs/
+/tools/
 
 # Build & test artifacts
 roboluked
