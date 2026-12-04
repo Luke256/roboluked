@@ -53,6 +53,19 @@ type JobMeta struct {
 	UpdatedAt              time.Time      `json:"updated_at"`
 }
 
+var reservedEnvKeys = map[string]struct{}{
+	"PATH":         {},
+	"TZ":           {},
+	"UV_CACHE_DIR": {},
+	"HOME":         {},
+	"JOB_ID":       {},
+	"JOB_DB_PATH":  {},
+	"USERPROFILE":  {},
+	"TEMP":         {},
+	"TMP":          {},
+	"SYSTEMROOT":   {},
+}
+
 // ValidateJobID ensures a job ID is safe to use as a single directory name.
 func ValidateJobID(id string) error {
 	if id == "" {
@@ -65,6 +78,44 @@ func ValidateJobID(id string) error {
 		return fmt.Errorf("invalid job id %q: must not contain path separators", id)
 	}
 	return nil
+}
+
+// ValidateEnvKeys checks that env_keys contains no reserved runtime environment variables
+// and normalizes whitespace and duplicates.
+func ValidateEnvKeys(envKeys []string) ([]string, error) {
+	if len(envKeys) == 0 {
+		return []string{}, nil
+	}
+	seen := make(map[string]struct{}, len(envKeys))
+	out := make([]string, 0, len(envKeys))
+	for _, raw := range envKeys {
+		key := strings.TrimSpace(raw)
+		if key == "" {
+			return nil, errors.New("env_keys must not contain empty key names")
+		}
+		if _, reserved := reservedEnvKeys[strings.ToUpper(key)]; reserved {
+			return nil, fmt.Errorf("env_keys contains reserved variable %q", key)
+		}
+		if strings.ContainsAny(key, "=\r\n") {
+			return nil, fmt.Errorf("env_keys contains invalid variable name %q", key)
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, key)
+	}
+	return out, nil
+}
+
+// ValidateJobStatus verifies that status is a recognized JobStatus value.
+func ValidateJobStatus(status JobStatus) error {
+	switch status {
+	case "", JobStatusDraft, JobStatusActive, JobStatusPaused, JobStatusBroken, JobStatusArchived:
+		return nil
+	default:
+		return fmt.Errorf("unsupported job status %q", status)
+	}
 }
 
 // LoadJobMeta reads and parses a meta.json file.

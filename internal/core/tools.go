@@ -121,18 +121,43 @@ func NewStandardToolRegistry(eng *Engine, httpClient *http.Client, fetchMaxChars
 	// 4. save_draft
 	reg.Register(llm.ToolDef{
 		Name:        "save_draft",
-		Description: "Save script.draft.py and/or meta.draft.json for a new or existing job (does not activate until approved).",
+		Description: "Save script.draft.py and/or meta.draft.json for a new or existing job (does not activate until approved). For existing jobs, fields in meta are safely merged onto the current draft or production meta unless replace_meta=true.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"job_id": map[string]any{"type": "string", "description": "Job ID (safe directory name)"},
-				"meta":   map[string]any{"type": "object", "description": "Optional meta.draft.json object"},
-				"script": map[string]any{"type": "string", "description": "Optional PEP 723 Python script for script.draft.py"},
+				"job_id":       map[string]any{"type": "string", "description": "Job ID (safe directory name)"},
+				"meta":         map[string]any{"type": "object", "description": "Optional meta.draft.json object or partial patch (name, description, status, triggers [{type:'once'|'schedule'|'event', after, at, expr, name}], args, use_db, env_keys, timeout_seconds, max_consecutive_failures)"},
+				"script":       map[string]any{"type": "string", "description": "Optional PEP 723 Python script for script.draft.py (stdout must print a single JSON object; include notify:true to send notifications)"},
+				"replace_meta": map[string]any{"type": "boolean", "description": "If true, replace meta.draft.json instead of merging into existing job metadata (default false)"},
 			},
 			"required": []string{"job_id"},
 		},
 	}, func(_ context.Context, args map[string]any) (map[string]any, error) {
 		return toolSaveDraft(eng, args)
+	})
+
+	// 4b. discard_draft
+	reg.Register(llm.ToolDef{
+		Name:        "discard_draft",
+		Description: "Delete unsaved/unapproved draft files (meta.draft.json and script.draft.py) for a job and mark its pending approvals as revised.",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"job_id": map[string]any{"type": "string", "description": "Job ID whose draft files should be discarded"},
+			},
+			"required": []string{"job_id"},
+		},
+	}, func(ctx context.Context, args map[string]any) (map[string]any, error) {
+		jobID := stringArg(args, "job_id")
+		removed, err := eng.DiscardDraft(ctx, jobID, "agent:discard_draft")
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"ok":        true,
+			"job_id":    jobID,
+			"discarded": removed,
+		}, nil
 	})
 
 	// 5. dry_run
@@ -176,11 +201,15 @@ func NewStandardToolRegistry(eng *Engine, httpClient *http.Client, fetchMaxChars
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{
+		out := map[string]any{
 			"request_id": approval.RequestID,
 			"job_id":     approval.JobID,
 			"status":     approval.Status,
-		}, nil
+		}
+		if cs := ExtractDraftChangeSummary(approval.PayloadJSON); cs != nil {
+			out["change_summary"] = cs
+		}
+		return out, nil
 	})
 
 	// 7. save_memory
@@ -375,18 +404,13 @@ func toolSaveDraft(eng *Engine, args map[string]any) (map[string]any, error) {
 	if err := ValidateJobID(jobID); err != nil {
 		return nil, err
 	}
-	var metaPtr *JobMeta
+	var metaPatch map[string]any
 	if rawMeta, ok := args["meta"]; ok && rawMeta != nil {
-		b, err := json.Marshal(rawMeta)
-		if err != nil {
-			return nil, fmt.Errorf("marshal meta arg: %w", err)
+		m, ok := rawMeta.(map[string]any)
+		if !ok {
+			return nil, errors.New("meta must be a JSON object")
 		}
-		var m JobMeta
-		if err := json.Unmarshal(b, &m); err != nil {
-			return nil, fmt.Errorf("parse meta arg: %w", err)
-		}
-		m.ID = jobID
-		metaPtr = &m
+		metaPatch = m
 	}
 	var scriptPtr *string
 	if rawScript, ok := args["script"]; ok && rawScript != nil {
@@ -396,10 +420,24 @@ func toolSaveDraft(eng *Engine, args map[string]any) (map[string]any, error) {
 		}
 		scriptPtr = &s
 	}
-	if err := eng.Jobs().SaveDraft(jobID, metaPtr, scriptPtr); err != nil {
+	replaceMeta := false
+	if rawReplace, ok := args["replace_meta"]; ok && rawReplace != nil {
+		b, ok := rawReplace.(bool)
+		if !ok {
+			return nil, errors.New("replace_meta must be a boolean")
+		}
+		replaceMeta = b
+	}
+	savedMeta, changedFields, err := eng.Jobs().SaveDraftPatch(jobID, metaPatch, scriptPtr, replaceMeta)
+	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"ok": true, "job_id": jobID}, nil
+	return redactToolOutput(eng, map[string]any{
+		"ok":             true,
+		"job_id":         jobID,
+		"changed_fields": changedFields,
+		"meta":           savedMeta,
+	}), nil
 }
 
 func toolDryRun(ctx context.Context, eng *Engine, args map[string]any) (map[string]any, error) {
@@ -409,7 +447,7 @@ func toolDryRun(ctx context.Context, eng *Engine, args map[string]any) (map[stri
 		return nil, err
 	}
 
-	useDraft := fileExists(filepath.Join(dir, "script.draft.py"))
+	useDraft := fileExists(filepath.Join(dir, "script.draft.py")) || fileExists(filepath.Join(dir, "meta.draft.json"))
 	if rawUseDraft, ok := args["use_draft"]; ok {
 		if b, ok := rawUseDraft.(bool); ok {
 			useDraft = b
@@ -442,6 +480,10 @@ func toolDryRun(ctx context.Context, eng *Engine, args map[string]any) (map[stri
 	}
 	if runErr != nil {
 		out["error"] = runErr.Error()
+	} else if res.Output != nil && !res.Output.Notify && strings.TrimSpace(res.Output.Message) != "" {
+		out["warnings"] = []string{
+			"output.message is set, but output.notify is false; scheduled runs will NOT send notifications unless the script outputs \"notify\": true",
+		}
 	}
 	return redactToolOutput(eng, out), nil
 }

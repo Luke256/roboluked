@@ -575,3 +575,96 @@ func mustJSON(v any) []byte {
 	b, _ := json.Marshal(v)
 	return b
 }
+
+func TestDryRunWarnsWhenMessageSetWithNotifyFalseAndSupportsMetaOnlyDraft(t *testing.T) {
+	cfg := setupTestEnv(t)
+	eng, _ := newTestEngine(t, cfg)
+	agent, err := NewAgent(eng, &scriptedLLM{})
+	if err != nil {
+		t.Fatalf("NewAgent: %v", err)
+	}
+	ctx := context.Background()
+
+	// 1. Script outputs message without notify:true -> dry_run must return a warning.
+	forgotNotifyScript := `# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+import json
+print(json.dumps({"message": "2分経ったよー！"}))
+`
+	if _, err := agent.Tools().Execute(ctx, "save_draft", map[string]any{
+		"job_id": "remind_test",
+		"meta": map[string]any{
+			"name":     "2分リマインド",
+			"triggers": []map[string]any{{"type": "once", "after": "2m"}},
+		},
+		"script": forgotNotifyScript,
+	}); err != nil {
+		t.Fatalf("save_draft: %v", err)
+	}
+
+	dryOut, err := agent.Tools().Execute(ctx, "dry_run", map[string]any{"job_id": "remind_test"})
+	if err != nil {
+		t.Fatalf("dry_run: %v", err)
+	}
+	warnings, _ := dryOut["warnings"].([]any)
+	if len(warnings) == 0 {
+		// Depending on redaction path (no secrets file), warnings may remain []string.
+		if ws, ok := dryOut["warnings"].([]string); !ok || len(ws) == 0 {
+			t.Fatalf("expected notify=false warning in dry_run output, got %+v", dryOut)
+		}
+	}
+
+	// 2. Promote a valid job, then edit only meta (args) and run dry_run without passing use_draft.
+	fixedScript := `# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+import json, sys
+inp = json.load(sys.stdin)
+print(json.dumps({"notify": True, "mode": "direct", "message": inp["args"].get("text", "default")}))
+`
+	if _, err := agent.Tools().Execute(ctx, "save_draft", map[string]any{
+		"job_id": "remind_test",
+		"meta": map[string]any{
+			"args": map[string]any{"text": "v1"},
+		},
+		"script": fixedScript,
+	}); err != nil {
+		t.Fatalf("save_draft v1: %v", err)
+	}
+	req, err := eng.RequestApproval(ctx, "remind_test", "promote v1", "{}")
+	if err != nil {
+		t.Fatalf("RequestApproval: %v", err)
+	}
+	if _, err := eng.Approve(ctx, req.RequestID, "discord:owner"); err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+
+	// Edit ONLY meta.args (no script.draft.py) -> dry_run defaults use_draft=true and runs prod script with draft args.
+	if _, err := agent.Tools().Execute(ctx, "save_draft", map[string]any{
+		"job_id": "remind_test",
+		"meta": map[string]any{
+			"args": map[string]any{"text": "v2-meta-only"},
+		},
+	}); err != nil {
+		t.Fatalf("save_draft meta-only: %v", err)
+	}
+	dryOut2, err := agent.Tools().Execute(ctx, "dry_run", map[string]any{"job_id": "remind_test"})
+	if err != nil {
+		t.Fatalf("dry_run meta-only: %v", err)
+	}
+	if dryOut2["error"] != nil {
+		t.Fatalf("unexpected dry_run error for meta-only draft: %+v", dryOut2)
+	}
+	if !strings.Contains(string(mustJSON(dryOut2)), "v2-meta-only") {
+		t.Fatalf("expected meta.draft.json args to be used in dry_run, got %+v", dryOut2)
+	}
+
+	// 3. discard_draft tool removes draft files.
+	discardOut, err := agent.Tools().Execute(ctx, "discard_draft", map[string]any{"job_id": "remind_test"})
+	if err != nil || discardOut["discarded"] != true {
+		t.Fatalf("discard_draft = (%+v, %v), want discarded=true", discardOut, err)
+	}
+}

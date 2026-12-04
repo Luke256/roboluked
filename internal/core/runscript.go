@@ -27,19 +27,6 @@ var (
 	ErrInvalidScriptOutput = errors.New("script stdout is not valid JSON")
 )
 
-var reservedEnvKeys = map[string]struct{}{
-	"PATH":         {},
-	"TZ":           {},
-	"UV_CACHE_DIR": {},
-	"HOME":         {},
-	"JOB_ID":       {},
-	"JOB_DB_PATH":  {},
-	"USERPROFILE":  {},
-	"TEMP":         {},
-	"TMP":          {},
-	"SYSTEMROOT":   {},
-}
-
 // RunScriptInput specifies invocation parameters for RunScript.
 type RunScriptInput struct {
 	Trigger      string
@@ -122,11 +109,16 @@ func RunScript(ctx context.Context, cfg *config.Config, job JobMeta, input RunSc
 	if err != nil {
 		return RunScriptResult{}, fmt.Errorf("resolve job dir: %w", err)
 	}
-	scriptName := "script.py"
+	scriptPath := filepath.Join(jobDir, "script.py")
 	if input.UseDraft {
-		scriptName = "script.draft.py"
+		draftScriptPath := filepath.Join(jobDir, "script.draft.py")
+		if fileExists(draftScriptPath) {
+			scriptPath = draftScriptPath
+		} else if !fileExists(scriptPath) {
+			// Preserve explicit draft path in error when neither draft nor production script exists.
+			scriptPath = draftScriptPath
+		}
 	}
-	scriptPath := filepath.Join(jobDir, scriptName)
 	if _, err := os.Stat(scriptPath); err != nil {
 		return RunScriptResult{}, fmt.Errorf("script %q unavailable: %w", scriptPath, err)
 	}

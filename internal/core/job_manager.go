@@ -24,12 +24,21 @@ const defaultMaxConsecutiveFailures = 3
 var (
 	ErrJobNotFound  = errors.New("job not found")
 	ErrNoDraft      = errors.New("no draft files found for job")
+	ErrNoBackup     = errors.New("no previous backup files found for job")
 	ErrDraftChanged = errors.New("draft files changed since approval was requested")
 )
 
 type draftHashes struct {
 	ScriptSHA256 string `json:"script_sha256"`
 	MetaSHA256   string `json:"meta_sha256"`
+}
+
+// DraftChangeSummary captures non-sensitive metadata describing what a draft approval
+// will create or modify when promoted to production.
+type DraftChangeSummary struct {
+	Action       string   `json:"action"` // "create" or "update"
+	ChangedFiles []string `json:"changed_files"`
+	Changes      []string `json:"changes,omitempty"`
 }
 
 // JobManager manages job metadata files (meta.json), drafts (*.draft.*),
@@ -134,6 +143,20 @@ func (jm *JobManager) SaveJob(meta JobMeta) (JobMeta, error) {
 	if err := ValidateJobID(meta.ID); err != nil {
 		return JobMeta{}, err
 	}
+	if err := ValidateJobStatus(meta.Status); err != nil {
+		return JobMeta{}, err
+	}
+	if meta.TimeoutSeconds < 0 {
+		return JobMeta{}, fmt.Errorf("timeout_seconds must be non-negative: %d", meta.TimeoutSeconds)
+	}
+	if meta.MaxConsecutiveFailures < 0 {
+		return JobMeta{}, fmt.Errorf("max_consecutive_failures must be non-negative: %d", meta.MaxConsecutiveFailures)
+	}
+	envKeys, err := ValidateEnvKeys(meta.EnvKeys)
+	if err != nil {
+		return JobMeta{}, err
+	}
+	meta.EnvKeys = envKeys
 	now := jm.now().In(jm.loc)
 	normalized, err := NormalizeTriggers(meta.Triggers, now, jm.loc)
 	if err != nil {
@@ -181,6 +204,20 @@ func (jm *JobManager) SaveDraft(jobID string, meta *JobMeta, script *string) err
 	if meta != nil {
 		m := *meta
 		m.ID = jobID
+		if err := ValidateJobStatus(m.Status); err != nil {
+			return err
+		}
+		if m.TimeoutSeconds < 0 {
+			return fmt.Errorf("timeout_seconds must be non-negative: %d", m.TimeoutSeconds)
+		}
+		if m.MaxConsecutiveFailures < 0 {
+			return fmt.Errorf("max_consecutive_failures must be non-negative: %d", m.MaxConsecutiveFailures)
+		}
+		envKeys, err := ValidateEnvKeys(m.EnvKeys)
+		if err != nil {
+			return err
+		}
+		m.EnvKeys = envKeys
 		now := jm.now().In(jm.loc)
 		normalized, err := NormalizeTriggers(m.Triggers, now, jm.loc)
 		if err != nil {
@@ -210,8 +247,254 @@ func (jm *JobManager) SaveDraft(jobID string, meta *JobMeta, script *string) err
 	return nil
 }
 
+// SaveDraftPatch safely creates or updates a job's draft files.
+// When metaPatch is provided and replaceMeta is false, fields in metaPatch are merged
+// on top of the existing draft (meta.draft.json) or production metadata (meta.json),
+// preserving omitted fields and protecting runtime-managed state/timestamps.
+func (jm *JobManager) SaveDraftPatch(jobID string, metaPatch map[string]any, script *string, replaceMeta bool) (JobMeta, []string, error) {
+	jm.mu.Lock()
+	defer jm.mu.Unlock()
+
+	dir, err := jm.JobDir(jobID)
+	if err != nil {
+		return JobMeta{}, nil, err
+	}
+	if metaPatch == nil && script == nil {
+		return JobMeta{}, nil, errors.New("save_draft requires at least meta or script")
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return JobMeta{}, nil, fmt.Errorf("create job dir %q: %w", dir, err)
+	}
+
+	now := jm.now().In(jm.loc)
+	var (
+		resultingMeta JobMeta
+		changedFields []string
+	)
+
+	if metaPatch != nil {
+		metaDraftPath := filepath.Join(dir, "meta.draft.json")
+		metaProdPath := filepath.Join(dir, "meta.json")
+
+		var base JobMeta
+		fromExistingProd := false
+		if !replaceMeta {
+			if fileExists(metaDraftPath) {
+				loaded, err := LoadJobMeta(metaDraftPath)
+				if err != nil {
+					return JobMeta{}, nil, fmt.Errorf("load existing meta.draft.json: %w", err)
+				}
+				base = loaded
+			} else if fileExists(metaProdPath) {
+				loaded, err := LoadJobMeta(metaProdPath)
+				if err != nil {
+					return JobMeta{}, nil, fmt.Errorf("load existing meta.json: %w", err)
+				}
+				base = loaded
+				fromExistingProd = true
+			}
+		}
+
+		base.ID = jobID
+		base.State = JobState{}
+		if base.Status == "" {
+			base.Status = JobStatusDraft
+		}
+
+		// Apply only explicitly provided, whitelisted fields.
+		statusExplicit := false
+		for key, rawVal := range metaPatch {
+			switch key {
+			case "id":
+				if rawVal != nil {
+					s, ok := rawVal.(string)
+					if !ok {
+						return JobMeta{}, nil, errors.New("meta.id must be a string")
+					}
+					if strings.TrimSpace(s) != "" && strings.TrimSpace(s) != jobID {
+						return JobMeta{}, nil, fmt.Errorf("meta.id %q does not match job_id %q", s, jobID)
+					}
+				}
+			case "state", "created_at", "updated_at":
+				// Runtime-managed fields are protected from direct draft edits.
+				continue
+			case "name":
+				var v string
+				if err := decodePatchField(key, rawVal, &v); err != nil {
+					return JobMeta{}, nil, err
+				}
+				base.Name = v
+				changedFields = append(changedFields, key)
+			case "description":
+				var v string
+				if err := decodePatchField(key, rawVal, &v); err != nil {
+					return JobMeta{}, nil, err
+				}
+				base.Description = v
+				changedFields = append(changedFields, key)
+			case "status":
+				var v string
+				if err := decodePatchField(key, rawVal, &v); err != nil {
+					return JobMeta{}, nil, err
+				}
+				st := JobStatus(strings.TrimSpace(v))
+				if st == JobStatusBroken {
+					return JobMeta{}, nil, errors.New("meta.status cannot be manually set to 'broken'")
+				}
+				if err := ValidateJobStatus(st); err != nil {
+					return JobMeta{}, nil, err
+				}
+				base.Status = st
+				statusExplicit = true
+				changedFields = append(changedFields, key)
+			case "triggers":
+				var v []Trigger
+				if err := decodePatchField(key, rawVal, &v); err != nil {
+					return JobMeta{}, nil, err
+				}
+				base.Triggers = v
+				changedFields = append(changedFields, key)
+			case "args":
+				if rawVal == nil {
+					base.Args = nil
+				} else {
+					var v map[string]any
+					if err := decodePatchField(key, rawVal, &v); err != nil {
+						return JobMeta{}, nil, err
+					}
+					base.Args = v
+				}
+				changedFields = append(changedFields, key)
+			case "use_db":
+				var v bool
+				if err := decodePatchField(key, rawVal, &v); err != nil {
+					return JobMeta{}, nil, err
+				}
+				base.UseDB = v
+				changedFields = append(changedFields, key)
+			case "env_keys":
+				var v []string
+				if err := decodePatchField(key, rawVal, &v); err != nil {
+					return JobMeta{}, nil, err
+				}
+				base.EnvKeys = v
+				changedFields = append(changedFields, key)
+			case "timeout_seconds":
+				var v int
+				if err := decodePatchField(key, rawVal, &v); err != nil {
+					return JobMeta{}, nil, err
+				}
+				if v < 0 {
+					return JobMeta{}, nil, fmt.Errorf("timeout_seconds must be non-negative: %d", v)
+				}
+				base.TimeoutSeconds = v
+				changedFields = append(changedFields, key)
+			case "max_consecutive_failures":
+				var v int
+				if err := decodePatchField(key, rawVal, &v); err != nil {
+					return JobMeta{}, nil, err
+				}
+				if v < 0 {
+					return JobMeta{}, nil, fmt.Errorf("max_consecutive_failures must be non-negative: %d", v)
+				}
+				base.MaxConsecutiveFailures = v
+				changedFields = append(changedFields, key)
+			default:
+				return JobMeta{}, nil, fmt.Errorf("unsupported meta field %q", key)
+			}
+		}
+
+		// When editing a broken or archived job without explicitly setting status,
+		// prepare it to reactivate on approval; paused jobs stay paused unless resumed.
+		if fromExistingProd && !statusExplicit && (base.Status == JobStatusBroken || base.Status == JobStatusArchived) {
+			base.Status = JobStatusDraft
+		}
+
+		envKeys, err := ValidateEnvKeys(base.EnvKeys)
+		if err != nil {
+			return JobMeta{}, nil, err
+		}
+		base.EnvKeys = envKeys
+
+		normalized, err := NormalizeTriggers(base.Triggers, now, jm.loc)
+		if err != nil {
+			return JobMeta{}, nil, err
+		}
+		base.Triggers = normalized
+
+		if base.Status == "" {
+			base.Status = JobStatusDraft
+		}
+		if base.MaxConsecutiveFailures <= 0 {
+			base.MaxConsecutiveFailures = defaultMaxConsecutiveFailures
+		}
+		if base.CreatedAt.IsZero() {
+			base.CreatedAt = now
+		}
+		base.UpdatedAt = now
+
+		if err := SaveJobMeta(metaDraftPath, base); err != nil {
+			return JobMeta{}, nil, err
+		}
+		resultingMeta = base
+	} else {
+		// Script-only draft edit: load current draft or production metadata for reporting if available.
+		if m, err := LoadJobMeta(filepath.Join(dir, "meta.draft.json")); err == nil {
+			resultingMeta = m
+		} else if m, err := jm.getJobLocked(jobID); err == nil {
+			resultingMeta = m
+		} else {
+			resultingMeta = JobMeta{ID: jobID, Status: JobStatusDraft}
+		}
+	}
+
+	if script != nil {
+		if err := writeFileAtomic(filepath.Join(dir, "script.draft.py"), []byte(*script), 0o600); err != nil {
+			return JobMeta{}, nil, fmt.Errorf("write script.draft.py: %w", err)
+		}
+		changedFields = append(changedFields, "script")
+	}
+
+	sort.Strings(changedFields)
+	return resultingMeta, changedFields, nil
+}
+
+// DiscardDraft removes any saved draft files (meta.draft.json, script.draft.py) for jobID
+// and marks any pending approval requests for that job as "revised".
+func (jm *JobManager) DiscardDraft(ctx context.Context, jobID, resolvedBy string) (bool, error) {
+	jm.mu.Lock()
+	defer jm.mu.Unlock()
+
+	dir, err := jm.JobDir(jobID)
+	if err != nil {
+		return false, err
+	}
+
+	removed := false
+	for _, name := range []string{"meta.draft.json", "script.draft.py"} {
+		p := filepath.Join(dir, name)
+		if fileExists(p) {
+			if err := os.Remove(p); err != nil {
+				return removed, fmt.Errorf("remove %s: %w", name, err)
+			}
+			removed = true
+		}
+	}
+
+	if jm.db != nil {
+		if strings.TrimSpace(resolvedBy) == "" {
+			resolvedBy = "discard_draft"
+		}
+		if _, err := jm.db.MarkPendingApprovalsRevised(ctx, jobID, "", resolvedBy); err != nil {
+			return removed, err
+		}
+	}
+	return removed, nil
+}
+
 // CreateApprovalRequest registers a pending approval in core.db, embedding SHA-256
-// hashes of the current draft files into payload_json so edits after the request are rejected.
+// hashes and a non-sensitive change summary of the current draft files into payload_json,
+// and marking any earlier pending requests for the same job as "revised".
 func (jm *JobManager) CreateApprovalRequest(ctx context.Context, jobID, summary, payloadJSON string) (db.Approval, error) {
 	if jm.db == nil {
 		return db.Approval{}, errors.New("core db is not configured")
@@ -227,8 +510,9 @@ func (jm *JobManager) CreateApprovalRequest(ctx context.Context, jobID, summary,
 	if err != nil {
 		return db.Approval{}, err
 	}
+	changeSummary := buildDraftChangeSummary(dir, hashes.MetaSHA256 != "", hashes.ScriptSHA256 != "")
 
-	enrichedPayload, err := embedDraftHashes(payloadJSON, hashes)
+	enrichedPayload, err := embedApprovalMetadata(payloadJSON, hashes, changeSummary)
 	if err != nil {
 		return db.Approval{}, err
 	}
@@ -246,6 +530,9 @@ func (jm *JobManager) CreateApprovalRequest(ctx context.Context, jobID, summary,
 		CreatedAt:   jm.now().UTC(),
 	}
 	if err := jm.db.CreateApproval(ctx, a); err != nil {
+		return db.Approval{}, err
+	}
+	if _, err := jm.db.MarkPendingApprovalsRevised(ctx, jobID, reqID, "superseded:"+reqID); err != nil {
 		return db.Approval{}, err
 	}
 	return a, nil
@@ -311,6 +598,14 @@ func (jm *JobManager) PromoteDraft(ctx context.Context, requestID, resolvedBy st
 		if err != nil {
 			return JobMeta{}, fmt.Errorf("load meta.draft.json: %w", err)
 		}
+		if err := ValidateJobStatus(draftMeta.Status); err != nil {
+			return JobMeta{}, fmt.Errorf("validate draft status: %w", err)
+		}
+		envKeys, err := ValidateEnvKeys(draftMeta.EnvKeys)
+		if err != nil {
+			return JobMeta{}, fmt.Errorf("validate draft env_keys: %w", err)
+		}
+		draftMeta.EnvKeys = envKeys
 		normalized, err := NormalizeTriggers(draftMeta.Triggers, now, jm.loc)
 		if err != nil {
 			return JobMeta{}, fmt.Errorf("normalize draft triggers: %w", err)
@@ -324,8 +619,20 @@ func (jm *JobManager) PromoteDraft(ctx context.Context, requestID, resolvedBy st
 			draftMeta.MaxConsecutiveFailures = defaultMaxConsecutiveFailures
 		}
 		if fileExists(metaProdPath) {
-			if prevMeta, err := LoadJobMeta(metaProdPath); err == nil && !prevMeta.CreatedAt.IsZero() {
-				draftMeta.CreatedAt = prevMeta.CreatedAt
+			if prevMeta, err := LoadJobMeta(metaProdPath); err == nil {
+				if !prevMeta.CreatedAt.IsZero() {
+					draftMeta.CreatedAt = prevMeta.CreatedAt
+				}
+				// Preserve execution history across metadata edits while resetting failure streak
+				// when promoting an active job, and clearing next_run_at if no longer active.
+				draftMeta.State.LastRunAt = prevMeta.State.LastRunAt
+				if draftMeta.Status == JobStatusActive {
+					draftMeta.State.ConsecutiveFailures = 0
+					draftMeta.State.NextRunAt = prevMeta.State.NextRunAt
+				} else {
+					draftMeta.State.ConsecutiveFailures = prevMeta.State.ConsecutiveFailures
+					draftMeta.State.NextRunAt = nil
+				}
 			}
 		}
 		if draftMeta.CreatedAt.IsZero() {
@@ -338,8 +645,9 @@ func (jm *JobManager) PromoteDraft(ctx context.Context, requestID, resolvedBy st
 		if err != nil {
 			return JobMeta{}, err
 		}
-		if existingMeta.Status == JobStatusDraft {
+		if existingMeta.Status == JobStatusDraft || existingMeta.Status == JobStatusBroken {
 			existingMeta.Status = JobStatusActive
+			existingMeta.State.ConsecutiveFailures = 0
 		}
 		existingMeta.UpdatedAt = now
 		targetMeta = existingMeta
@@ -537,6 +845,156 @@ func (jm *JobManager) RecordFailure(jobID string, ranAt time.Time, fallbackRetry
 	return meta, becameBroken, err
 }
 
+// RollbackJob restores a job's production files from meta.json.prev and/or script.py.prev,
+// swapping the current production files into *.prev so the rollback itself can be undone.
+func (jm *JobManager) RollbackJob(jobID string) (JobMeta, error) {
+	jm.mu.Lock()
+	defer jm.mu.Unlock()
+
+	dir, err := jm.JobDir(jobID)
+	if err != nil {
+		return JobMeta{}, err
+	}
+
+	metaProdPath := filepath.Join(dir, "meta.json")
+	metaPrevPath := metaProdPath + ".prev"
+	scriptProdPath := filepath.Join(dir, "script.py")
+	scriptPrevPath := scriptProdPath + ".prev"
+
+	hasMetaPrev := fileExists(metaPrevPath)
+	hasScriptPrev := fileExists(scriptPrevPath)
+	if !hasMetaPrev && !hasScriptPrev {
+		return JobMeta{}, fmt.Errorf("%w: %s", ErrNoBackup, jobID)
+	}
+
+	now := jm.now().In(jm.loc)
+	var targetMeta JobMeta
+	if hasMetaPrev {
+		prevMeta, err := LoadJobMeta(metaPrevPath)
+		if err != nil {
+			return JobMeta{}, fmt.Errorf("load meta.json.prev: %w", err)
+		}
+		if err := ValidateJobStatus(prevMeta.Status); err != nil {
+			return JobMeta{}, fmt.Errorf("validate meta.json.prev status: %w", err)
+		}
+		envKeys, err := ValidateEnvKeys(prevMeta.EnvKeys)
+		if err != nil {
+			return JobMeta{}, fmt.Errorf("validate meta.json.prev env_keys: %w", err)
+		}
+		prevMeta.EnvKeys = envKeys
+		normalized, err := NormalizeTriggers(prevMeta.Triggers, now, jm.loc)
+		if err != nil {
+			return JobMeta{}, fmt.Errorf("validate meta.json.prev triggers: %w", err)
+		}
+		prevMeta.ID = jobID
+		prevMeta.Triggers = normalized
+		prevMeta.UpdatedAt = now
+		targetMeta = prevMeta
+	} else {
+		existingMeta, err := jm.getJobLocked(jobID)
+		if err != nil {
+			return JobMeta{}, err
+		}
+		existingMeta.UpdatedAt = now
+		targetMeta = existingMeta
+	}
+
+	var (
+		scriptTmpPath string
+		swappedScript bool
+		metaTmpPath   string
+	)
+	revertScript := func() {
+		if swappedScript {
+			_ = os.Rename(scriptProdPath, scriptPrevPath)
+			if scriptTmpPath != "" {
+				_ = os.Rename(scriptTmpPath, scriptProdPath)
+			}
+		} else if scriptTmpPath != "" {
+			_ = os.Rename(scriptTmpPath, scriptProdPath)
+		}
+		if metaTmpPath != "" {
+			_ = os.Remove(metaTmpPath)
+		}
+	}
+
+	if hasScriptPrev {
+		if fileExists(scriptProdPath) {
+			tmp, err := os.CreateTemp(dir, ".script-rollback-*.tmp")
+			if err != nil {
+				return JobMeta{}, fmt.Errorf("create temp script rollback path: %w", err)
+			}
+			scriptTmpPath = tmp.Name()
+			_ = tmp.Close()
+			_ = os.Remove(scriptTmpPath)
+			if err := os.Rename(scriptProdPath, scriptTmpPath); err != nil {
+				scriptTmpPath = ""
+				return JobMeta{}, fmt.Errorf("stage current script.py: %w", err)
+			}
+		}
+		if err := os.Rename(scriptPrevPath, scriptProdPath); err != nil {
+			revertScript()
+			return JobMeta{}, fmt.Errorf("restore script.py.prev: %w", err)
+		}
+		swappedScript = true
+	}
+
+	if hasMetaPrev {
+		targetBytes, err := json.MarshalIndent(targetMeta, "", "  ")
+		if err != nil {
+			revertScript()
+			return JobMeta{}, fmt.Errorf("marshal restored meta: %w", err)
+		}
+		targetBytes = append(targetBytes, '\n')
+
+		tmp, err := os.CreateTemp(dir, ".meta-rollback-*.tmp")
+		if err != nil {
+			revertScript()
+			return JobMeta{}, fmt.Errorf("create temp meta rollback file: %w", err)
+		}
+		metaTmpPath = tmp.Name()
+		if _, err := tmp.Write(targetBytes); err != nil {
+			_ = tmp.Close()
+			revertScript()
+			return JobMeta{}, fmt.Errorf("write temp meta rollback file: %w", err)
+		}
+		_ = tmp.Chmod(0o600)
+		if err := tmp.Close(); err != nil {
+			revertScript()
+			return JobMeta{}, fmt.Errorf("close temp meta rollback file: %w", err)
+		}
+
+		if fileExists(metaProdPath) {
+			if err := os.Rename(metaProdPath, metaPrevPath); err != nil {
+				revertScript()
+				return JobMeta{}, fmt.Errorf("swap current meta.json to .prev: %w", err)
+			}
+		}
+		if err := os.Rename(metaTmpPath, metaProdPath); err != nil {
+			// Restore previous meta.json on failure.
+			if fileExists(metaPrevPath) {
+				_ = os.Rename(metaPrevPath, metaProdPath)
+			}
+			revertScript()
+			return JobMeta{}, fmt.Errorf("promote restored meta.json: %w", err)
+		}
+		metaTmpPath = ""
+	} else {
+		if err := SaveJobMeta(metaProdPath, targetMeta); err != nil {
+			revertScript()
+			return JobMeta{}, err
+		}
+	}
+
+	if scriptTmpPath != "" {
+		if err := os.Rename(scriptTmpPath, scriptPrevPath); err != nil {
+			_ = os.Remove(scriptTmpPath)
+		}
+	}
+
+	return targetMeta, nil
+}
+
 func (jm *JobManager) mutateJob(jobID string, fn func(m *JobMeta, now time.Time)) (JobMeta, error) {
 	jm.mu.Lock()
 	defer jm.mu.Unlock()
@@ -592,7 +1050,7 @@ func sha256File(path string) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
-func embedDraftHashes(payloadJSON string, hashes draftHashes) (string, error) {
+func embedApprovalMetadata(payloadJSON string, hashes draftHashes, changeSummary DraftChangeSummary) (string, error) {
 	obj := make(map[string]any)
 	trimmed := strings.TrimSpace(payloadJSON)
 	if trimmed != "" {
@@ -601,11 +1059,195 @@ func embedDraftHashes(payloadJSON string, hashes draftHashes) (string, error) {
 		}
 	}
 	obj["draft_hashes"] = hashes
+	obj["change_summary"] = changeSummary
 	encoded, err := json.Marshal(obj)
 	if err != nil {
 		return "", fmt.Errorf("marshal approval payload_json: %w", err)
 	}
 	return string(encoded), nil
+}
+
+// ExtractDraftChangeSummary extracts the optional change_summary stored in an approval payload.
+func ExtractDraftChangeSummary(payloadJSON string) *DraftChangeSummary {
+	if strings.TrimSpace(payloadJSON) == "" {
+		return nil
+	}
+	var wrapper struct {
+		ChangeSummary *DraftChangeSummary `json:"change_summary"`
+	}
+	if err := json.Unmarshal([]byte(payloadJSON), &wrapper); err != nil {
+		return nil
+	}
+	return wrapper.ChangeSummary
+}
+
+func buildDraftChangeSummary(dir string, hasMetaDraft, hasScriptDraft bool) DraftChangeSummary {
+	metaProdPath := filepath.Join(dir, "meta.json")
+	metaDraftPath := filepath.Join(dir, "meta.draft.json")
+	scriptProdPath := filepath.Join(dir, "script.py")
+	scriptDraftPath := filepath.Join(dir, "script.draft.py")
+
+	prodMeta, prodErr := LoadJobMeta(metaProdPath)
+	isUpdate := prodErr == nil
+
+	summary := DraftChangeSummary{
+		Action: "create",
+	}
+	if isUpdate {
+		summary.Action = "update"
+	}
+	if hasMetaDraft {
+		summary.ChangedFiles = append(summary.ChangedFiles, "meta.json")
+	}
+	if hasScriptDraft {
+		summary.ChangedFiles = append(summary.ChangedFiles, "script.py")
+	}
+
+	if hasMetaDraft {
+		if draftMeta, err := LoadJobMeta(metaDraftPath); err == nil {
+			if !isUpdate {
+				if tr := FormatTriggersSummary(draftMeta.Triggers); tr != "" {
+					summary.Changes = append(summary.Changes, "triggers: "+tr)
+				}
+				if len(draftMeta.EnvKeys) > 0 {
+					summary.Changes = append(summary.Changes, "env_keys: "+strings.Join(draftMeta.EnvKeys, ", "))
+				}
+				if draftMeta.UseDB {
+					summary.Changes = append(summary.Changes, "use_db: true")
+				}
+			} else {
+				if prodMeta.Name != draftMeta.Name {
+					summary.Changes = append(summary.Changes, fmt.Sprintf("name: %q -> %q", prodMeta.Name, draftMeta.Name))
+				}
+				if prodMeta.Description != draftMeta.Description {
+					summary.Changes = append(summary.Changes, "description を更新")
+				}
+				oldTr := FormatTriggersSummary(prodMeta.Triggers)
+				newTr := FormatTriggersSummary(draftMeta.Triggers)
+				if oldTr != newTr {
+					summary.Changes = append(summary.Changes, fmt.Sprintf("triggers: %s -> %s", emptyFallback(oldTr, "なし"), emptyFallback(newTr, "なし")))
+				}
+				if draftMeta.Status != "" && draftMeta.Status != JobStatusDraft && prodMeta.Status != draftMeta.Status {
+					summary.Changes = append(summary.Changes, fmt.Sprintf("status: %s -> %s", prodMeta.Status, draftMeta.Status))
+				}
+				if !equalStringSlices(prodMeta.EnvKeys, draftMeta.EnvKeys) {
+					summary.Changes = append(summary.Changes, fmt.Sprintf("env_keys: [%s] -> [%s]", strings.Join(prodMeta.EnvKeys, ", "), strings.Join(draftMeta.EnvKeys, ", ")))
+				}
+				if prodMeta.UseDB != draftMeta.UseDB {
+					summary.Changes = append(summary.Changes, fmt.Sprintf("use_db: %t -> %t", prodMeta.UseDB, draftMeta.UseDB))
+				}
+				if prodMeta.TimeoutSeconds != draftMeta.TimeoutSeconds {
+					summary.Changes = append(summary.Changes, fmt.Sprintf("timeout_seconds: %d -> %d", prodMeta.TimeoutSeconds, draftMeta.TimeoutSeconds))
+				}
+				if prodMeta.MaxConsecutiveFailures != draftMeta.MaxConsecutiveFailures {
+					summary.Changes = append(summary.Changes, fmt.Sprintf("max_consecutive_failures: %d -> %d", prodMeta.MaxConsecutiveFailures, draftMeta.MaxConsecutiveFailures))
+				}
+				if !equalJSON(prodMeta.Args, draftMeta.Args) {
+					summary.Changes = append(summary.Changes, fmt.Sprintf("args を更新 (keys: [%s])", strings.Join(sortedMapKeys(draftMeta.Args), ", ")))
+				}
+			}
+		}
+	}
+
+	if hasScriptDraft {
+		newLines := countFileLines(scriptDraftPath)
+		if fileExists(scriptProdPath) {
+			oldLines := countFileLines(scriptProdPath)
+			summary.Changes = append(summary.Changes, fmt.Sprintf("script.py を更新 (%d行 -> %d行)", oldLines, newLines))
+		} else {
+			summary.Changes = append(summary.Changes, fmt.Sprintf("script.py を新規作成 (%d行)", newLines))
+		}
+	}
+
+	return summary
+}
+
+// FormatTriggersSummary renders a concise human-readable description of a job's triggers.
+func FormatTriggersSummary(triggers []Trigger) string {
+	if len(triggers) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(triggers))
+	for _, tr := range triggers {
+		switch tr.Type {
+		case "schedule":
+			parts = append(parts, fmt.Sprintf("schedule(%s)", tr.Expr))
+		case "once":
+			if tr.At != "" {
+				parts = append(parts, fmt.Sprintf("once(%s)", tr.At))
+			} else {
+				parts = append(parts, fmt.Sprintf("once(after %s)", tr.After))
+			}
+		case "event":
+			parts = append(parts, fmt.Sprintf("event(%s)", tr.Name))
+		default:
+			parts = append(parts, tr.Type)
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+func decodePatchField(key string, raw any, dst any) error {
+	b, err := json.Marshal(raw)
+	if err != nil {
+		return fmt.Errorf("encode meta.%s: %w", key, err)
+	}
+	if err := json.Unmarshal(b, dst); err != nil {
+		return fmt.Errorf("invalid meta.%s: %w", key, err)
+	}
+	return nil
+}
+
+func emptyFallback(s, fallback string) string {
+	if strings.TrimSpace(s) == "" {
+		return fallback
+	}
+	return s
+}
+
+func equalStringSlices(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func equalJSON(a, b any) bool {
+	ba, errA := json.Marshal(a)
+	bb, errB := json.Marshal(b)
+	if errA != nil || errB != nil {
+		return false
+	}
+	return string(ba) == string(bb)
+}
+
+func sortedMapKeys(m map[string]any) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func countFileLines(path string) int {
+	data, err := os.ReadFile(path)
+	if err != nil || len(data) == 0 {
+		return 0
+	}
+	n := strings.Count(string(data), "\n")
+	if data[len(data)-1] != '\n' {
+		n++
+	}
+	return n
 }
 
 func extractDraftHashes(payloadJSON string) (draftHashes, error) {

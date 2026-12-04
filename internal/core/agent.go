@@ -286,7 +286,20 @@ func (a *Agent) buildSystemPrompt(ctx context.Context, mode string, excludeMessa
 		b.WriteString("- 返信する場合: {\"action\":\"reply\",\"text\":\"メッセージ本文\"}\n")
 		b.WriteString("- リアクションだけ返す場合: {\"action\":\"react\",\"reaction\":\"👍\"}\n")
 		b.WriteString("- 黙って終了する場合: {\"action\":\"silent\"}\n")
-		b.WriteString("ジョブの作成・変更時は必ず save_draft -> dry_run -> request_approval の手順を踏み、シークレットキー確認には list_available_secrets を使用してください。\n")
+		b.WriteString("\n## ジョブ作成・編集ルール\n")
+		b.WriteString("- 新規作成・既存編集ともに、必ず save_draft -> dry_run -> request_approval の手順を踏んでください（直接の本番変更は不可）。\n")
+		b.WriteString("- 既存ジョブを編集するときは、必ず先に read_job で現在の meta / script を確認してから save_draft を呼んでください。save_draft の meta は既存ジョブに対して部分更新（指定した項目のみ上書き）されます。\n")
+		b.WriteString("- シークレットが必要な場合は list_available_secrets でキー名のみ確認し、meta.env_keys に指定してください（値や秘密情報をスクリプトへ直書きしない）。\n")
+		b.WriteString("- meta.json の triggers 使い分け:\n")
+		b.WriteString("  - 単発実行（「2分後に〜」「明日7時に〜」など1回限りの依頼）: {\"type\":\"once\",\"after\":\"2m\"} または {\"type\":\"once\",\"at\":\"RFC3339時刻\"}（実行後に自動アーカイブ）\n")
+		b.WriteString("  - 定期実行（「毎朝7時」「30分ごと」など繰り返し）: {\"type\":\"schedule\",\"expr\":\"0 7 * * *\"} または {\"type\":\"schedule\",\"expr\":\"@every 30m\"}\n")
+		b.WriteString("  - イベント駆動: {\"type\":\"event\",\"name\":\"イベント名\"}\n")
+		b.WriteString("- meta には分かりやすい日本語の name と description を必ず設定してください。\n")
+		b.WriteString("- script.py は PEP 723 形式で書き、デバッグ出力は stderr、stdout には必ず単一の JSON オブジェクトのみを出力してください。\n")
+		b.WriteString("- ユーザーへ通知するジョブは、stdout JSON に必ず \"notify\": true を含めてください（省略すると false 扱いとなり自動実行時に通知されません）。\n")
+		b.WriteString("- stdout JSON 例: {\"notify\":true,\"mode\":\"direct\",\"priority\":\"casual\",\"channel\":\"default\",\"message\":\"本文\"}\n")
+		b.WriteString("  - mode: \"direct\"（そのまま送信）/ \"llm_wrap\"（相棒口調で整形）/ \"agent\"（自律深掘り）\n")
+		b.WriteString("  - priority: \"casual\"（通常通知：おやすみ時間・クールダウン・日次上限の対象）/ \"urgent\"（即時送信：緊急通知やユーザー指定の時刻リマインドなど確実に届ける必要がある場合のみ使用）\n")
 	}
 
 	if a.db != nil {

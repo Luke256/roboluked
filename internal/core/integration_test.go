@@ -1287,3 +1287,250 @@ func TestUrgentNotificationBypassesSlowCasualDelivery(t *testing.T) {
 		t.Fatalf("casual_job failed: %v", err)
 	}
 }
+
+func TestApproveDynamicallyArmsEveryScheduleAndDeliversNotification(t *testing.T) {
+	cfg := setupTestEnv(t)
+	cfg.Dispatcher.QuietHours.Enabled = false
+	cfg.Dispatcher.CasualCooldownMinutes = 0
+	cfg.Dispatcher.CasualDailyLimit = 20
+
+	eng, sink := newTestEngine(t, cfg)
+	ctx := context.Background()
+	if err := eng.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer eng.Stop()
+
+	scriptV1 := `# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+import json
+print(json.dumps({"notify": True, "mode": "direct", "priority": "casual", "message": "v1 tick"}))
+`
+	if err := eng.Jobs().SaveDraft("dyn_every", &JobMeta{
+		ID:       "dyn_every",
+		Name:     "動的スケジュール",
+		Status:   JobStatusDraft,
+		Triggers: []Trigger{{Type: "schedule", Expr: "@every 80ms"}},
+	}, &scriptV1); err != nil {
+		t.Fatalf("SaveDraft v1: %v", err)
+	}
+	req1, err := eng.RequestApproval(ctx, "dyn_every", "create periodic job", "{}")
+	if err != nil {
+		t.Fatalf("RequestApproval v1: %v", err)
+	}
+	promoted1, err := eng.Approve(ctx, req1.RequestID, "discord:owner")
+	if err != nil {
+		t.Fatalf("Approve v1: %v", err)
+	}
+	if promoted1.Status != JobStatusActive {
+		t.Fatalf("promoted1 status = %q, want active", promoted1.Status)
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	for len(sink.Notifications()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(25 * time.Millisecond)
+	}
+	notifs := sink.Notifications()
+	if len(notifs) == 0 || notifs[0].Message != "v1 tick" {
+		t.Fatalf("expected dynamically scheduled v1 notification, got %+v", notifs)
+	}
+
+	runs, err := eng.DB().ListJobRuns(ctx, "dyn_every", 5)
+	if err != nil || len(runs) == 0 || !runs[0].Notified || runs[0].TriggerType != "schedule" {
+		t.Fatalf("expected notified schedule job_run, got runs=%+v err=%v", runs, err)
+	}
+
+	// Update existing job's script via draft -> approve -> dynamically reloaded in scheduler.
+	scriptV2 := `# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+import json
+print(json.dumps({"notify": True, "mode": "direct", "priority": "casual", "message": "v2 tick"}))
+`
+	if _, _, err := eng.Jobs().SaveDraftPatch("dyn_every", map[string]any{
+		"triggers": []map[string]any{{"type": "schedule", "expr": "@every 60ms"}},
+	}, &scriptV2, false); err != nil {
+		t.Fatalf("SaveDraftPatch v2: %v", err)
+	}
+	req2, err := eng.RequestApproval(ctx, "dyn_every", "update periodic job", "{}")
+	if err != nil {
+		t.Fatalf("RequestApproval v2: %v", err)
+	}
+	if _, err := eng.Approve(ctx, req2.RequestID, "discord:owner"); err != nil {
+		t.Fatalf("Approve v2: %v", err)
+	}
+
+	seenV2 := false
+	deadline2 := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline2) {
+		for _, n := range sink.Notifications() {
+			if n.Message == "v2 tick" {
+				seenV2 = true
+				break
+			}
+		}
+		if seenV2 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !seenV2 {
+		t.Fatalf("expected dynamically reloaded v2 notification, got %+v", sink.Notifications())
+	}
+}
+
+func TestExistingJobSafeEditingMergeDryRunRevisedApprovalAndRollback(t *testing.T) {
+	cfg := setupTestEnv(t)
+	jst, _ := time.LoadLocation("Asia/Tokyo")
+	t0 := time.Date(2026, 12, 4, 10, 0, 0, 0, jst)
+	clock := newFakeClock(t0)
+
+	if err := os.WriteFile(cfg.Paths.JobSecretsFile, []byte("WEATHER_API_KEY=secret-val-xyz\n"), 0o600); err != nil {
+		t.Fatalf("write secrets: %v", err)
+	}
+
+	eng, _ := newTestEngine(t, cfg, WithClock(clock.Now))
+	ctx := context.Background()
+	if err := eng.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer eng.Stop()
+
+	prodScript := `# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+import json, os, sys
+inp = json.load(sys.stdin)
+city = inp["args"].get("city", "unknown")
+has_key = "WEATHER_API_KEY" in os.environ
+print(json.dumps({"notify": True, "mode": "direct", "message": f"{city}:{has_key}"}))
+`
+	writeJobScript(t, cfg, "edit_target", "script.py", prodScript)
+	lastRun := t0.Add(-1 * time.Hour)
+	if _, err := eng.Jobs().SaveJob(JobMeta{
+		ID:                     "edit_target",
+		Name:                   "天気監視",
+		Description:            "元々の説明",
+		Status:                 JobStatusActive,
+		Triggers:               []Trigger{{Type: "schedule", Expr: "0 7 * * *"}},
+		Args:                   map[string]any{"city": "Tokyo"},
+		UseDB:                  false,
+		EnvKeys:                []string{"WEATHER_API_KEY"},
+		TimeoutSeconds:         30,
+		MaxConsecutiveFailures: 3,
+		State:                  JobState{LastRunAt: &lastRun},
+	}); err != nil {
+		t.Fatalf("SaveJob: %v", err)
+	}
+
+	// 1. Reserved env key must be rejected at draft save time.
+	if _, _, err := eng.Jobs().SaveDraftPatch("edit_target", map[string]any{
+		"env_keys": []string{"PATH"},
+	}, nil, false); err == nil {
+		t.Fatalf("expected error for reserved env_key PATH")
+	}
+
+	// 2. Partial meta-only edit preserves untouched fields (name, description, env_keys, timeout_seconds).
+	merged, changedFields, err := eng.Jobs().SaveDraftPatch("edit_target", map[string]any{
+		"triggers": []map[string]any{{"type": "schedule", "expr": "0 8 * * *"}},
+		"args":     map[string]any{"city": "Osaka"},
+	}, nil, false)
+	if err != nil {
+		t.Fatalf("SaveDraftPatch meta-only: %v", err)
+	}
+	if merged.Name != "天気監視" || merged.Description != "元々の説明" || len(merged.EnvKeys) != 1 || merged.EnvKeys[0] != "WEATHER_API_KEY" || merged.TimeoutSeconds != 30 {
+		t.Fatalf("partial merge lost existing fields: %+v", merged)
+	}
+	if len(changedFields) != 2 {
+		t.Fatalf("changedFields = %v, want [args triggers]", changedFields)
+	}
+
+	// 3. DryRun with meta.draft.json only (no script.draft.py) must execute production script.py with draft meta!
+	dryRes, err := eng.DryRunJob(ctx, "edit_target", RunScriptInput{Trigger: "manual", UseDraft: true})
+	if err != nil {
+		t.Fatalf("DryRunJob with meta.draft.json only failed: %v", err)
+	}
+	if dryRes.Output == nil || dryRes.Output.Message != "Osaka:True" {
+		t.Fatalf("dryRes.Output = %+v, want message 'Osaka:True'", dryRes.Output)
+	}
+
+	// 4. Superseding approval request marks the earlier pending approval as "revised".
+	reqOld, err := eng.RequestApproval(ctx, "edit_target", "大阪へ変更 v1", "{}")
+	if err != nil {
+		t.Fatalf("RequestApproval old: %v", err)
+	}
+	cs := ExtractDraftChangeSummary(reqOld.PayloadJSON)
+	if cs == nil || cs.Action != "update" || len(cs.ChangedFiles) != 1 || cs.ChangedFiles[0] != "meta.json" {
+		t.Fatalf("unexpected change summary: %+v", cs)
+	}
+	if strings.Contains(reqOld.PayloadJSON, "secret-val-xyz") {
+		t.Fatalf("secret value leaked into approval payload_json")
+	}
+
+	if _, _, err := eng.Jobs().SaveDraftPatch("edit_target", map[string]any{
+		"args": map[string]any{"city": "Kyoto"},
+	}, nil, false); err != nil {
+		t.Fatalf("SaveDraftPatch v2: %v", err)
+	}
+	reqNew, err := eng.RequestApproval(ctx, "edit_target", "京都へ変更 v2", "{}")
+	if err != nil {
+		t.Fatalf("RequestApproval new: %v", err)
+	}
+
+	oldAfter, err := eng.DB().GetApproval(ctx, reqOld.RequestID)
+	if err != nil || oldAfter.Status != db.ApprovalStatusRevised {
+		t.Fatalf("old approval = %+v (err=%v), want status=revised", oldAfter, err)
+	}
+	if _, err := eng.Approve(ctx, reqOld.RequestID, "discord:owner"); !errors.Is(err, db.ErrApprovalNotPending) {
+		t.Fatalf("approving superseded request err = %v, want ErrApprovalNotPending", err)
+	}
+
+	// 5. Promote latest approval: LastRunAt and CreatedAt preserved, args/triggers updated.
+	clock.Advance(5 * time.Minute)
+	promoted, err := eng.Approve(ctx, reqNew.RequestID, "discord:owner")
+	if err != nil {
+		t.Fatalf("Approve new: %v", err)
+	}
+	if promoted.Args["city"] != "Kyoto" || promoted.Triggers[0].Expr != "0 8 * * *" {
+		t.Fatalf("promoted meta = %+v", promoted)
+	}
+	if promoted.State.LastRunAt == nil || !promoted.State.LastRunAt.Equal(lastRun) {
+		t.Fatalf("promoted LastRunAt = %v, want preserved %v", promoted.State.LastRunAt, lastRun)
+	}
+
+	// 6. Rollback restores previous meta.json (Tokyo, 0 7 * * *).
+	rolledBack, err := eng.RollbackJob("edit_target")
+	if err != nil {
+		t.Fatalf("RollbackJob: %v", err)
+	}
+	if rolledBack.Args["city"] != "Tokyo" || rolledBack.Triggers[0].Expr != "0 7 * * *" {
+		t.Fatalf("rolledBack meta = %+v, want Tokyo / 0 7 * * *", rolledBack)
+	}
+
+	// 7. DiscardDraft cleans up draft files and marks pending approvals as revised.
+	if _, _, err := eng.Jobs().SaveDraftPatch("edit_target", map[string]any{"name": "破棄予定"}, nil, false); err != nil {
+		t.Fatalf("SaveDraftPatch for discard: %v", err)
+	}
+	reqDiscard, err := eng.RequestApproval(ctx, "edit_target", "破棄予定", "{}")
+	if err != nil {
+		t.Fatalf("RequestApproval discard: %v", err)
+	}
+	discarded, err := eng.DiscardDraft(ctx, "edit_target", "user")
+	if err != nil || !discarded {
+		t.Fatalf("DiscardDraft = (%t, %v), want (true, nil)", discarded, err)
+	}
+	apDiscarded, err := eng.DB().GetApproval(ctx, reqDiscard.RequestID)
+	if err != nil || apDiscarded.Status != db.ApprovalStatusRevised {
+		t.Fatalf("discarded approval = %+v (err=%v), want revised", apDiscarded, err)
+	}
+
+	// 8. ArchiveJob transitions job to archived.
+	archived, err := eng.ArchiveJob("edit_target")
+	if err != nil || archived.Status != JobStatusArchived {
+		t.Fatalf("ArchiveJob = (%+v, %v), want archived", archived, err)
+	}
+}

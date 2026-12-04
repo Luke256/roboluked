@@ -36,6 +36,8 @@ func MatchesBotName(content string, names []string) bool {
 //   - /jobs
 //   - /pause <id>
 //   - /resume <id>
+//   - /archive <id>
+//   - /rollback <id>
 //   - /run <id>
 func (e *Engine) HandleCommand(ctx context.Context, text string) (bool, string, error) {
 	trimmed := strings.TrimSpace(text)
@@ -60,6 +62,9 @@ func (e *Engine) HandleCommand(ctx context.Context, text string) (bool, string, 
 		b.WriteString("登録ジョブ一覧:\n")
 		for _, j := range jobs {
 			fmt.Fprintf(&b, "- `%s` (%s) [%s]", j.ID, jobDisplayName(j), j.Status)
+			if tr := FormatTriggersSummary(j.Triggers); tr != "" {
+				fmt.Fprintf(&b, " triggers=%s", tr)
+			}
 			if j.State.ConsecutiveFailures > 0 {
 				fmt.Fprintf(&b, " failures=%d", j.State.ConsecutiveFailures)
 			}
@@ -90,6 +95,26 @@ func (e *Engine) HandleCommand(ctx context.Context, text string) (bool, string, 
 		}
 		return true, fmt.Sprintf("ジョブ `%s` (%s) を再開しました。", meta.ID, jobDisplayName(meta)), nil
 
+	case "/archive":
+		if len(fields) < 2 {
+			return true, "使い方: `/archive <job_id>`", nil
+		}
+		meta, err := e.ArchiveJob(fields[1])
+		if err != nil {
+			return true, fmt.Sprintf("ジョブ `%s` のアーカイブに失敗しました: %v", fields[1], err), nil
+		}
+		return true, fmt.Sprintf("ジョブ `%s` (%s) をアーカイブしました。", meta.ID, jobDisplayName(meta)), nil
+
+	case "/rollback":
+		if len(fields) < 2 {
+			return true, "使い方: `/rollback <job_id>`", nil
+		}
+		meta, err := e.RollbackJob(fields[1])
+		if err != nil {
+			return true, fmt.Sprintf("ジョブ `%s` のロールバックに失敗しました: %v", fields[1], err), nil
+		}
+		return true, fmt.Sprintf("ジョブ `%s` (%s) を直前のバックアップへロールバックしました。", meta.ID, jobDisplayName(meta)), nil
+
 	case "/run":
 		if len(fields) < 2 {
 			return true, "使い方: `/run <job_id>`", nil
@@ -98,11 +123,15 @@ func (e *Engine) HandleCommand(ctx context.Context, text string) (bool, string, 
 		if err != nil {
 			return true, fmt.Sprintf("ジョブ `%s` の実行に失敗しました (exit=%d): %v", fields[1], res.ExitCode, err), nil
 		}
+		note := ""
+		if res.Output != nil && !res.Output.Notify {
+			note = " [notify=false]"
+		}
 		msg := ""
 		if res.Output != nil && res.Output.Message != "" {
 			msg = " / " + res.Output.Message
 		}
-		return true, fmt.Sprintf("ジョブ `%s` を実行しました (%dms)%s", fields[1], res.Duration.Milliseconds(), msg), nil
+		return true, fmt.Sprintf("ジョブ `%s` を実行しました (%dms)%s%s", fields[1], res.Duration.Milliseconds(), note, msg), nil
 
 	default:
 		return false, "", nil

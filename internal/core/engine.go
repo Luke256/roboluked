@@ -280,6 +280,7 @@ func (e *Engine) onScheduledTrigger(jobID, triggerType string) {
 				return
 			}
 			if errors.Is(err, ErrJobAlreadyRunning) && (triggerType == "once" || triggerType == "next_run") {
+				log.Printf("engine: job %q (%s) busy; retrying in %s", jobID, triggerType, e.busyRetryDelay)
 				timer := time.NewTimer(e.busyRetryDelay)
 				select {
 				case <-ctx.Done():
@@ -294,7 +295,9 @@ func (e *Engine) onScheduledTrigger(jobID, triggerType string) {
 				}
 				continue
 			}
-			if !errors.Is(err, ErrJobAlreadyRunning) {
+			if errors.Is(err, ErrJobAlreadyRunning) {
+				log.Printf("engine: skipped overlapping scheduled job %q (%s): already running", jobID, triggerType)
+			} else {
 				log.Printf("engine: scheduled job %q (%s) failed: %v", jobID, triggerType, err)
 			}
 			return
@@ -374,6 +377,8 @@ func (e *Engine) Approve(ctx context.Context, requestID, resolvedBy string) (Job
 	if err != nil {
 		return JobMeta{}, err
 	}
+	log.Printf("engine: approved request %q by %s -> promoted job %q (status=%s triggers=%q)",
+		requestID, resolvedBy, meta.ID, meta.Status, FormatTriggersSummary(meta.Triggers))
 	e.scheduler.SyncJob(meta)
 	return meta, nil
 }
@@ -381,6 +386,11 @@ func (e *Engine) Approve(ctx context.Context, requestID, resolvedBy string) (Job
 // Reject atomically rejects a pending approval request.
 func (e *Engine) Reject(ctx context.Context, requestID, resolvedBy string) (db.Approval, error) {
 	return e.jobs.RejectApproval(ctx, requestID, resolvedBy)
+}
+
+// DiscardDraft removes saved draft files for jobID and marks its pending approvals as revised.
+func (e *Engine) DiscardDraft(ctx context.Context, jobID, resolvedBy string) (bool, error) {
+	return e.jobs.DiscardDraft(ctx, jobID, resolvedBy)
 }
 
 // PauseJob pauses a job and removes it from the scheduler.
@@ -399,6 +409,28 @@ func (e *Engine) ResumeJob(jobID string) (JobMeta, error) {
 	if err != nil {
 		return JobMeta{}, err
 	}
+	e.scheduler.SyncJob(meta)
+	return meta, nil
+}
+
+// ArchiveJob transitions a job to archived status and unschedules it.
+func (e *Engine) ArchiveJob(jobID string) (JobMeta, error) {
+	meta, err := e.jobs.ArchiveJob(jobID)
+	if err != nil {
+		return JobMeta{}, err
+	}
+	e.scheduler.SyncJob(meta)
+	return meta, nil
+}
+
+// RollbackJob restores a job from its *.prev backup files and reloads it in Scheduler.
+func (e *Engine) RollbackJob(jobID string) (JobMeta, error) {
+	meta, err := e.jobs.RollbackJob(jobID)
+	if err != nil {
+		return JobMeta{}, err
+	}
+	log.Printf("engine: rolled back job %q from .prev backup (status=%s triggers=%q)",
+		meta.ID, meta.Status, FormatTriggersSummary(meta.Triggers))
 	e.scheduler.SyncJob(meta)
 	return meta, nil
 }
@@ -709,6 +741,7 @@ func (e *Engine) handleJobSuccess(ctx context.Context, job JobMeta, triggerType 
 	// Only casual notifications acquire casualDispatchMu (to serialize cooldown/daily-limit
 	// checks with job_runs inserts); urgent notifications deliver immediately without waiting.
 	notified := false
+	suppressedReason := ""
 	var priorityPtr *string
 	var priority string
 	if shouldNotify {
@@ -735,6 +768,7 @@ func (e *Engine) handleJobSuccess(ctx context.Context, job JobMeta, triggerType 
 			log.Printf("engine: dispatch notification for %q: %v", job.ID, dErr)
 		}
 		notified = dRes.Delivered
+		suppressedReason = dRes.SuppressedReason
 		if notified && e.db != nil {
 			jobID := job.ID
 			_, _ = e.db.InsertMessage(ctx, db.Message{
@@ -762,6 +796,18 @@ func (e *Engine) handleJobSuccess(ctx context.Context, job JobMeta, triggerType 
 
 	if isCasualNotify {
 		e.casualDispatchMu.Unlock()
+	}
+
+	switch {
+	case !shouldNotify && strings.TrimSpace(out.Message) != "":
+		log.Printf("engine: job %q (%s) succeeded in %dms (notify=false despite non-empty message; notification skipped)",
+			job.ID, triggerType, durationMS)
+	case shouldNotify && !notified && suppressedReason != "":
+		log.Printf("engine: job %q (%s) succeeded in %dms (notify=true priority=%s suppressed=%s)",
+			job.ID, triggerType, durationMS, priority, suppressedReason)
+	default:
+		log.Printf("engine: job %q (%s) succeeded in %dms (mode=%s notify=%t delivered=%t)",
+			job.ID, triggerType, durationMS, mode, shouldNotify, notified)
 	}
 
 	// 5. Chain emit_events through Engine.EmitEvent with incremented depth.

@@ -183,8 +183,22 @@ func (a *Adapter) SendApprovalRequest(_ context.Context, req core.ApprovalPrompt
 	if err != nil {
 		return err
 	}
-	content := clampDiscordText(fmt.Sprintf("**承認リクエスト** (`%s`)\nジョブ: `%s`\n概要: %s",
-		req.RequestID, req.JobID, req.Summary))
+	var b strings.Builder
+	fmt.Fprintf(&b, "**承認リクエスト** (`%s`)\nジョブ: `%s`\n概要: %s", req.RequestID, req.JobID, req.Summary)
+	if cs := core.ExtractDraftChangeSummary(req.Payload); cs != nil {
+		actionLabel := "新規作成"
+		if cs.Action == "update" {
+			actionLabel = "既存更新"
+		}
+		fmt.Fprintf(&b, "\n種別: %s", actionLabel)
+		if len(cs.ChangedFiles) > 0 {
+			fmt.Fprintf(&b, " (%s)", strings.Join(cs.ChangedFiles, ", "))
+		}
+		for _, ch := range cs.Changes {
+			fmt.Fprintf(&b, "\n- %s", ch)
+		}
+	}
+	content := clampDiscordText(b.String())
 
 	msg := &discordgo.MessageSend{
 		Content: content,
@@ -337,7 +351,11 @@ func (a *Adapter) handleInteractionCreate(i *discordgo.Interaction) {
 				clearButtons = false
 			}
 		} else {
-			msg = fmt.Sprintf("承認完了 (`%s`): ジョブ `%s` (%s) を本番へ昇格しました。", reqID, meta.ID, meta.Name)
+			if strings.TrimSpace(meta.Name) != "" {
+				msg = fmt.Sprintf("承認完了 (`%s`): ジョブ `%s` (%s) を本番へ昇格しました。", reqID, meta.ID, meta.Name)
+			} else {
+				msg = fmt.Sprintf("承認完了 (`%s`): ジョブ `%s` を本番へ昇格しました。", reqID, meta.ID)
+			}
 			clearButtons = true
 		}
 	} else {

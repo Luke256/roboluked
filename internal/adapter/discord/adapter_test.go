@@ -524,3 +524,70 @@ func TestDiscordAllowedUserAndChannelRestrictions(t *testing.T) {
 		t.Fatalf("expected normal response for allowed user/channel: calls=%d sent=%+v", mock.calls.Load(), sess.sent)
 	}
 }
+
+func TestDiscordApprovalChangeSummaryAndArchiveRollbackCommands(t *testing.T) {
+	adapter, sess, eng := setupDiscordTest(t, nil)
+	ctx := context.Background()
+
+	s1 := "print('{\"notify\": true, \"message\": \"v1\"}')\n"
+	if err := eng.Jobs().SaveDraft("ops_job", &core.JobMeta{
+		ID:       "ops_job",
+		Name:     "運用ジョブ",
+		Status:   core.JobStatusDraft,
+		Triggers: []core.Trigger{{Type: "schedule", Expr: "@every 5m"}},
+	}, &s1); err != nil {
+		t.Fatalf("SaveDraft v1: %v", err)
+	}
+	req1, err := eng.RequestApproval(ctx, "ops_job", "初回作成", "{}")
+	if err != nil {
+		t.Fatalf("RequestApproval v1: %v", err)
+	}
+	if _, err := eng.Approve(ctx, req1.RequestID, "discord:owner"); err != nil {
+		t.Fatalf("Approve v1: %v", err)
+	}
+
+	// Update schedule -> approval prompt should display "既存更新" and trigger diff.
+	if _, _, err := eng.Jobs().SaveDraftPatch("ops_job", map[string]any{
+		"triggers": []map[string]any{{"type": "schedule", "expr": "@every 10m"}},
+	}, nil, false); err != nil {
+		t.Fatalf("SaveDraftPatch v2: %v", err)
+	}
+	sess.sent = nil
+	req2, err := eng.RequestApproval(ctx, "ops_job", "間隔を10分に変更", "{}")
+	if err != nil {
+		t.Fatalf("RequestApproval v2: %v", err)
+	}
+	if len(sess.sent) != 1 || !strings.Contains(sess.sent[0].content, "既存更新") || !strings.Contains(sess.sent[0].content, "@every 10m") {
+		t.Fatalf("expected update change summary in approval prompt, got %+v", sess.sent)
+	}
+	if _, err := eng.Approve(ctx, req2.RequestID, "discord:owner"); err != nil {
+		t.Fatalf("Approve v2: %v", err)
+	}
+
+	// Fixed commands: /jobs shows triggers, /rollback restores @every 5m, /archive archives job.
+	sess.sent = nil
+	for _, cmd := range []string{"/jobs", "/rollback ops_job", "/archive ops_job"} {
+		adapter.handleMessageCreate(&discordgo.Message{
+			ID:        "m-ops",
+			ChannelID: "ch-default-111",
+			Author:    &discordgo.User{ID: "owner-1"},
+			Content:   cmd,
+		})
+	}
+	if len(sess.sent) != 3 {
+		t.Fatalf("expected 3 command replies, got %d (%+v)", len(sess.sent), sess.sent)
+	}
+	if !strings.Contains(sess.sent[0].content, "schedule(@every 10m)") {
+		t.Errorf("/jobs reply should include trigger summary: %q", sess.sent[0].content)
+	}
+	if !strings.Contains(sess.sent[1].content, "ロールバックしました") {
+		t.Errorf("/rollback reply = %q", sess.sent[1].content)
+	}
+	if !strings.Contains(sess.sent[2].content, "アーカイブしました") {
+		t.Errorf("/archive reply = %q", sess.sent[2].content)
+	}
+	finalMeta, err := eng.Jobs().GetJob("ops_job")
+	if err != nil || finalMeta.Status != core.JobStatusArchived || finalMeta.Triggers[0].Expr != "@every 5m" {
+		t.Fatalf("finalMeta = %+v (err=%v), want archived with rolled-back @every 5m", finalMeta, err)
+	}
+}

@@ -128,11 +128,14 @@ func (s *Scheduler) Start(ctx context.Context) error {
 	if !s.started {
 		return nil
 	}
+	activeCount := 0
 	for _, job := range allJobs {
 		if job.Status == JobStatusActive {
 			s.syncJobLocked(job)
+			activeCount++
 		}
 	}
+	log.Printf("scheduler: started (loaded=%d active=%d timezone=%s)", len(allJobs), activeCount, s.loc.String())
 	return nil
 }
 
@@ -182,6 +185,7 @@ func (s *Scheduler) syncJobLocked(job JobMeta) {
 		delete(s.jobCancels, job.ID)
 	}
 	if job.Status != JobStatusActive {
+		log.Printf("scheduler: job %q unscheduled (status=%s)", job.ID, job.Status)
 		return
 	}
 
@@ -189,6 +193,7 @@ func (s *Scheduler) syncJobLocked(job JobMeta) {
 	s.jobCancels[job.ID] = jobCancel
 
 	now := s.now()
+	armed := 0
 
 	for _, tr := range job.Triggers {
 		switch tr.Type {
@@ -198,7 +203,10 @@ func (s *Scheduler) syncJobLocked(job JobMeta) {
 				log.Printf("scheduler: skipping invalid schedule for job %q (%q): %v", job.ID, tr.Expr, err)
 				continue
 			}
-			s.spawnScheduleLoopLocked(jobCtx, job.ID, spec)
+			next := spec.Next(now.In(s.loc))
+			log.Printf("scheduler: armed job %q trigger=schedule expr=%q next=%s", job.ID, tr.Expr, next.In(s.loc).Format(time.RFC3339))
+			s.spawnScheduleLoopLocked(jobCtx, job.ID, tr.Expr, spec)
+			armed++
 		case "once":
 			at, err := parseTimestamp(tr.At)
 			if err != nil {
@@ -209,18 +217,22 @@ func (s *Scheduler) syncJobLocked(job JobMeta) {
 				delay := now.Sub(at)
 				if delay <= ExpiredOnceGraceWindow {
 					// Overdue within 1 hour: run immediately.
+					log.Printf("scheduler: firing overdue once job %q immediately (scheduled=%s delay=%s)", job.ID, at.In(s.loc).Format(time.RFC3339), delay.Round(time.Second))
 					if s.onTrigger != nil {
 						s.onTrigger(job.ID, "once")
 					}
 				} else {
 					// Overdue more than 1 hour: notify missed execution & archive without running script.
+					log.Printf("scheduler: expiring overdue once job %q without running (scheduled=%s delay=%s)", job.ID, at.In(s.loc).Format(time.RFC3339), delay.Round(time.Second))
 					if s.onExpiredOnce != nil {
 						s.onExpiredOnce(job, at)
 					}
 				}
 				continue
 			}
+			log.Printf("scheduler: armed job %q trigger=once at=%s", job.ID, at.In(s.loc).Format(time.RFC3339))
 			s.spawnOneShotTimerLocked(jobCtx, job.ID, "once", at.Sub(now))
+			armed++
 		}
 	}
 
@@ -228,16 +240,23 @@ func (s *Scheduler) syncJobLocked(job JobMeta) {
 		target := *job.State.NextRunAt
 		wait := target.Sub(now)
 		if wait <= 0 {
+			log.Printf("scheduler: firing due next_run job %q immediately (target=%s)", job.ID, target.In(s.loc).Format(time.RFC3339))
 			if s.onTrigger != nil {
 				s.onTrigger(job.ID, "next_run")
 			}
 		} else {
+			log.Printf("scheduler: armed job %q trigger=next_run at=%s", job.ID, target.In(s.loc).Format(time.RFC3339))
 			s.spawnOneShotTimerLocked(jobCtx, job.ID, "next_run", wait)
+			armed++
 		}
+	}
+
+	if armed == 0 {
+		log.Printf("scheduler: synced active job %q with no active time triggers (triggers=%d)", job.ID, len(job.Triggers))
 	}
 }
 
-func (s *Scheduler) spawnScheduleLoopLocked(jobCtx context.Context, jobID string, spec scheduleSpec) {
+func (s *Scheduler) spawnScheduleLoopLocked(jobCtx context.Context, jobID, expr string, spec scheduleSpec) {
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
@@ -257,6 +276,7 @@ func (s *Scheduler) spawnScheduleLoopLocked(jobCtx context.Context, jobID string
 				timer.Stop()
 				return
 			case <-timer.C:
+				log.Printf("scheduler: firing job %q trigger=schedule expr=%q", jobID, expr)
 				if s.onTrigger != nil {
 					s.onTrigger(jobID, "schedule")
 				}
@@ -275,6 +295,7 @@ func (s *Scheduler) spawnOneShotTimerLocked(jobCtx context.Context, jobID, trigg
 		case <-jobCtx.Done():
 			return
 		case <-timer.C:
+			log.Printf("scheduler: firing job %q trigger=%s", jobID, triggerType)
 			if s.onTrigger != nil {
 				s.onTrigger(jobID, triggerType)
 			}

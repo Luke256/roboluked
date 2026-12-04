@@ -172,6 +172,48 @@ func (d *DB) ResetApprovalToPending(ctx context.Context, requestID string) error
 	return nil
 }
 
+// MarkPendingApprovalsRevised marks all pending approvals for jobID (excluding exceptRequestID
+// when non-empty) as "revised" so superseded approval prompts cannot be promoted later.
+func (d *DB) MarkPendingApprovalsRevised(ctx context.Context, jobID, exceptRequestID, resolvedBy string) (int64, error) {
+	now := time.Now().UTC()
+	var (
+		res sql.Result
+		err error
+	)
+	if exceptRequestID != "" {
+		res, err = d.sqlDB.ExecContext(ctx,
+			`UPDATE approvals
+			 SET status = ?, resolved_by = ?, resolved_at = ?
+			 WHERE job_id = ? AND status = ? AND request_id != ?`,
+			ApprovalStatusRevised,
+			resolvedBy,
+			formatTime(now),
+			jobID,
+			ApprovalStatusPending,
+			exceptRequestID,
+		)
+	} else {
+		res, err = d.sqlDB.ExecContext(ctx,
+			`UPDATE approvals
+			 SET status = ?, resolved_by = ?, resolved_at = ?
+			 WHERE job_id = ? AND status = ?`,
+			ApprovalStatusRevised,
+			resolvedBy,
+			formatTime(now),
+			jobID,
+			ApprovalStatusPending,
+		)
+	}
+	if err != nil {
+		return 0, fmt.Errorf("mark pending approvals revised for job %q: %w", jobID, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("mark pending approvals revised rows affected: %w", err)
+	}
+	return n, nil
+}
+
 type rowScanner interface {
 	Scan(dest ...any) error
 }
