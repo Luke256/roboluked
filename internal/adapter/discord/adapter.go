@@ -23,7 +23,20 @@ const (
 	approvalApprovePrefix = "approval:approve:"
 	approvalRejectPrefix  = "approval:reject:"
 	discordMaxMsgRunes    = 2000
+
+	channelContextMaxEntries     = 20
+	channelContextMaxContentRune = 300
 )
+
+type channelContextEntry struct {
+	MessageID    string
+	AuthorID     string
+	AuthorName   string
+	IsThirdParty bool
+	IsBot        bool
+	Content      string
+	CreatedAt    time.Time
+}
 
 var (
 	ErrDiscordTokenRequired = errors.New("DISCORD_BOT_TOKEN must not be empty when discord is enabled")
@@ -51,10 +64,12 @@ type Adapter struct {
 	rawSess                *discordgo.Session
 	httpClient             *http.Client
 	allowAnyAttachmentHost bool
+	now                    func() time.Time
 
 	mu                 sync.RWMutex
 	botUserID          string
 	latestMsgByChannel map[string]string
+	channelContext     map[string][]channelContextEntry
 	runCtx             context.Context
 	runCancel          context.CancelFunc
 }
@@ -83,7 +98,9 @@ func NewAdapter(cfg *config.Config, eng *core.Engine, token string) (*Adapter, e
 		session:            dg,
 		rawSess:            dg,
 		httpClient:         core.NewSafeHTTPClient(),
+		now:                time.Now,
 		latestMsgByChannel: make(map[string]string),
+		channelContext:     make(map[string][]channelContextEntry),
 	}
 	dg.AddHandler(func(s *discordgo.Session, r *discordgo.Ready) {
 		if r != nil && r.User != nil {
@@ -116,8 +133,10 @@ func newAdapterWithSession(cfg *config.Config, eng *core.Engine, sess discordSes
 		engine:             eng,
 		session:            sess,
 		httpClient:         core.NewSafeHTTPClient(),
+		now:                time.Now,
 		botUserID:          botUserID,
 		latestMsgByChannel: make(map[string]string),
+		channelContext:     make(map[string][]channelContextEntry),
 		runCtx:             ctx,
 		runCancel:          cancel,
 	}
@@ -159,6 +178,188 @@ func (a *Adapter) recordLatestChannelMessage(channelID, messageID string) {
 	a.latestMsgByChannel[channelID] = messageID
 }
 
+func (a *Adapter) currentTime() time.Time {
+	if a.now != nil {
+		return a.now()
+	}
+	return time.Now()
+}
+
+func (a *Adapter) channelContextCutoff(now time.Time) time.Time {
+	maxAgeHours := a.cfg.Bot.HistoryMaxAgeHours
+	if maxAgeHours <= 0 {
+		maxAgeHours = 24
+	}
+	return now.UTC().Add(-time.Duration(maxAgeHours) * time.Hour)
+}
+
+func (a *Adapter) recordChannelContext(channelID string, entry channelContextEntry) {
+	channelID = strings.TrimSpace(channelID)
+	entry.Content = normalizeChannelContextContent(entry.Content)
+	if channelID == "" || entry.Content == "" {
+		return
+	}
+	now := a.currentTime().UTC()
+	if entry.CreatedAt.IsZero() {
+		entry.CreatedAt = now
+	} else {
+		entry.CreatedAt = entry.CreatedAt.UTC()
+	}
+	cutoff := a.channelContextCutoff(now)
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.channelContext == nil {
+		a.channelContext = make(map[string][]channelContextEntry)
+	}
+
+	entries := pruneExpiredContextEntries(a.channelContext[channelID], cutoff)
+	if entry.MessageID != "" {
+		for _, existing := range entries {
+			if existing.MessageID == entry.MessageID {
+				a.channelContext[channelID] = entries
+				return
+			}
+		}
+	}
+	entries = append(entries, entry)
+	if len(entries) > channelContextMaxEntries {
+		entries = append([]channelContextEntry(nil), entries[len(entries)-channelContextMaxEntries:]...)
+	}
+	a.channelContext[channelID] = entries
+}
+
+// snapshotChannelContext returns recent in-memory channel messages when at least one
+// third-party message is present within the retention window; otherwise returns nil so
+// private/single-user channels avoid redundant prompt context.
+func (a *Adapter) snapshotChannelContext(channelID, excludeMessageID string) []core.ChannelContextMessage {
+	channelID = strings.TrimSpace(channelID)
+	if channelID == "" {
+		return nil
+	}
+	cutoff := a.channelContextCutoff(a.currentTime().UTC())
+
+	a.mu.RLock()
+	entries := a.channelContext[channelID]
+	if len(entries) == 0 {
+		a.mu.RUnlock()
+		return nil
+	}
+	out := make([]core.ChannelContextMessage, 0, len(entries))
+	hasThirdParty := false
+	for _, e := range entries {
+		if e.CreatedAt.Before(cutoff) {
+			continue
+		}
+		if excludeMessageID != "" && e.MessageID == excludeMessageID {
+			continue
+		}
+		if e.IsThirdParty {
+			hasThirdParty = true
+		}
+		out = append(out, core.ChannelContextMessage{
+			AuthorName:   e.AuthorName,
+			IsThirdParty: e.IsThirdParty,
+			IsBot:        e.IsBot,
+			Content:      e.Content,
+			CreatedAt:    e.CreatedAt,
+		})
+	}
+	a.mu.RUnlock()
+	if !hasThirdParty {
+		return nil
+	}
+	return out
+}
+
+func (a *Adapter) lookupChannelMessageAuthor(channelID, messageID string) string {
+	channelID = strings.TrimSpace(channelID)
+	messageID = strings.TrimSpace(messageID)
+	if channelID == "" || messageID == "" {
+		return ""
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	entries := a.channelContext[channelID]
+	for i := len(entries) - 1; i >= 0; i-- {
+		if entries[i].MessageID == messageID {
+			return entries[i].AuthorID
+		}
+	}
+	return ""
+}
+
+func pruneExpiredContextEntries(entries []channelContextEntry, cutoff time.Time) []channelContextEntry {
+	if len(entries) == 0 {
+		return entries
+	}
+	keepFrom := 0
+	for keepFrom < len(entries) && entries[keepFrom].CreatedAt.Before(cutoff) {
+		keepFrom++
+	}
+	if keepFrom == 0 {
+		return entries
+	}
+	return append([]channelContextEntry(nil), entries[keepFrom:]...)
+}
+
+func normalizeChannelContextContent(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= channelContextMaxContentRune {
+		return s
+	}
+	return string(r[:channelContextMaxContentRune]) + "..."
+}
+
+func formatChannelContextContent(m *discordgo.Message) string {
+	if m == nil {
+		return ""
+	}
+	text := normalizeChannelContextContent(m.Content)
+	if text != "" {
+		return text
+	}
+	if len(m.Attachments) > 0 {
+		return fmt.Sprintf("[添付ファイル %d件]", len(m.Attachments))
+	}
+	return ""
+}
+
+func discordAuthorDisplayName(m *discordgo.Message) string {
+	if m == nil {
+		return ""
+	}
+	if m.Member != nil && strings.TrimSpace(m.Member.Nick) != "" {
+		return strings.TrimSpace(m.Member.Nick)
+	}
+	if m.Author != nil {
+		if strings.TrimSpace(m.Author.GlobalName) != "" {
+			return strings.TrimSpace(m.Author.GlobalName)
+		}
+		if strings.TrimSpace(m.Author.Username) != "" {
+			return strings.TrimSpace(m.Author.Username)
+		}
+		if strings.TrimSpace(m.Author.ID) != "" {
+			return strings.TrimSpace(m.Author.ID)
+		}
+	}
+	return "unknown"
+}
+
+func discordMessageTime(m *discordgo.Message, fallback time.Time) time.Time {
+	if m != nil && !m.Timestamp.IsZero() {
+		return m.Timestamp.UTC()
+	}
+	return fallback.UTC()
+}
+
 func (a *Adapter) shouldReplyToMessage(channelID, messageID string) bool {
 	channelID = strings.TrimSpace(channelID)
 	messageID = strings.TrimSpace(messageID)
@@ -197,6 +398,13 @@ func (a *Adapter) sendChatResponse(m *discordgo.Message, text string) error {
 	}
 	if sent != nil {
 		a.recordLatestChannelMessage(m.ChannelID, sent.ID)
+		a.recordChannelContext(m.ChannelID, channelContextEntry{
+			MessageID: sent.ID,
+			AuthorID:  a.getBotUserID(),
+			IsBot:     true,
+			Content:   clamped,
+			CreatedAt: a.currentTime().UTC(),
+		})
 	}
 	return nil
 }
@@ -248,9 +456,17 @@ func (a *Adapter) SendNotification(_ context.Context, n core.Notification) error
 	if err != nil {
 		return err
 	}
-	sent, err := a.session.ChannelMessageSend(chID, clampDiscordText(n.Message))
+	clamped := clampDiscordText(n.Message)
+	sent, err := a.session.ChannelMessageSend(chID, clamped)
 	if err == nil && sent != nil {
 		a.recordLatestChannelMessage(chID, sent.ID)
+		a.recordChannelContext(chID, channelContextEntry{
+			MessageID: sent.ID,
+			AuthorID:  a.getBotUserID(),
+			IsBot:     true,
+			Content:   clamped,
+			CreatedAt: a.currentTime().UTC(),
+		})
 	}
 	return err
 }
@@ -286,6 +502,13 @@ func (a *Adapter) SendApprovalRequest(_ context.Context, req core.ApprovalPrompt
 	sent, err := a.session.ChannelMessageSendComplex(chID, msg)
 	if err == nil && sent != nil {
 		a.recordLatestChannelMessage(chID, sent.ID)
+		a.recordChannelContext(chID, channelContextEntry{
+			MessageID: sent.ID,
+			AuthorID:  a.getBotUserID(),
+			IsBot:     true,
+			Content:   content,
+			CreatedAt: a.currentTime().UTC(),
+		})
 	}
 	return err
 }
@@ -315,7 +538,8 @@ func (a *Adapter) handleMessageCreate(m *discordgo.Message) {
 	if m == nil || m.Author == nil {
 		return
 	}
-	if a.isAllowedChannel(m.ChannelID) {
+	allowedChannel := a.isAllowedChannel(m.ChannelID)
+	if allowedChannel {
 		a.recordLatestChannelMessage(m.ChannelID, m.ID)
 	}
 	// Ignore all bot messages (including self) to prevent feedback loops.
@@ -326,8 +550,23 @@ func (a *Adapter) handleMessageCreate(m *discordgo.Message) {
 	if botID != "" && m.Author.ID == botID {
 		return
 	}
-	// Enforce configured user/channel allowlists before recording or processing anything.
-	if !a.isAllowedUser(m.Author.ID) || !a.isAllowedChannel(m.ChannelID) {
+	if !allowedChannel {
+		return
+	}
+	// Users outside allowed_user_ids are treated as third-party participants:
+	// never trigger commands, LLM calls, or DB writes, but keep recent messages
+	// in memory per channel so ambient chat avoids interrupting their conversations.
+	if !a.isAllowedUser(m.Author.ID) {
+		if ctxContent := formatChannelContextContent(m); ctxContent != "" {
+			a.recordChannelContext(m.ChannelID, channelContextEntry{
+				MessageID:    m.ID,
+				AuthorID:     m.Author.ID,
+				AuthorName:   discordAuthorDisplayName(m),
+				IsThirdParty: true,
+				Content:      ctxContent,
+				CreatedAt:    discordMessageTime(m, a.currentTime()),
+			})
+		}
 		return
 	}
 
@@ -339,6 +578,23 @@ func (a *Adapter) handleMessageCreate(m *discordgo.Message) {
 	isMention := isBotMentioned(m, botID)
 	cleaned := stripBotMention(content, botID)
 	isAlwaysRespond := a.isAlwaysRespondChannel(m.ChannelID)
+	if isAlwaysRespond && !isMention && a.isDirectedAtOtherUser(m, botID) {
+		isAlwaysRespond = false
+	}
+
+	channelCtx := a.snapshotChannelContext(m.ChannelID, m.ID)
+	if !core.IsCommand(cleaned) {
+		if ctxContent := formatChannelContextContent(m); ctxContent != "" {
+			a.recordChannelContext(m.ChannelID, channelContextEntry{
+				MessageID:    m.ID,
+				AuthorID:     m.Author.ID,
+				AuthorName:   discordAuthorDisplayName(m),
+				IsThirdParty: false,
+				Content:      ctxContent,
+				CreatedAt:    discordMessageTime(m, a.currentTime()),
+			})
+		}
+	}
 
 	ctx := a.baseContext()
 	var incomingAtts []core.IncomingAttachment
@@ -347,11 +603,12 @@ func (a *Adapter) handleMessageCreate(m *discordgo.Message) {
 	}
 
 	reply, err := a.engine.HandleIncomingMessage(ctx, core.IncomingMessage{
-		Source:        "discord",
-		Content:       cleaned,
-		Attachments:   incomingAtts,
-		Addressed:     isMention,
-		AlwaysRespond: isAlwaysRespond,
+		Source:         "discord",
+		Content:        cleaned,
+		Attachments:    incomingAtts,
+		Addressed:      isMention,
+		AlwaysRespond:  isAlwaysRespond,
+		ChannelContext: channelCtx,
 	})
 	if err != nil {
 		log.Printf("discord: HandleIncomingMessage failed: %v", err)
@@ -566,6 +823,72 @@ func isBotMentioned(m *discordgo.Message, botID string) bool {
 		}
 	}
 	return strings.Contains(m.Content, "<@"+botID+">") || strings.Contains(m.Content, "<@!"+botID+">")
+}
+
+// isDirectedAtOtherUser reports whether m is explicitly aimed at another Discord user
+// (via a Discord reply to someone else's message or an @mention of another user)
+// without mentioning this bot.
+func (a *Adapter) isDirectedAtOtherUser(m *discordgo.Message, botID string) bool {
+	if m == nil || m.Author == nil || isBotMentioned(m, botID) {
+		return false
+	}
+
+	// 1. Reply to another user's message (excluding forwarded messages and self/bot replies).
+	isForward := m.MessageReference != nil && m.MessageReference.Type != discordgo.MessageReferenceTypeDefault
+	if !isForward {
+		var refAuthorID string
+		if m.ReferencedMessage != nil && m.ReferencedMessage.Author != nil {
+			refAuthorID = strings.TrimSpace(m.ReferencedMessage.Author.ID)
+		} else if m.MessageReference != nil && strings.TrimSpace(m.MessageReference.MessageID) != "" {
+			refCh := strings.TrimSpace(m.MessageReference.ChannelID)
+			if refCh == "" || refCh == m.ChannelID {
+				refAuthorID = a.lookupChannelMessageAuthor(m.ChannelID, m.MessageReference.MessageID)
+			}
+		}
+		if refAuthorID != "" && refAuthorID != m.Author.ID && (botID == "" || refAuthorID != botID) {
+			return true
+		}
+	}
+
+	// 2. Explicit @mention of another user in Mentions slice or raw content.
+	for _, u := range m.Mentions {
+		if u == nil {
+			continue
+		}
+		uid := strings.TrimSpace(u.ID)
+		if uid != "" && uid != m.Author.ID && (botID == "" || uid != botID) {
+			return true
+		}
+	}
+	for _, uid := range extractRawUserMentions(m.Content) {
+		if uid != m.Author.ID && (botID == "" || uid != botID) {
+			return true
+		}
+	}
+	return false
+}
+
+// extractRawUserMentions extracts Discord user IDs from "<@123>" / "<@!123>" tokens in content.
+func extractRawUserMentions(content string) []string {
+	var ids []string
+	for i := 0; i < len(content); i++ {
+		if content[i] != '<' || i+2 >= len(content) || content[i+1] != '@' {
+			continue
+		}
+		j := i + 2
+		if j < len(content) && content[j] == '!' {
+			j++
+		}
+		start := j
+		for j < len(content) && content[j] >= '0' && content[j] <= '9' {
+			j++
+		}
+		if j > start && j < len(content) && content[j] == '>' {
+			ids = append(ids, content[start:j])
+			i = j
+		}
+	}
+	return ids
 }
 
 func stripBotMention(content, botID string) string {

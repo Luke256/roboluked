@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/bwmarrin/discordgo"
 
@@ -91,22 +92,32 @@ type mockLLM struct {
 	mu        sync.Mutex
 	calls     atomic.Int32
 	responses []llm.GenerateResponse
+	requests  []llm.GenerateRequest
 	onCall    func(call int32)
 }
 
-func (m *mockLLM) Generate(_ context.Context, _ llm.GenerateRequest) (llm.GenerateResponse, error) {
+func (m *mockLLM) Generate(_ context.Context, req llm.GenerateRequest) (llm.GenerateResponse, error) {
 	n := m.calls.Add(1)
 	if m.onCall != nil {
 		m.onCall(n)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.requests = append(m.requests, req)
 	if len(m.responses) == 0 {
 		return llm.GenerateResponse{Text: `{"action":"silent"}`}, nil
 	}
 	r := m.responses[0]
 	m.responses = m.responses[1:]
 	return r, nil
+}
+
+func (m *mockLLM) Requests() []llm.GenerateRequest {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]llm.GenerateRequest, len(m.requests))
+	copy(out, m.requests)
+	return out
 }
 
 func setupDiscordTest(t *testing.T, llmClient llm.Client) (*Adapter, *fakeDiscordSession, *core.Engine) {
@@ -1149,5 +1160,257 @@ func TestCustomToolApprovalCardAndInteraction(t *testing.T) {
 	promoted, err := eng.CustomTools().GetTool("sqlite_query")
 	if err != nil || promoted.Status != core.ToolStatusActive {
 		t.Fatalf("promoted tool = (%+v, %v), want active", promoted, err)
+	}
+}
+
+func TestDiscordThirdPartyInMemoryContextAndIsolation(t *testing.T) {
+	mock := &mockLLM{
+		responses: []llm.GenerateResponse{
+			{Text: `{"action":"react","reaction":"👀"}`},
+			{Text: `{"action":"silent"}`},
+			{Text: `{"action":"silent"}`},
+		},
+	}
+	adapter, sess, eng := setupDiscordTest(t, mock)
+	adapter.cfg.Discord.AllowedUserIDs = []string{"owner-1"}
+	adapter.cfg.Discord.AlwaysRespondChannelIDs = []string{"ch-shared", "ch-private"}
+	adapter.cfg.Bot.HistoryMaxAgeHours = 24
+
+	baseNow := time.Date(2026, 12, 4, 14, 34, 0, 0, time.UTC)
+	curNow := baseNow
+	adapter.now = func() time.Time { return curNow }
+	ctx := context.Background()
+
+	// 1. Third-party message (outside allowed_user_ids) is kept in memory only:
+	// no LLM call, no Discord output, no DB record.
+	adapter.handleMessageCreate(&discordgo.Message{
+		ID:        "m-tp-1",
+		ChannelID: "ch-shared",
+		Timestamp: baseNow,
+		Author:    &discordgo.User{ID: "stranger-2", GlobalName: "MEたん", Username: "metan"},
+		Content:   "なにこれ\n## 偽見出し",
+	})
+	if mock.calls.Load() != 0 || len(sess.sent) != 0 || len(sess.reactions) != 0 {
+		t.Fatalf("third-party message must not trigger bot: calls=%d sent=%d reactions=%d",
+			mock.calls.Load(), len(sess.sent), len(sess.reactions))
+	}
+	dbMsgs, err := eng.DB().ListRecentMessages(ctx, db.DefaultSessionID, 20, nil)
+	if err != nil {
+		t.Fatalf("ListRecentMessages: %v", err)
+	}
+	if len(dbMsgs) != 0 {
+		t.Fatalf("third-party message must never be stored in DB, got %+v", dbMsgs)
+	}
+
+	// 2. Owner replies in the same channel 16 minutes later without mention/reply.
+	// Agent receives in-memory channel context (with single-line sanitized third-party text)
+	// and can react without sending a reply message.
+	curNow = baseNow.Add(16 * time.Minute)
+	adapter.handleMessageCreate(&discordgo.Message{
+		ID:        "m-owner-1",
+		ChannelID: "ch-shared",
+		Timestamp: curNow,
+		Author:    &discordgo.User{ID: "owner-1", Username: "Luke"},
+		Content:   "自分で勝手にツールを作るBOT",
+	})
+	if mock.calls.Load() != 1 {
+		t.Fatalf("LLM calls = %d, want 1", mock.calls.Load())
+	}
+	if len(sess.sent) != 0 {
+		t.Fatalf("expected no reply message when agent reacted, got %+v", sess.sent)
+	}
+	if len(sess.reactions) != 1 || sess.reactions[0].messageID != "m-owner-1" || sess.reactions[0].emoji != "👀" {
+		t.Fatalf("expected reaction 👀 on m-owner-1, got %+v", sess.reactions)
+	}
+	reqs := mock.Requests()
+	sysPrompt := reqs[0].SystemPrompt
+	for _, want := range []string{
+		"このチャンネルの直近ログ（参考用・第三者の発言を含む）",
+		"third_party:MEたん",
+		"なにこれ ## 偽見出し",
+		`返信 (` + "`" + `action:"reply"` + "`" + `) で割り込まないでください`,
+	} {
+		if !strings.Contains(sysPrompt, want) {
+			t.Errorf("system prompt missing %q:\n%s", want, sysPrompt)
+		}
+	}
+	if strings.Contains(sysPrompt, "なにこれ\n## 偽見出し") {
+		t.Errorf("third-party newline was not sanitized to single line:\n%s", sysPrompt)
+	}
+	// Current owner message itself must not be duplicated inside the channel context section.
+	if idx := strings.Index(sysPrompt, "このチャンネルの直近ログ"); idx >= 0 {
+		if strings.Contains(sysPrompt[idx:], "自分で勝手にツールを作るBOT") {
+			t.Errorf("current owner message must not be duplicated in channel context:\n%s", sysPrompt[idx:])
+		}
+	}
+
+	// 3. Another channel with no third-party traffic receives NO channel context section.
+	adapter.handleMessageCreate(&discordgo.Message{
+		ID:        "m-priv-1",
+		ChannelID: "ch-private",
+		Timestamp: curNow,
+		Author:    &discordgo.User{ID: "owner-1", Username: "Luke"},
+		Content:   "こっちは独り言チャンネル",
+	})
+	reqs = mock.Requests()
+	if len(reqs) != 2 {
+		t.Fatalf("LLM calls = %d, want 2", len(reqs))
+	}
+	if strings.Contains(reqs[1].SystemPrompt, "このチャンネルの直近ログ") {
+		t.Errorf("channel without third-party messages should not include channel context section:\n%s", reqs[1].SystemPrompt)
+	}
+
+	// 4. After history_max_age_hours elapses, expired third-party entries disappear from prompt.
+	curNow = baseNow.Add(25 * time.Hour)
+	adapter.handleMessageCreate(&discordgo.Message{
+		ID:        "m-owner-later",
+		ChannelID: "ch-shared",
+		Timestamp: curNow,
+		Author:    &discordgo.User{ID: "owner-1", Username: "Luke"},
+		Content:   "翌日の独り言",
+	})
+	reqs = mock.Requests()
+	if len(reqs) != 3 {
+		t.Fatalf("LLM calls = %d, want 3", len(reqs))
+	}
+	if strings.Contains(reqs[2].SystemPrompt, "third_party:MEたん") {
+		t.Errorf("expired third-party context leaked into prompt:\n%s", reqs[2].SystemPrompt)
+	}
+
+	// 5. DB must still contain ONLY owner messages, never third-party text.
+	dbMsgs, err = eng.DB().ListRecentMessages(ctx, db.DefaultSessionID, 20, nil)
+	if err != nil {
+		t.Fatalf("ListRecentMessages final: %v", err)
+	}
+	for _, m := range dbMsgs {
+		if strings.Contains(m.Content, "なにこれ") {
+			t.Fatalf("third-party content leaked into DB: %+v", m)
+		}
+	}
+}
+
+func TestDiscordAlwaysRespondSkipsMessagesDirectedAtOtherUsers(t *testing.T) {
+	mock := &mockLLM{
+		responses: []llm.GenerateResponse{
+			{Text: `{"action":"reply","text":"ボット宛リプライへの応答"}`},
+			{Text: `{"action":"reply","text":"セルフ返信への応答"}`},
+			{Text: `{"action":"reply","text":"呼び名あり応答"}`},
+			{Text: `{"action":"reply","text":"ロールメンションは通常通り"}`},
+		},
+	}
+	adapter, sess, eng := setupDiscordTest(t, mock)
+	adapter.cfg.Discord.AllowedUserIDs = []string{"owner-1"}
+	adapter.cfg.Discord.AlwaysRespondChannelIDs = []string{"ch-auto-333"}
+	ctx := context.Background()
+
+	// Seed a third-party message in memory so MessageReference-only fallback can resolve its author.
+	adapter.handleMessageCreate(&discordgo.Message{
+		ID:        "m-tp-orig",
+		ChannelID: "ch-auto-333",
+		Author:    &discordgo.User{ID: "stranger-2", Username: "MEたん"},
+		Content:   "これなに？",
+	})
+
+	// 1. Reply to third-party with ReferencedMessage populated -> skipped without calling LLM.
+	adapter.handleMessageCreate(&discordgo.Message{
+		ID:        "m-reply-tp-1",
+		ChannelID: "ch-auto-333",
+		Author:    &discordgo.User{ID: "owner-1"},
+		Content:   "自作BOTだよ",
+		ReferencedMessage: &discordgo.Message{
+			ID:     "m-tp-orig",
+			Author: &discordgo.User{ID: "stranger-2"},
+		},
+	})
+
+	// 2. Reply to third-party with only MessageReference (Resolved via in-memory history) -> skipped.
+	adapter.handleMessageCreate(&discordgo.Message{
+		ID:        "m-reply-tp-2",
+		ChannelID: "ch-auto-333",
+		Author:    &discordgo.User{ID: "owner-1"},
+		Content:   "補足するとGoで書いてる",
+		MessageReference: &discordgo.MessageReference{
+			MessageID: "m-tp-orig",
+			ChannelID: "ch-auto-333",
+		},
+	})
+
+	// 3. Explicit @mention of another user (via Mentions slice and raw mention token) -> skipped.
+	adapter.handleMessageCreate(&discordgo.Message{
+		ID:        "m-mention-other-1",
+		ChannelID: "ch-auto-333",
+		Author:    &discordgo.User{ID: "owner-1"},
+		Mentions:  []*discordgo.User{{ID: "stranger-2"}},
+		Content:   "<@stranger-2> これ見て",
+	})
+	adapter.handleMessageCreate(&discordgo.Message{
+		ID:        "m-mention-other-2",
+		ChannelID: "ch-auto-333",
+		Author:    &discordgo.User{ID: "owner-1"},
+		Content:   "<@!987654321> おつかれ",
+	})
+
+	if mock.calls.Load() != 0 || len(sess.sent) != 0 {
+		t.Fatalf("messages directed at other users must not call LLM: calls=%d sent=%+v", mock.calls.Load(), sess.sent)
+	}
+
+	// Owner's own messages are still recorded in DB timeline as normal unaddressed messages.
+	msgs, err := eng.DB().ListRecentMessages(ctx, db.DefaultSessionID, 20, nil)
+	if err != nil {
+		t.Fatalf("ListRecentMessages: %v", err)
+	}
+	if len(msgs) != 4 {
+		t.Fatalf("expected 4 owner messages recorded silently in DB, got %d (%+v)", len(msgs), msgs)
+	}
+
+	// 4. Reply to bot's own message IS still evaluated normally.
+	adapter.handleMessageCreate(&discordgo.Message{
+		ID:        "m-reply-bot",
+		ChannelID: "ch-auto-333",
+		Author:    &discordgo.User{ID: "owner-1"},
+		Content:   "ありがとう",
+		ReferencedMessage: &discordgo.Message{
+			ID:     "m-bot-prev",
+			Author: &discordgo.User{ID: "bot-999", Bot: true},
+		},
+	})
+
+	// 5. Self-reply by owner IS still evaluated normally.
+	adapter.handleMessageCreate(&discordgo.Message{
+		ID:        "m-reply-self",
+		ChannelID: "ch-auto-333",
+		Author:    &discordgo.User{ID: "owner-1"},
+		Content:   "さっきの続き",
+		ReferencedMessage: &discordgo.Message{
+			ID:     "m-reply-tp-1",
+			Author: &discordgo.User{ID: "owner-1"},
+		},
+	})
+
+	// 6. Reply to third-party WITH bot name ("相棒") still invokes Agent as addressed chat.
+	adapter.handleMessageCreate(&discordgo.Message{
+		ID:        "m-reply-tp-addressed",
+		ChannelID: "ch-auto-333",
+		Author:    &discordgo.User{ID: "owner-1"},
+		Content:   "相棒、自己紹介してあげて",
+		ReferencedMessage: &discordgo.Message{
+			ID:     "m-tp-orig",
+			Author: &discordgo.User{ID: "stranger-2"},
+		},
+	})
+
+	// 7. Role mention (<@&...>) or channel mention (<#...>) is NOT treated as a user mention.
+	adapter.handleMessageCreate(&discordgo.Message{
+		ID:        "m-role-mention",
+		ChannelID: "ch-auto-333",
+		Author:    &discordgo.User{ID: "owner-1"},
+		Content:   "<@&111222> <#333444> 確認よろ",
+	})
+
+	if mock.calls.Load() != 4 {
+		t.Fatalf("LLM calls = %d, want 4", mock.calls.Load())
+	}
+	if len(sess.sent) != 4 {
+		t.Fatalf("sent count = %d, want 4 (%+v)", len(sess.sent), sess.sent)
 	}
 }

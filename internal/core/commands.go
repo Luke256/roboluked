@@ -10,13 +10,25 @@ import (
 	"roboluked/internal/db"
 )
 
+// ChannelContextMessage represents a recent in-memory message observed in the same
+// channel (including third-party users outside allowed_user_ids). It is used solely as
+// read-only prompt context and is never persisted to core.db.
+type ChannelContextMessage struct {
+	AuthorName   string
+	IsThirdParty bool
+	IsBot        bool
+	Content      string
+	CreatedAt    time.Time
+}
+
 // IncomingMessage represents a chat message sent from a frontend (e.g., Discord or Web UI).
 type IncomingMessage struct {
-	Source        string // "discord", "web", etc.
-	Content       string
-	Attachments   []IncomingAttachment
-	Addressed     bool // true if explicitly mentioned or matched bot.names
-	AlwaysRespond bool // true in channels where unaddressed messages are still evaluated by Agent
+	Source         string // "discord", "web", etc.
+	Content        string
+	Attachments    []IncomingAttachment
+	Addressed      bool // true if explicitly mentioned or matched bot.names
+	AlwaysRespond  bool // true in channels where unaddressed messages are still evaluated by Agent
+	ChannelContext []ChannelContextMessage
 }
 
 // IsCommand reports whether text looks like a leading slash command (e.g. "/jobs", "/help").
@@ -292,9 +304,9 @@ func (e *Engine) HandleIncomingMessage(ctx context.Context, msg IncomingMessage)
 		err   error
 	)
 	if addressed {
-		reply, err = agent.RunChat(ctx, fullContent, savedID)
+		reply, err = agent.RunChat(ctx, fullContent, savedID, msg.ChannelContext...)
 	} else {
-		reply, err = agent.RunAmbientChat(ctx, fullContent, savedID)
+		reply, err = agent.RunAmbientChat(ctx, fullContent, savedID, msg.ChannelContext...)
 	}
 	if err != nil {
 		return Reply{}, err
