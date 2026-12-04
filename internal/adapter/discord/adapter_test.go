@@ -3,6 +3,7 @@ package discord
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -42,26 +43,21 @@ type fakeDiscordSession struct {
 func (f *fakeDiscordSession) ChannelMessageSend(channelID, content string, _ ...discordgo.RequestOption) (*discordgo.Message, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	id := fmt.Sprintf("msg-%d", len(f.sent)+1)
 	f.sent = append(f.sent, sentMessage{channelID: channelID, content: content})
-	return &discordgo.Message{ID: "msg-1", ChannelID: channelID, Content: content}, nil
+	return &discordgo.Message{ID: id, ChannelID: channelID, Content: content}, nil
 }
 
 func (f *fakeDiscordSession) ChannelMessageSendComplex(channelID string, data *discordgo.MessageSend, _ ...discordgo.RequestOption) (*discordgo.Message, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.sent = append(f.sent, sentMessage{channelID: channelID, content: data.Content, complex: data})
-	return &discordgo.Message{ID: "msg-complex-1", ChannelID: channelID, Content: data.Content}, nil
-}
-
-func (f *fakeDiscordSession) ChannelMessageSendReply(channelID, content string, ref *discordgo.MessageReference, _ ...discordgo.RequestOption) (*discordgo.Message, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
 	replyTo := ""
-	if ref != nil {
-		replyTo = ref.MessageID
+	if data != nil && data.Reference != nil {
+		replyTo = data.Reference.MessageID
 	}
-	f.sent = append(f.sent, sentMessage{channelID: channelID, content: content, replyTo: replyTo})
-	return &discordgo.Message{ID: "msg-reply-1", ChannelID: channelID, Content: content}, nil
+	id := fmt.Sprintf("msg-complex-%d", len(f.sent)+1)
+	f.sent = append(f.sent, sentMessage{channelID: channelID, content: data.Content, complex: data, replyTo: replyTo})
+	return &discordgo.Message{ID: id, ChannelID: channelID, Content: data.Content}, nil
 }
 
 func (f *fakeDiscordSession) MessageReactionAdd(channelID, messageID, emojiID string, _ ...discordgo.RequestOption) error {
@@ -92,10 +88,14 @@ type mockLLM struct {
 	mu        sync.Mutex
 	calls     atomic.Int32
 	responses []llm.GenerateResponse
+	onCall    func(call int32)
 }
 
 func (m *mockLLM) Generate(_ context.Context, _ llm.GenerateRequest) (llm.GenerateResponse, error) {
-	m.calls.Add(1)
+	n := m.calls.Add(1)
+	if m.onCall != nil {
+		m.onCall(n)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if len(m.responses) == 0 {
@@ -280,7 +280,7 @@ func TestDiscordMessageRoutingAndFixedCommands(t *testing.T) {
 		t.Errorf("unexpected command replies: %+v", sess.sent)
 	}
 
-	// 4. Mention -> invokes Agent -> "reply".
+	// 4. Mention -> invokes Agent -> "reply" (plain channel message when no newer message arrived).
 	adapter.handleMessageCreate(&discordgo.Message{
 		ID:        "m-mention",
 		ChannelID: "ch-default-111",
@@ -288,8 +288,8 @@ func TestDiscordMessageRoutingAndFixedCommands(t *testing.T) {
 		Mentions:  []*discordgo.User{{ID: "bot-999"}},
 		Content:   "<@bot-999> おはよう",
 	})
-	if len(sess.sent) != 5 || sess.sent[4].content != "おはよう！元気だよ" || sess.sent[4].replyTo != "m-mention" {
-		t.Errorf("expected mention reply, got %+v", sess.sent)
+	if len(sess.sent) != 5 || sess.sent[4].content != "おはよう！元気だよ" || sess.sent[4].replyTo != "" || sess.sent[4].complex != nil {
+		t.Errorf("expected plain channel message when uninterrupted, got %+v", sess.sent)
 	}
 
 	// 5. Name match ("相棒") -> invokes Agent -> "react".
@@ -589,5 +589,125 @@ func TestDiscordApprovalChangeSummaryAndArchiveRollbackCommands(t *testing.T) {
 	finalMeta, err := eng.Jobs().GetJob("ops_job")
 	if err != nil || finalMeta.Status != core.JobStatusArchived || finalMeta.Triggers[0].Expr != "@every 5m" {
 		t.Fatalf("finalMeta = %+v (err=%v), want archived with rolled-back @every 5m", finalMeta, err)
+	}
+}
+
+func TestDiscordConditionalSilentReplyWhenInterrupted(t *testing.T) {
+	var adapter *Adapter
+	mock := &mockLLM{
+		responses: []llm.GenerateResponse{
+			{Text: `{"action":"reply","text":"1件目の返答だよ"}`},
+			{Text: `{"action":"reply","text":"別チャンネル割り込みなし返答"}`},
+			{Text: `{"action":"reply","text":"通知割り込みあり返答"}`},
+			{Text: `{"action":"reply","text":"エコー遅延でも通常投稿"}`},
+		},
+	}
+	adapter, sess, _ := setupDiscordTest(t, mock)
+
+	mock.onCall = func(call int32) {
+		switch call {
+		case 1:
+			// While LLM is generating a response to m1, user sends another message in the same channel.
+			adapter.handleMessageCreate(&discordgo.Message{
+				ID:        "1002",
+				ChannelID: "ch-default-111",
+				Author:    &discordgo.User{ID: "user-1"},
+				Content:   "そういえばさっきの続き",
+			})
+		case 2:
+			// Message in a different channel must NOT turn ch-default-111's response into a reply.
+			adapter.handleMessageCreate(&discordgo.Message{
+				ID:        "2001",
+				ChannelID: "ch-urgent-222",
+				Author:    &discordgo.User{ID: "user-1"},
+				Content:   "別チャンネルの雑談",
+			})
+		case 3:
+			// A job notification posted to the same channel while waiting also interrupts the flow.
+			_ = adapter.SendNotification(context.Background(), core.Notification{
+				Channel:  "default",
+				Priority: core.PriorityCasual,
+				Message:  "定時ジョブ通知",
+			})
+		}
+	}
+
+	// 1. Interrupted by follow-up message in same channel -> silent (non-pinging) reply.
+	adapter.handleMessageCreate(&discordgo.Message{
+		ID:        "1001",
+		ChannelID: "ch-default-111",
+		Author:    &discordgo.User{ID: "user-1"},
+		Content:   "相棒 天気教えて",
+	})
+	if len(sess.sent) != 1 {
+		t.Fatalf("expected 1 sent message, got %d (%+v)", len(sess.sent), sess.sent)
+	}
+	m1 := sess.sent[0]
+	if m1.content != "1件目の返答だよ" || m1.replyTo != "1001" || m1.complex == nil {
+		t.Fatalf("expected reply to 1001, got %+v", m1)
+	}
+	if m1.complex.Reference == nil || m1.complex.Reference.FailIfNotExists == nil || *m1.complex.Reference.FailIfNotExists {
+		t.Errorf("expected SoftReference (FailIfNotExists=false), got %+v", m1.complex.Reference)
+	}
+	if m1.complex.AllowedMentions == nil || m1.complex.AllowedMentions.RepliedUser {
+		t.Errorf("expected non-pinging AllowedMentions (RepliedUser=false), got %+v", m1.complex.AllowedMentions)
+	}
+	if m1.complex.AllowedMentions.Parse == nil || len(m1.complex.AllowedMentions.Parse) != 0 {
+		t.Errorf("expected non-nil empty Parse slice in AllowedMentions, got %#v", m1.complex.AllowedMentions.Parse)
+	}
+
+	// 2. Message in another channel does NOT cause a reply in ch-default-111.
+	adapter.handleMessageCreate(&discordgo.Message{
+		ID:        "1005",
+		ChannelID: "ch-default-111",
+		Author:    &discordgo.User{ID: "user-1"},
+		Content:   "相棒 もう一つ質問",
+	})
+	if len(sess.sent) != 2 {
+		t.Fatalf("expected 2 sent messages, got %d", len(sess.sent))
+	}
+	if sess.sent[1].replyTo != "" || sess.sent[1].complex != nil {
+		t.Errorf("expected plain channel message when other channel received a message, got %+v", sess.sent[1])
+	}
+
+	// 3. Notification sent to same channel during LLM call triggers silent reply.
+	adapter.handleMessageCreate(&discordgo.Message{
+		ID:        "1010",
+		ChannelID: "ch-default-111",
+		Author:    &discordgo.User{ID: "user-1"},
+		Content:   "相棒 調べて",
+	})
+	if len(sess.sent) != 4 {
+		t.Fatalf("expected 4 sent messages (incl. notification), got %d (%+v)", len(sess.sent), sess.sent)
+	}
+	if sess.sent[2].content != "定時ジョブ通知" {
+		t.Fatalf("expected notification at index 2, got %+v", sess.sent[2])
+	}
+	m3 := sess.sent[3]
+	if m3.content != "通知割り込みあり返答" || m3.replyTo != "1010" || m3.complex == nil || m3.complex.AllowedMentions == nil || m3.complex.AllowedMentions.RepliedUser {
+		t.Errorf("expected silent reply to 1010 after intervening notification, got %+v", m3)
+	}
+
+	// 4. Delayed Gateway echo of an older Snowflake message ID must not rewind latestMsgByChannel.
+	adapter.recordLatestChannelMessage("ch-default-111", "2000")
+	// Simulate delayed bot echo for an earlier Snowflake (1999 < 2000) arriving after user message 2000.
+	adapter.handleMessageCreate(&discordgo.Message{
+		ID:        "1999",
+		ChannelID: "ch-default-111",
+		Author:    &discordgo.User{ID: "bot-999", Bot: true},
+		Content:   "古い自分の送信エコー",
+	})
+	if adapter.shouldReplyToMessage("ch-default-111", "2000") {
+		t.Errorf("older Snowflake echo 1999 should not rewind latest message 2000")
+	}
+
+	adapter.handleMessageCreate(&discordgo.Message{
+		ID:        "2001",
+		ChannelID: "ch-default-111",
+		Author:    &discordgo.User{ID: "user-1"},
+		Content:   "相棒 最後",
+	})
+	if len(sess.sent) != 5 || sess.sent[4].replyTo != "" || sess.sent[4].complex != nil {
+		t.Errorf("expected plain channel message, got %+v", sess.sent[len(sess.sent)-1])
 	}
 }

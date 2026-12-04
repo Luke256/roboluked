@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -31,7 +32,6 @@ var (
 type discordSession interface {
 	ChannelMessageSend(channelID, content string, options ...discordgo.RequestOption) (*discordgo.Message, error)
 	ChannelMessageSendComplex(channelID string, data *discordgo.MessageSend, options ...discordgo.RequestOption) (*discordgo.Message, error)
-	ChannelMessageSendReply(channelID, content string, reference *discordgo.MessageReference, options ...discordgo.RequestOption) (*discordgo.Message, error)
 	MessageReactionAdd(channelID, messageID, emojiID string, options ...discordgo.RequestOption) error
 	InteractionRespond(interaction *discordgo.Interaction, resp *discordgo.InteractionResponse, options ...discordgo.RequestOption) error
 	InteractionResponseEdit(interaction *discordgo.Interaction, newresp *discordgo.WebhookEdit, options ...discordgo.RequestOption) (*discordgo.Message, error)
@@ -47,10 +47,11 @@ type Adapter struct {
 	session discordSession
 	rawSess *discordgo.Session
 
-	mu        sync.RWMutex
-	botUserID string
-	runCtx    context.Context
-	runCancel context.CancelFunc
+	mu                 sync.RWMutex
+	botUserID          string
+	latestMsgByChannel map[string]string
+	runCtx             context.Context
+	runCancel          context.CancelFunc
 }
 
 // NewAdapter constructs a production Discord Adapter using the given bot token.
@@ -72,10 +73,11 @@ func NewAdapter(cfg *config.Config, eng *core.Engine, token string) (*Adapter, e
 	dg.Identify.Intents = discordgo.IntentsGuildMessages | discordgo.IntentsDirectMessages | discordgo.IntentsMessageContent
 
 	a := &Adapter{
-		cfg:     cfg,
-		engine:  eng,
-		session: dg,
-		rawSess: dg,
+		cfg:                cfg,
+		engine:             eng,
+		session:            dg,
+		rawSess:            dg,
+		latestMsgByChannel: make(map[string]string),
 	}
 	dg.AddHandler(func(s *discordgo.Session, r *discordgo.Ready) {
 		if r != nil && r.User != nil {
@@ -104,12 +106,13 @@ func NewAdapter(cfg *config.Config, eng *core.Engine, token string) (*Adapter, e
 func newAdapterWithSession(cfg *config.Config, eng *core.Engine, sess discordSession, botUserID string) *Adapter {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Adapter{
-		cfg:       cfg,
-		engine:    eng,
-		session:   sess,
-		botUserID: botUserID,
-		runCtx:    ctx,
-		runCancel: cancel,
+		cfg:                cfg,
+		engine:             eng,
+		session:            sess,
+		botUserID:          botUserID,
+		latestMsgByChannel: make(map[string]string),
+		runCtx:             ctx,
+		runCancel:          cancel,
 	}
 }
 
@@ -123,6 +126,72 @@ func (a *Adapter) getBotUserID() string {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	return a.botUserID
+}
+
+func (a *Adapter) recordLatestChannelMessage(channelID, messageID string) {
+	channelID = strings.TrimSpace(channelID)
+	messageID = strings.TrimSpace(messageID)
+	if channelID == "" || messageID == "" {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.latestMsgByChannel == nil {
+		a.latestMsgByChannel = make(map[string]string)
+	}
+	if cur := a.latestMsgByChannel[channelID]; cur != "" {
+		if cur == messageID {
+			return
+		}
+		if curNum, errCur := strconv.ParseUint(cur, 10, 64); errCur == nil {
+			if newNum, errNew := strconv.ParseUint(messageID, 10, 64); errNew == nil && newNum <= curNum {
+				return
+			}
+		}
+	}
+	a.latestMsgByChannel[channelID] = messageID
+}
+
+func (a *Adapter) shouldReplyToMessage(channelID, messageID string) bool {
+	channelID = strings.TrimSpace(channelID)
+	messageID = strings.TrimSpace(messageID)
+	if channelID == "" || messageID == "" {
+		return false
+	}
+	a.mu.RLock()
+	latest := a.latestMsgByChannel[channelID]
+	a.mu.RUnlock()
+	return latest != "" && latest != messageID
+}
+
+// sendChatResponse sends a plain channel message when m is still the latest
+// message in its channel, or falls back to a silent (non-pinging) reply when
+// another message has arrived in the meantime.
+func (a *Adapter) sendChatResponse(m *discordgo.Message, text string) error {
+	clamped := clampDiscordText(text)
+	var (
+		sent *discordgo.Message
+		err  error
+	)
+	if a.shouldReplyToMessage(m.ChannelID, m.ID) {
+		sent, err = a.session.ChannelMessageSendComplex(m.ChannelID, &discordgo.MessageSend{
+			Content:   clamped,
+			Reference: m.SoftReference(),
+			AllowedMentions: &discordgo.MessageAllowedMentions{
+				Parse:       []discordgo.AllowedMentionType{},
+				RepliedUser: false,
+			},
+		})
+	} else {
+		sent, err = a.session.ChannelMessageSend(m.ChannelID, clamped)
+	}
+	if err != nil {
+		return err
+	}
+	if sent != nil {
+		a.recordLatestChannelMessage(m.ChannelID, sent.ID)
+	}
+	return nil
 }
 
 func (a *Adapter) baseContext() context.Context {
@@ -172,7 +241,10 @@ func (a *Adapter) SendNotification(_ context.Context, n core.Notification) error
 	if err != nil {
 		return err
 	}
-	_, err = a.session.ChannelMessageSend(chID, clampDiscordText(n.Message))
+	sent, err := a.session.ChannelMessageSend(chID, clampDiscordText(n.Message))
+	if err == nil && sent != nil {
+		a.recordLatestChannelMessage(chID, sent.ID)
+	}
 	return err
 }
 
@@ -219,7 +291,10 @@ func (a *Adapter) SendApprovalRequest(_ context.Context, req core.ApprovalPrompt
 			},
 		},
 	}
-	_, err = a.session.ChannelMessageSendComplex(chID, msg)
+	sent, err := a.session.ChannelMessageSendComplex(chID, msg)
+	if err == nil && sent != nil {
+		a.recordLatestChannelMessage(chID, sent.ID)
+	}
 	return err
 }
 
@@ -247,6 +322,9 @@ func (a *Adapter) resolveChannel(abstractChannel, priority string) (string, erro
 func (a *Adapter) handleMessageCreate(m *discordgo.Message) {
 	if m == nil || m.Author == nil {
 		return
+	}
+	if a.isAllowedChannel(m.ChannelID) {
+		a.recordLatestChannelMessage(m.ChannelID, m.ID)
 	}
 	// Ignore all bot messages (including self) to prevent feedback loops.
 	if m.Author.Bot {
@@ -278,7 +356,9 @@ func (a *Adapter) handleMessageCreate(m *discordgo.Message) {
 	if err != nil {
 		log.Printf("discord: HandleIncomingMessage failed: %v", err)
 		if isMention || core.MatchesBotName(cleaned, a.cfg.Bot.Names) || strings.HasPrefix(cleaned, "/") {
-			_, _ = a.session.ChannelMessageSendReply(m.ChannelID, clampDiscordText(fmt.Sprintf("エラーが発生しました: %v", err)), m.Reference())
+			if sendErr := a.sendChatResponse(m, fmt.Sprintf("エラーが発生しました: %v", err)); sendErr != nil {
+				log.Printf("discord: send error response failed: %v", sendErr)
+			}
 		}
 		return
 	}
@@ -286,7 +366,7 @@ func (a *Adapter) handleMessageCreate(m *discordgo.Message) {
 	switch reply.Action {
 	case core.ReplyActionReply:
 		if strings.TrimSpace(reply.Text) != "" {
-			if _, err := a.session.ChannelMessageSendReply(m.ChannelID, clampDiscordText(reply.Text), m.Reference()); err != nil {
+			if err := a.sendChatResponse(m, reply.Text); err != nil {
 				log.Printf("discord: send reply failed: %v", err)
 			}
 		}
