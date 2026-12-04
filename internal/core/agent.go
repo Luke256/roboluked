@@ -104,10 +104,23 @@ func (a *Agent) Tools() *ToolRegistry {
 	return a.tools
 }
 
-// RunChat executes the unified Agent for an interactive user message.
+// RunChat executes the unified Agent for an interactive user message explicitly addressed to the bot.
 // excludeMessageID optionally omits a just-inserted message ID from history lookup so it is not duplicated.
 func (a *Agent) RunChat(ctx context.Context, userMessage string, excludeMessageID int64) (Reply, error) {
 	sysPrompt, err := a.buildSystemPrompt(ctx, "chat", excludeMessageID)
+	if err != nil {
+		return Reply{}, err
+	}
+	msgs := []llm.Message{
+		{Role: llm.RoleUser, Text: userMessage},
+	}
+	return a.runToolLoop(ctx, sysPrompt, msgs, a.chatMaxSteps)
+}
+
+// RunAmbientChat executes the unified Agent for an unaddressed user message in an always-respond channel,
+// letting the model naturally choose between reply, emoji reaction, or silence.
+func (a *Agent) RunAmbientChat(ctx context.Context, userMessage string, excludeMessageID int64) (Reply, error) {
+	sysPrompt, err := a.buildSystemPrompt(ctx, "ambient_chat", excludeMessageID)
 	if err != nil {
 		return Reply{}, err
 	}
@@ -286,6 +299,15 @@ func (a *Agent) buildSystemPrompt(ctx context.Context, mode string, excludeMessa
 		b.WriteString("- 返信する場合: {\"action\":\"reply\",\"text\":\"メッセージ本文\"}\n")
 		b.WriteString("- リアクションだけ返す場合: {\"action\":\"react\",\"reaction\":\"👍\"}\n")
 		b.WriteString("- 黙って終了する場合: {\"action\":\"silent\"}\n")
+		if mode == "ambient_chat" {
+			b.WriteString("\n## 常時反応チャンネルでの振る舞い\n")
+			b.WriteString("- この投稿にはあなたへの明示的なメンションや呼びかけがありません。ユーザーの独り言・メモ・つぶやきの場合もあります。\n")
+			b.WriteString("- 必ずしも返信する必要はありません。文脈を見て以下の3つを自然に使い分けてください:\n")
+			b.WriteString("  - 会話・相談・質問・依頼や、一言声をかけると良さそうなとき: {\"action\":\"reply\",\"text\":\"...\"}\n")
+			b.WriteString("  - 共感・応援・了解・ちょっとしたリアクションだけで十分なとき: {\"action\":\"react\",\"reaction\":\"絵文字1文字\"}\n")
+			b.WriteString("  - 単なるメモ・URL貼り付け・発言の途中・そっとしておくべき独り言のとき: {\"action\":\"silent\"}\n")
+			b.WriteString("- reaction には Discord でそのまま使える標準の Unicode 絵文字を1つだけ指定してください（例: 👍, 👀, 😂, 🎉, 🙏, ☕）。\n")
+		}
 		b.WriteString("\n## ジョブ作成・編集ルール\n")
 		b.WriteString("- 新規作成・既存編集ともに、必ず save_draft -> dry_run -> request_approval の手順を踏んでください（直接の本番変更は不可）。\n")
 		b.WriteString("- 既存ジョブを編集するときは、必ず先に read_job で現在の meta / script を確認してから save_draft を呼んでください。save_draft の meta は既存ジョブに対して部分更新（指定した項目のみ上書き）されます。\n")

@@ -235,7 +235,7 @@ func (a *Adapter) Close() error {
 }
 
 // SendNotification implements core.FrontendSink, resolving abstract channel names
-// ("default", "urgent", etc.) via config.discord.channels.
+// ("default", "urgent", etc.) via config.discord.notification_channels.
 func (a *Adapter) SendNotification(_ context.Context, n core.Notification) error {
 	chID, err := a.resolveChannel(n.Channel, n.Priority)
 	if err != nil {
@@ -307,13 +307,13 @@ func (a *Adapter) resolveChannel(abstractChannel, priority string) (string, erro
 			ch = "default"
 		}
 	}
-	if id := strings.TrimSpace(a.cfg.Discord.Channels[ch]); id != "" {
+	if id := strings.TrimSpace(a.cfg.Discord.NotificationChannels[ch]); id != "" {
 		return id, nil
 	}
-	if id := strings.TrimSpace(a.cfg.Discord.Channels["default"]); id != "" {
+	if id := strings.TrimSpace(a.cfg.Discord.NotificationChannels["default"]); id != "" {
 		return id, nil
 	}
-	if id := strings.TrimSpace(a.cfg.Discord.Channels["urgent"]); id != "" {
+	if id := strings.TrimSpace(a.cfg.Discord.NotificationChannels["urgent"]); id != "" {
 		return id, nil
 	}
 	return "", fmt.Errorf("%w: %q", ErrChannelNotConfigured, ch)
@@ -346,16 +346,18 @@ func (a *Adapter) handleMessageCreate(m *discordgo.Message) {
 
 	isMention := isBotMentioned(m, botID)
 	cleaned := stripBotMention(content, botID)
+	isAlwaysRespond := a.isAlwaysRespondChannel(m.ChannelID)
 
 	ctx := a.baseContext()
 	reply, err := a.engine.HandleIncomingMessage(ctx, core.IncomingMessage{
-		Source:    "discord",
-		Content:   cleaned,
-		Addressed: isMention,
+		Source:        "discord",
+		Content:       cleaned,
+		Addressed:     isMention,
+		AlwaysRespond: isAlwaysRespond,
 	})
 	if err != nil {
 		log.Printf("discord: HandleIncomingMessage failed: %v", err)
-		if isMention || core.MatchesBotName(cleaned, a.cfg.Bot.Names) || strings.HasPrefix(cleaned, "/") {
+		if isMention || core.MatchesBotName(cleaned, a.cfg.Bot.Names) || core.IsCommand(cleaned) {
 			if sendErr := a.sendChatResponse(m, fmt.Sprintf("エラーが発生しました: %v", err)); sendErr != nil {
 				log.Printf("discord: send error response failed: %v", sendErr)
 			}
@@ -494,7 +496,22 @@ func (a *Adapter) isAllowedChannel(channelID string) bool {
 	if channelID == "" {
 		return false
 	}
+	if a.isAlwaysRespondChannel(channelID) {
+		return true
+	}
 	for _, id := range a.cfg.Discord.AllowedChannelIDs {
+		if strings.TrimSpace(id) == channelID {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *Adapter) isAlwaysRespondChannel(channelID string) bool {
+	if channelID == "" {
+		return false
+	}
+	for _, id := range a.cfg.Discord.AlwaysRespondChannelIDs {
 		if strings.TrimSpace(id) == channelID {
 			return true
 		}

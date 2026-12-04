@@ -20,7 +20,8 @@ cp job_secrets.env.example data/job_secrets.env
 
 2. `data/config.yaml` を編集します。
    - `discord.allowed_user_ids` / `discord.allowed_channel_ids` に自分の Discord ユーザー ID・チャンネル ID を設定してください。
-   - `discord.channels.default` / `discord.channels.urgent` に通知先チャンネル ID を設定してください。
+   - メンション無しでも自動で返信・リアクション・無反応を判断させたいチャンネルがある場合は、`discord.always_respond_channel_ids` にチャンネル ID を設定してください。
+   - `discord.notification_channels.default` / `discord.notification_channels.urgent` に通知・承認リクエストの送信先チャンネル ID を設定してください。
    - Webhook（`/events/:name`）を使う場合は `webhook.enabled: true` にし、`.env` に `WEBHOOK_TOKEN` を設定してください（空のままでは起動しません）。
 
 3. `.env` に Core 用のシークレットを設定します。
@@ -95,5 +96,5 @@ docker compose logs -f roboluked
 
 ### Discord での基本操作
 
-- 定型コマンド（LLM 不使用）: `/jobs`, `/pause <id>`, `/resume <id>`, `/run <id>`
-- 会話・ジョブ作成: Bot へのメンション、または `bot.names`（既定: `ろぼるーく`, `るーく`）を含む発言で `Agent` が起動し、下書き作成 → ドライラン → 承認ボタン送信までを対話的に行えます。
+- 定型コマンド（LLM 不使用）: `/jobs`, `/pause <id>`, `/resume <id>`, `/archive <id>`, `/rollback <id>`, `/run <id>`（常時反応チャンネルでも `/` コマンドは Agent に流されません）
+- 会話・ジョブ作成: Bot へのメンション、または `bot.names`（既定: `ろぼるーく`, `るーく`）を含む発言で `Agent` が起動し、下書き作成 → ドライラン → 承認ボタン送信までを対話的に行えます。`discord.always_respond_channel_ids` に登録したチャンネルでは、メンション無しでも Agent が返信・リアクション・無反応を自動で判断します。

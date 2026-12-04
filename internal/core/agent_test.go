@@ -668,3 +668,86 @@ print(json.dumps({"notify": True, "mode": "direct", "message": inp["args"].get("
 		t.Fatalf("discard_draft = (%+v, %v), want discarded=true", discardOut, err)
 	}
 }
+
+func TestAlwaysRespondAmbientChatAndCommandGuard(t *testing.T) {
+	cfg := setupTestEnv(t)
+	eng, _ := newTestEngine(t, cfg)
+	ctx := context.Background()
+
+	mock := &scriptedLLM{
+		responses: []llm.GenerateResponse{
+			{Text: `{"action":"react","reaction":"☕"}`},
+			{Text: `{"action":"reply","text":"お疲れさま！"}`},
+			{Text: `{"action":"silent"}`},
+			{Text: `{"action":"reply","text":"呼ばれたよ！"}`},
+		},
+	}
+	agent, err := NewAgent(eng, mock)
+	if err != nil {
+		t.Fatalf("NewAgent: %v", err)
+	}
+	eng.SetAgent(agent)
+
+	// 1. Built-in commands and unknown slash commands NEVER invoke Agent even with AlwaysRespond/Addressed.
+	cmdReply, err := eng.HandleIncomingMessage(ctx, IncomingMessage{
+		Source:        "discord",
+		Content:       "/jobs",
+		AlwaysRespond: true,
+	})
+	if err != nil || cmdReply.Action != ReplyActionReply || !strings.Contains(cmdReply.Text, "ジョブはありません") {
+		t.Fatalf("built-in /jobs = (%+v, %v)", cmdReply, err)
+	}
+	for _, unknownCmd := range []string{"/unknown", "/help", "/status foo"} {
+		r, err := eng.HandleIncomingMessage(ctx, IncomingMessage{
+			Source:        "discord",
+			Content:       unknownCmd,
+			Addressed:     true,
+			AlwaysRespond: true,
+		})
+		if err != nil || r.Action != ReplyActionSilent {
+			t.Fatalf("unknown command %q = (%+v, %v), want silent without error", unknownCmd, r, err)
+		}
+	}
+	if len(mock.Requests()) != 0 {
+		t.Fatalf("commands must NEVER invoke LLM, got %d requests", len(mock.Requests()))
+	}
+
+	// Verify IsCommand does not treat filesystem paths or normal text as slash commands.
+	if !IsCommand("/jobs") || !IsCommand("  /help arg") {
+		t.Errorf("expected IsCommand true for slash commands")
+	}
+	if IsCommand("/var/log/syslog 見たい") || IsCommand("// comment") || IsCommand("/") || IsCommand("おはよう") {
+		t.Errorf("expected IsCommand false for paths/comments/plain text")
+	}
+
+	// 2. Unaddressed messages in AlwaysRespond channel use ambient_chat prompt and support react/reply/silent.
+	r1, err := eng.HandleIncomingMessage(ctx, IncomingMessage{Source: "discord", Content: "コーヒー淹れた", AlwaysRespond: true})
+	if err != nil || r1.Action != ReplyActionReact || r1.Reaction != "☕" {
+		t.Fatalf("r1 = (%+v, %v), want react ☕", r1, err)
+	}
+	r2, err := eng.HandleIncomingMessage(ctx, IncomingMessage{Source: "discord", Content: "今日めちゃくちゃ疲れた", AlwaysRespond: true})
+	if err != nil || r2.Action != ReplyActionReply || r2.Text != "お疲れさま！" {
+		t.Fatalf("r2 = (%+v, %v), want reply", r2, err)
+	}
+	r3, err := eng.HandleIncomingMessage(ctx, IncomingMessage{Source: "discord", Content: "メモ: 牛乳買う", AlwaysRespond: true})
+	if err != nil || r3.Action != ReplyActionSilent {
+		t.Fatalf("r3 = (%+v, %v), want silent", r3, err)
+	}
+
+	// 3. Explicitly addressed message inside AlwaysRespond channel uses regular chat prompt (no ambient section).
+	r4, err := eng.HandleIncomingMessage(ctx, IncomingMessage{Source: "discord", Content: "相棒 聞いて", Addressed: true, AlwaysRespond: true})
+	if err != nil || r4.Action != ReplyActionReply || r4.Text != "呼ばれたよ！" {
+		t.Fatalf("r4 = (%+v, %v), want reply", r4, err)
+	}
+
+	reqs := mock.Requests()
+	if len(reqs) != 4 {
+		t.Fatalf("LLM requests = %d, want 4", len(reqs))
+	}
+	if !strings.Contains(reqs[0].SystemPrompt, "常時反応チャンネルでの振る舞い") {
+		t.Errorf("unaddressed AlwaysRespond message should include ambient prompt, got: %s", reqs[0].SystemPrompt)
+	}
+	if strings.Contains(reqs[3].SystemPrompt, "常時反応チャンネルでの振る舞い") {
+		t.Errorf("explicitly addressed message should use normal chat prompt, got: %s", reqs[3].SystemPrompt)
+	}
+}

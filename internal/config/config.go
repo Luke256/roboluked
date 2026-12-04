@@ -57,10 +57,40 @@ type QuietHoursConfig struct {
 }
 
 type DiscordConfig struct {
-	Enabled           bool              `yaml:"enabled"`
-	Channels          map[string]string `yaml:"channels"`
-	AllowedUserIDs    []string          `yaml:"allowed_user_ids"`
-	AllowedChannelIDs []string          `yaml:"allowed_channel_ids"`
+	Enabled                 bool              `yaml:"enabled"`
+	NotificationChannels    map[string]string `yaml:"notification_channels"`
+	AllowedUserIDs          []string          `yaml:"allowed_user_ids"`
+	AllowedChannelIDs       []string          `yaml:"allowed_channel_ids"`
+	AlwaysRespondChannelIDs []string          `yaml:"always_respond_channel_ids"`
+}
+
+// UnmarshalYAML loads DiscordConfig, falling back to the legacy "channels" key
+// when "notification_channels" is not specified.
+func (d *DiscordConfig) UnmarshalYAML(value *yaml.Node) error {
+	type rawDiscordConfig struct {
+		Enabled                 bool              `yaml:"enabled"`
+		NotificationChannels    map[string]string `yaml:"notification_channels"`
+		LegacyChannels          map[string]string `yaml:"channels"`
+		AllowedUserIDs          []string          `yaml:"allowed_user_ids"`
+		AllowedChannelIDs       []string          `yaml:"allowed_channel_ids"`
+		AlwaysRespondChannelIDs []string          `yaml:"always_respond_channel_ids"`
+	}
+	var raw rawDiscordConfig
+	if err := value.Decode(&raw); err != nil {
+		return err
+	}
+	d.Enabled = raw.Enabled
+	d.AllowedUserIDs = raw.AllowedUserIDs
+	d.AllowedChannelIDs = raw.AllowedChannelIDs
+	d.AlwaysRespondChannelIDs = raw.AlwaysRespondChannelIDs
+	if len(raw.NotificationChannels) > 0 {
+		d.NotificationChannels = raw.NotificationChannels
+	} else if len(raw.LegacyChannels) > 0 {
+		d.NotificationChannels = raw.LegacyChannels
+	} else {
+		d.NotificationChannels = map[string]string{}
+	}
+	return nil
 }
 
 type WebhookConfig struct {
@@ -116,8 +146,8 @@ func Default() *Config {
 			CasualDailyLimit:      5,
 		},
 		Discord: DiscordConfig{
-			Enabled:  false,
-			Channels: map[string]string{},
+			Enabled:              false,
+			NotificationChannels: map[string]string{},
 		},
 		Webhook: WebhookConfig{
 			Enabled:              false,
@@ -145,8 +175,8 @@ func Load(path string) (*Config, error) {
 	if err := yaml.Unmarshal(data, cfg); err != nil {
 		return nil, fmt.Errorf("parse config %q: %w", path, err)
 	}
-	if cfg.Discord.Channels == nil {
-		cfg.Discord.Channels = map[string]string{}
+	if cfg.Discord.NotificationChannels == nil {
+		cfg.Discord.NotificationChannels = map[string]string{}
 	}
 	if err := cfg.Validate(); err != nil {
 		return nil, fmt.Errorf("validate config %q: %w", path, err)

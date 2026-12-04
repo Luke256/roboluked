@@ -12,9 +12,25 @@ import (
 
 // IncomingMessage represents a chat message sent from a frontend (e.g., Discord or Web UI).
 type IncomingMessage struct {
-	Source    string // "discord", "web", etc.
-	Content   string
-	Addressed bool // true if explicitly mentioned or matched bot.names
+	Source        string // "discord", "web", etc.
+	Content       string
+	Addressed     bool // true if explicitly mentioned or matched bot.names
+	AlwaysRespond bool // true in channels where unaddressed messages are still evaluated by Agent
+}
+
+// IsCommand reports whether text looks like a leading slash command (e.g. "/jobs", "/help").
+// Paths containing additional slashes in the first token (e.g. "/var/log/syslog") are not treated as commands.
+func IsCommand(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if !strings.HasPrefix(trimmed, "/") {
+		return false
+	}
+	fields := strings.Fields(trimmed)
+	if len(fields) == 0 {
+		return false
+	}
+	cmd := fields[0]
+	return len(cmd) > 1 && !strings.Contains(cmd[1:], "/")
 }
 
 // MatchesBotName reports whether content contains any configured bot name (case-insensitive).
@@ -139,10 +155,11 @@ func (e *Engine) HandleCommand(ctx context.Context, text string) (bool, string, 
 }
 
 // HandleIncomingMessage implements the chat routing rules from SPEC.md Section 8:
-//  1. Fixed commands (/jobs, /pause, /resume, /run) are executed directly by Core (no LLM).
-//  2. All non-command user messages are saved to the messages table.
-//  3. Messages that do not mention the bot or match bot.names return silent without calling LLM.
-//  4. Addressed messages invoke the unified Agent and persist assistant replies to messages.
+//  1. Fixed commands (/jobs, /pause, /resume, /archive, /rollback, /run) are executed directly by Core (no LLM).
+//  2. Other slash commands (/...) are never routed to the Agent and return silent.
+//  3. All non-command user messages are saved to the messages table.
+//  4. Messages that do not mention the bot, match bot.names, or come from an AlwaysRespond channel return silent without calling LLM.
+//  5. Addressed or AlwaysRespond messages invoke the unified Agent and persist assistant replies to messages.
 func (e *Engine) HandleIncomingMessage(ctx context.Context, msg IncomingMessage) (Reply, error) {
 	source := strings.TrimSpace(msg.Source)
 	if source == "" {
@@ -154,6 +171,9 @@ func (e *Engine) HandleIncomingMessage(ctx context.Context, msg IncomingMessage)
 			return Reply{}, err
 		}
 		return Reply{Action: ReplyActionReply, Text: cmdReply}, nil
+	}
+	if IsCommand(msg.Content) {
+		return Reply{Action: ReplyActionSilent}, nil
 	}
 
 	var savedID int64
@@ -172,7 +192,7 @@ func (e *Engine) HandleIncomingMessage(ctx context.Context, msg IncomingMessage)
 	}
 
 	addressed := msg.Addressed || MatchesBotName(msg.Content, e.cfg.Bot.Names)
-	if !addressed {
+	if !addressed && !msg.AlwaysRespond {
 		return Reply{Action: ReplyActionSilent}, nil
 	}
 
@@ -181,7 +201,15 @@ func (e *Engine) HandleIncomingMessage(ctx context.Context, msg IncomingMessage)
 		return Reply{}, errors.New("agent is not configured")
 	}
 
-	reply, err := agent.RunChat(ctx, msg.Content, savedID)
+	var (
+		reply Reply
+		err   error
+	)
+	if addressed {
+		reply, err = agent.RunChat(ctx, msg.Content, savedID)
+	} else {
+		reply, err = agent.RunAmbientChat(ctx, msg.Content, savedID)
+	}
 	if err != nil {
 		return Reply{}, err
 	}

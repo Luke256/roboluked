@@ -115,7 +115,7 @@ func setupDiscordTest(t *testing.T, llmClient llm.Client) (*Adapter, *fakeDiscor
 	cfg.Paths.UVCacheDir = filepath.Join(root, "uv-cache")
 	cfg.Bot.Names = []string{"相棒", "アシスタント"}
 	cfg.Discord.Enabled = true
-	cfg.Discord.Channels = map[string]string{
+	cfg.Discord.NotificationChannels = map[string]string{
 		"default": "ch-default-111",
 		"urgent":  "ch-urgent-222",
 	}
@@ -709,5 +709,152 @@ func TestDiscordConditionalSilentReplyWhenInterrupted(t *testing.T) {
 	})
 	if len(sess.sent) != 5 || sess.sent[4].replyTo != "" || sess.sent[4].complex != nil {
 		t.Errorf("expected plain channel message, got %+v", sess.sent[len(sess.sent)-1])
+	}
+}
+
+func TestDiscordAlwaysRespondChannelAndCommandBypass(t *testing.T) {
+	mock := &mockLLM{
+		responses: []llm.GenerateResponse{
+			{Text: `{"action":"reply","text":"わかる、それ最高だよね"}`},
+			{Text: `{"action":"react","reaction":"👀"}`},
+			{Text: `{"action":"silent"}`},
+		},
+	}
+	adapter, sess, eng := setupDiscordTest(t, mock)
+	adapter.cfg.Discord.AllowedUserIDs = []string{"owner-1"}
+	adapter.cfg.Discord.AllowedChannelIDs = []string{"ch-default-111"}
+	adapter.cfg.Discord.AlwaysRespondChannelIDs = []string{"ch-auto-333"}
+	ctx := context.Background()
+
+	if _, err := eng.Jobs().SaveJob(core.JobMeta{
+		ID:     "daily_job",
+		Name:   "デイリー",
+		Status: core.JobStatusActive,
+	}); err != nil {
+		t.Fatalf("SaveJob: %v", err)
+	}
+
+	// 1. Regular channel (not in always_respond_channel_ids) still ignores unmentioned messages.
+	adapter.handleMessageCreate(&discordgo.Message{
+		ID:        "m-reg",
+		ChannelID: "ch-default-111",
+		Author:    &discordgo.User{ID: "owner-1"},
+		Content:   "通常チャンネルの独り言",
+	})
+	if mock.calls.Load() != 0 {
+		t.Fatalf("regular channel unmentioned message called LLM %d times, want 0", mock.calls.Load())
+	}
+
+	// 2. Unauthorized user & bot in always_respond channel are completely ignored.
+	adapter.handleMessageCreate(&discordgo.Message{
+		ID:        "m-stranger",
+		ChannelID: "ch-auto-333",
+		Author:    &discordgo.User{ID: "stranger-2"},
+		Content:   "他人からの投稿",
+	})
+	adapter.handleMessageCreate(&discordgo.Message{
+		ID:        "m-bot",
+		ChannelID: "ch-auto-333",
+		Author:    &discordgo.User{ID: "other-bot", Bot: true},
+		Content:   "ボットの投稿",
+	})
+	if mock.calls.Load() != 0 || len(sess.sent) != 0 || len(sess.reactions) != 0 {
+		t.Fatalf("unauthorized/bot traffic in always_respond channel must be ignored: calls=%d sent=%d reactions=%d",
+			mock.calls.Load(), len(sess.sent), len(sess.reactions))
+	}
+
+	// 3. Built-in commands and unknown slash commands in always_respond channel NEVER invoke LLM.
+	for _, cmd := range []string{"/jobs", "/pause daily_job", "/resume daily_job", "<@bot-999> /jobs"} {
+		adapter.handleMessageCreate(&discordgo.Message{
+			ID:        "m-cmd",
+			ChannelID: "ch-auto-333",
+			Author:    &discordgo.User{ID: "owner-1"},
+			Content:   cmd,
+		})
+	}
+	for _, unknown := range []string{"/unknown", "/help", "<@bot-999> /unknown"} {
+		adapter.handleMessageCreate(&discordgo.Message{
+			ID:        "m-unknown",
+			ChannelID: "ch-auto-333",
+			Author:    &discordgo.User{ID: "owner-1"},
+			Content:   unknown,
+		})
+	}
+	if mock.calls.Load() != 0 {
+		t.Fatalf("commands in always_respond channel must NEVER call LLM (calls=%d)", mock.calls.Load())
+	}
+	if len(sess.sent) != 4 {
+		t.Fatalf("expected 4 built-in command replies (and 0 for unknown commands), got %d (%+v)", len(sess.sent), sess.sent)
+	}
+	for i, s := range sess.sent {
+		if s.channelID != "ch-auto-333" {
+			t.Errorf("command reply[%d] channel = %q, want ch-auto-333", i, s.channelID)
+		}
+	}
+
+	// 4. Unmentioned messages from owner in ch-auto-333 invoke Agent and execute reply / react / silent.
+	sess.sent = nil
+	adapter.handleMessageCreate(&discordgo.Message{
+		ID:        "m-auto-1",
+		ChannelID: "ch-auto-333",
+		Author:    &discordgo.User{ID: "owner-1"},
+		Content:   "新作ゲームめっちゃ面白い",
+	})
+	adapter.handleMessageCreate(&discordgo.Message{
+		ID:        "m-auto-2",
+		ChannelID: "ch-auto-333",
+		Author:    &discordgo.User{ID: "owner-1"},
+		Content:   "これから作業はじめる",
+	})
+	adapter.handleMessageCreate(&discordgo.Message{
+		ID:        "m-auto-3",
+		ChannelID: "ch-auto-333",
+		Author:    &discordgo.User{ID: "owner-1"},
+		Content:   "メモ: 1234",
+	})
+
+	if mock.calls.Load() != 3 {
+		t.Fatalf("LLM calls = %d, want 3", mock.calls.Load())
+	}
+	if len(sess.sent) != 1 || sess.sent[0].channelID != "ch-auto-333" || sess.sent[0].content != "わかる、それ最高だよね" {
+		t.Fatalf("unexpected sent messages: %+v", sess.sent)
+	}
+	if len(sess.reactions) != 1 || sess.reactions[0].channelID != "ch-auto-333" || sess.reactions[0].messageID != "m-auto-2" || sess.reactions[0].emoji != "👀" {
+		t.Fatalf("unexpected reactions: %+v", sess.reactions)
+	}
+
+	// 5. Errors on unmentioned messages in always_respond channel are logged silently without spamming Discord.
+	eng.SetAgent(nil)
+	sess.sent = nil
+	adapter.handleMessageCreate(&discordgo.Message{
+		ID:        "m-auto-err",
+		ChannelID: "ch-auto-333",
+		Author:    &discordgo.User{ID: "owner-1"},
+		Content:   "独り言でエラー",
+	})
+	if len(sess.sent) != 0 {
+		t.Fatalf("unmentioned error in always_respond channel should not spam Discord, got %+v", sess.sent)
+	}
+	// Explicit mention in the same channel still reports the error to the user.
+	adapter.handleMessageCreate(&discordgo.Message{
+		ID:        "m-auto-mention-err",
+		ChannelID: "ch-auto-333",
+		Author:    &discordgo.User{ID: "owner-1"},
+		Mentions:  []*discordgo.User{{ID: "bot-999"}},
+		Content:   "<@bot-999> 応答テスト",
+	})
+	if len(sess.sent) != 1 || !strings.Contains(sess.sent[0].content, "エラーが発生しました") {
+		t.Fatalf("explicit mention error should notify user, got %+v", sess.sent)
+	}
+
+	// Ensure unknown commands and unauthorized traffic were not logged to messages table.
+	timeline, err := eng.DB().ListRecentMessages(ctx, db.DefaultSessionID, 50, nil)
+	if err != nil {
+		t.Fatalf("ListRecentMessages: %v", err)
+	}
+	for _, m := range timeline {
+		if strings.HasPrefix(m.Content, "/") || m.Content == "他人からの投稿" {
+			t.Errorf("unexpected message recorded in timeline: %+v", m)
+		}
 	}
 }

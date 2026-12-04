@@ -35,7 +35,9 @@ discord:
     - "123456789012345678"
   allowed_channel_ids:          # 監視・応答を許可する Discord チャンネル ID
     - "123456789012345678"
-  channels:
+  always_respond_channel_ids:   # メンション無しでも Agent が reply/react/silent を判断するチャンネル ID
+    # - "123456789012345678"
+  notification_channels:        # ジョブ通知・承認リクエストの送信先チャンネル ID（論理名 -> チャンネル ID）
     default: "123456789012345678"
     urgent: "123456789012345678"
 

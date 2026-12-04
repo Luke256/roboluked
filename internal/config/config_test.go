@@ -43,7 +43,8 @@ discord:
   enabled: true
   allowed_user_ids: ["user-1", "user-2"]
   allowed_channel_ids: ["111111"]
-  channels:
+  always_respond_channel_ids: ["333333"]
+  notification_channels:
     default: "111111"
     urgent: "222222"
 
@@ -80,14 +81,17 @@ runner:
 	if !reflect.DeepEqual(cfg.Bot.Names, []string{"相棒", "ルーク"}) {
 		t.Errorf("Bot.Names = %v", cfg.Bot.Names)
 	}
-	if cfg.Discord.Channels["urgent"] != "222222" {
-		t.Errorf("Discord.Channels = %v", cfg.Discord.Channels)
+	if cfg.Discord.NotificationChannels["urgent"] != "222222" {
+		t.Errorf("Discord.NotificationChannels = %v", cfg.Discord.NotificationChannels)
 	}
 	if !reflect.DeepEqual(cfg.Discord.AllowedUserIDs, []string{"user-1", "user-2"}) {
 		t.Errorf("Discord.AllowedUserIDs = %v", cfg.Discord.AllowedUserIDs)
 	}
 	if !reflect.DeepEqual(cfg.Discord.AllowedChannelIDs, []string{"111111"}) {
 		t.Errorf("Discord.AllowedChannelIDs = %v", cfg.Discord.AllowedChannelIDs)
+	}
+	if !reflect.DeepEqual(cfg.Discord.AlwaysRespondChannelIDs, []string{"333333"}) {
+		t.Errorf("Discord.AlwaysRespondChannelIDs = %v", cfg.Discord.AlwaysRespondChannelIDs)
 	}
 	if cfg.Runner.MaxOutputBytes != 524288 || cfg.Runner.MaxEventDepth != 5 {
 		t.Errorf("Runner = %+v", cfg.Runner)
@@ -113,6 +117,28 @@ func TestLoadConfigPartialUsesDefaults(t *testing.T) {
 	}
 	if cfg.Runner.MaxOutputBytes != 1048576 {
 		t.Errorf("MaxOutputBytes = %d, want 1048576", cfg.Runner.MaxOutputBytes)
+	}
+}
+
+func TestLoadConfigLegacyDiscordChannelsFallback(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "legacy.yaml")
+	yamlContent := `
+discord:
+  enabled: true
+  channels:
+    default: "legacy-111"
+    urgent: "legacy-222"
+`
+	if err := os.WriteFile(cfgPath, []byte(yamlContent), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.Discord.NotificationChannels["default"] != "legacy-111" || cfg.Discord.NotificationChannels["urgent"] != "legacy-222" {
+		t.Fatalf("legacy channels fallback failed: %+v", cfg.Discord.NotificationChannels)
 	}
 }
 

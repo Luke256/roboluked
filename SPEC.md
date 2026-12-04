@@ -103,7 +103,7 @@ dispatcher:
 
 discord:
   enabled: true
-  channels:
+  notification_channels:
     default: "123456789012345678"
     urgent: "123456789012345678"
 
