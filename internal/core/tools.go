@@ -432,6 +432,7 @@ func toolListJobs(eng *Engine) (map[string]any, error) {
 			"description":    meta.Description,
 			"status":         meta.Status,
 			"triggers":       meta.Triggers,
+			"args":           meta.Args,
 			"use_db":         meta.UseDB,
 			"env_keys":       meta.EnvKeys,
 			"attachment_ids": meta.AttachmentIDs,
@@ -512,6 +513,10 @@ func toolSaveDraft(eng *Engine, args map[string]any) (map[string]any, error) {
 	}
 
 	effectiveAttIDs := resolveEffectiveDraftAttachmentIDs(eng, jobID, metaPatch, replaceMeta)
+	effectiveArgs := resolveEffectiveDraftArgs(eng, jobID, metaPatch, replaceMeta)
+	if err := validateAgentDraftArgs(effectiveAttIDs, effectiveArgs); err != nil {
+		return nil, err
+	}
 	if scriptPtr != nil {
 		if err := validateAgentDraftScript(effectiveAttIDs, *scriptPtr); err != nil {
 			return nil, err
@@ -529,7 +534,7 @@ func toolSaveDraft(eng *Engine, args map[string]any) (map[string]any, error) {
 		"changed_fields": changedFields,
 		"meta":           savedMeta,
 	}
-	if scriptPtr == nil && len(savedMeta.AttachmentIDs) > 0 {
+	if scriptPtr == nil {
 		if existingScript, ok := readEffectiveJobScript(eng, jobID); ok {
 			if err := validateAgentDraftScript(savedMeta.AttachmentIDs, existingScript); err != nil {
 				resp["warnings"] = []string{err.Error()}
@@ -643,6 +648,44 @@ var nonexistentJobEnvVars = []string{
 	"ATTACHMENTS_JSON",
 }
 
+var attachmentContextRefPatterns = []string{
+	`["attachments"]`,
+	`['attachments']`,
+	`.get("attachments"`,
+	`.get('attachments'`,
+}
+
+func scriptReferencesContextAttachments(script string) bool {
+	for _, pat := range attachmentContextRefPatterns {
+		if strings.Contains(script, pat) {
+			return true
+		}
+	}
+	return false
+}
+
+func validateAgentDraftArgs(attachmentIDs []string, args map[string]any) error {
+	if len(attachmentIDs) > 0 || len(args) == 0 {
+		return nil
+	}
+	for k, v := range args {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if lk == "attachment_id" || lk == "attachment_ids" {
+			return fmt.Errorf(
+				"meta.args contains %q, but meta.attachment_ids is empty; declare cached attachments at top-level meta.attachment_ids: [\"att_...\"] so roboluked mounts the files into context.attachments",
+				k,
+			)
+		}
+		if s, ok := v.(string); ok && strings.HasPrefix(strings.TrimSpace(s), "att_") {
+			return fmt.Errorf(
+				"meta.args[%q] contains attachment ID %q, but meta.attachment_ids is empty; declare cached attachments at top-level meta.attachment_ids: [%q] so roboluked mounts the file into context.attachments",
+				k, strings.TrimSpace(s), strings.TrimSpace(s),
+			)
+		}
+	}
+	return nil
+}
+
 func validateAgentDraftScript(attachmentIDs []string, script string) error {
 	for _, badEnv := range nonexistentJobEnvVars {
 		if strings.Contains(script, badEnv) {
@@ -651,6 +694,9 @@ func validateAgentDraftScript(attachmentIDs []string, script string) error {
 				badEnv,
 			)
 		}
+	}
+	if len(attachmentIDs) == 0 && scriptReferencesContextAttachments(script) {
+		return errors.New("script reads context['attachments'], but meta.attachment_ids is empty; declare top-level meta.attachment_ids: [\"att_...\"] so roboluked mounts the cached files during production execution")
 	}
 	if len(attachmentIDs) > 0 {
 		if !strings.Contains(script, "stdin") {
@@ -676,8 +722,39 @@ func validateSavedDraftBeforeApproval(eng *Engine, jobID string) error {
 	} else if m, err := eng.Jobs().GetJob(jobID); err == nil {
 		meta = m
 	}
+	if err := validateAgentDraftArgs(meta.AttachmentIDs, meta.Args); err != nil {
+		return err
+	}
 	if script, ok := readEffectiveJobScript(eng, jobID); ok {
 		return validateAgentDraftScript(meta.AttachmentIDs, script)
+	}
+	return nil
+}
+
+func resolveEffectiveDraftArgs(eng *Engine, jobID string, metaPatch map[string]any, replaceMeta bool) map[string]any {
+	if metaPatch != nil {
+		if raw, exists := metaPatch["args"]; exists {
+			var parsed map[string]any
+			if err := decodePatchField("args", raw, &parsed); err == nil {
+				return parsed
+			}
+			return nil
+		}
+		if replaceMeta {
+			return nil
+		}
+	}
+	dir, err := eng.Jobs().JobDir(jobID)
+	if err != nil {
+		return nil
+	}
+	if fileExists(filepath.Join(dir, "meta.draft.json")) {
+		if m, err := LoadJobMeta(filepath.Join(dir, "meta.draft.json")); err == nil {
+			return m.Args
+		}
+	}
+	if m, err := eng.Jobs().GetJob(jobID); err == nil {
+		return m.Args
 	}
 	return nil
 }

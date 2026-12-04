@@ -54,6 +54,7 @@ func MatchesBotName(content string, names []string) bool {
 //   - /pause <id>
 //   - /resume <id>
 //   - /archive <id>
+//   - /delete <id>
 //   - /rollback <id>
 //   - /run <id>
 func (e *Engine) HandleCommand(ctx context.Context, text string) (bool, string, error) {
@@ -122,6 +123,15 @@ func (e *Engine) HandleCommand(ctx context.Context, text string) (bool, string, 
 		}
 		return true, fmt.Sprintf("ジョブ `%s` (%s) をアーカイブしました。", meta.ID, jobDisplayName(meta)), nil
 
+	case "/delete":
+		if len(fields) < 2 {
+			return true, "使い方: `/delete <job_id>`", nil
+		}
+		if err := e.DeleteJob(ctx, fields[1], "command:/delete"); err != nil {
+			return true, fmt.Sprintf("ジョブ `%s` の削除に失敗しました: %v", fields[1], err), nil
+		}
+		return true, fmt.Sprintf("ジョブ `%s` を削除しました。", fields[1]), nil
+
 	case "/rollback":
 		if len(fields) < 2 {
 			return true, "使い方: `/rollback <job_id>`", nil
@@ -156,7 +166,7 @@ func (e *Engine) HandleCommand(ctx context.Context, text string) (bool, string, 
 }
 
 // HandleIncomingMessage implements the chat routing rules from SPEC.md Section 8:
-//  1. Fixed commands (/jobs, /pause, /resume, /archive, /rollback, /run) are executed directly by Core (no LLM).
+//  1. Fixed commands (/jobs, /pause, /resume, /archive, /delete, /rollback, /run) are executed directly by Core (no LLM).
 //  2. Other slash commands (/...) are never routed to the Agent and return silent.
 //  3. All non-command user messages are saved to the messages table.
 //  4. Messages that do not mention the bot, match bot.names, or come from an AlwaysRespond channel return silent without calling LLM.

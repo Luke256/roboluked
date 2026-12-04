@@ -170,8 +170,8 @@ attachments:
 
 ### トリガー仕様（`triggers` 配列）
 * **`schedule`**: `expr` に cron 式（`"0 7 * * *"`）またはインターバル（`"@every 30m"`）を指定。
-* **`once`**: 登録時は `after`（例：`"30m"`）、`at`（ISO8601）、または `on_approve: true`（承認直後に即時実行）を受け付け、本番昇格時に必ず絶対時刻 `at` へ変換して記録する。実行後は `archived` へ遷移。
-  * **再起動時の期限切れ `once`:** 予定時刻を過ぎていた場合、遅延1時間以内なら即実行、それ以上なら遅延通知のみ出して `archived`。
+* **`once`**: 登録時は `after`（例：`"30m"`）、`at`（ISO8601）、または `on_approve: true`（承認直後に即時実行）を受け付け、本番昇格時に必ず絶対時刻 `at` へ変換して記録する。`once` のみのジョブは実行成功後に自動削除される（実行履歴は `core.db` の `job_runs` / `messages` に残り、失敗時のみ原因確認・修正のためディレクトリを保持する）。
+  * **再起動時の期限切れ `once`:** 予定時刻を過ぎていた場合、遅延1時間以内なら即実行、それ以上なら遅延通知のみ出して自動削除（起動時に既存の `archived` な `once` 専用ジョブも自動掃除）。
 * **`attachment_ids`（任意）**: ジョブが参照を要求するキャッシュ済み添付ファイル ID 配列。`dry_run` では実ファイルを渡さず、承認後の本番実行時のみ `runTmpDir/attachments/` へ読み取り専用コピーを配置して `context.attachments` で渡す。
 * **`event`**: `name`（例：`"home.arrived"`）を指定。Webhook または他ジョブの `emit_events` で発火。
 
@@ -235,7 +235,7 @@ attachments:
 ## 8. 統一 Agent・チャット・通知の振る舞い
 
 ### チャットの振り分け
-1. **定型コマンド（`/jobs`, `/pause <id>`, `/resume <id>`, `/run <id>`, 承認ボタン）:** Core が直接処理（LLM 障害時の緊急停止弁）。
+1. **定型コマンド（`/jobs`, `/pause <id>`, `/resume <id>`, `/archive <id>`, `/delete <id>`, `/rollback <id>`, `/run <id>`, 承認ボタン）:** Core が直接処理（LLM 障害時の緊急停止弁）。
 2. **メンション または `bot.names` を含む発言:** `messages` に保存後、`Agent` を起動して応答。
 3. **それ以外の通常発言:** LLM は呼ばず、`messages` テーブルに静かに記録してスルー。
 
@@ -263,7 +263,7 @@ type Reply struct {
 * **短期キャッシュ:** Discord 添付ファイルは受信時に即時ダウンロードして `data/attachments/` に保存し、会話履歴やプロンプトにはメタ情報（ID・ファイル名・サイズ・種別）のみ記録する（本文は自動展開しない）。
 * **テキスト系:** `read_attachment` で必要な文字数だけ安全に読み取る。
 * **バイナリ・特殊形式（SQLite / PDF / Excel 等）や大型ファイル集計:** Agent が `attachment_ids` と `triggers: [{"type":"once","on_approve":true}]` を指定した一度限りの解析ジョブを作成し、`request_approval` で人間の承認を求める。
-* **承認カード（Discord）:** 変更概要・参照する添付ファイルに加え、実行されるスクリプト本文（2000文字制限内でコードブロック表示）を提示し、承認後にのみ実ファイルコピーを渡して実行・`mode: "agent"` で結果をフィードバック後、自動 `archived` とする。
+* **承認カード（Discord）:** 変更概要・参照する添付ファイルに加え、実行されるスクリプト本文（2000文字制限内でコードブロック表示）を提示し、承認後にのみ実ファイルコピーを渡して実行・`mode: "agent"` で結果をフィードバック後、自動削除する（失敗時のみ修正用に残す）。
 
 ### 通知制御（`Dispatcher`）
 * `priority: "urgent"` は常時即座に送信。

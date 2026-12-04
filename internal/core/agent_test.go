@@ -751,3 +751,44 @@ func TestAlwaysRespondAmbientChatAndCommandGuard(t *testing.T) {
 		t.Errorf("explicitly addressed message should use normal chat prompt, got: %s", reqs[3].SystemPrompt)
 	}
 }
+
+func TestAgentSystemPromptIncludesRegisteredJobsAndReuseGuidance(t *testing.T) {
+	cfg := setupTestEnv(t)
+	eng, _ := newTestEngine(t, cfg)
+	if _, err := eng.Jobs().SaveJob(JobMeta{
+		ID:          "weather_alert",
+		Name:        "朝の天気",
+		Description: "毎朝東京の天気を通知する",
+		Status:      JobStatusActive,
+		Triggers:    []Trigger{{Type: "schedule", Expr: "0 7 * * *"}},
+	}); err != nil {
+		t.Fatalf("SaveJob: %v", err)
+	}
+
+	mock := &scriptedLLM{
+		responses: []llm.GenerateResponse{
+			{Text: `{"action":"reply","text":"ok"}`},
+		},
+	}
+	ag, err := NewAgent(eng, mock)
+	if err != nil {
+		t.Fatalf("NewAgent: %v", err)
+	}
+	if _, err := ag.RunChat(context.Background(), "天気ジョブどうなってる？", 0); err != nil {
+		t.Fatalf("RunChat: %v", err)
+	}
+	reqs := mock.Requests()
+	if len(reqs) != 1 {
+		t.Fatalf("requests = %d, want 1", len(reqs))
+	}
+	sp := reqs[0].SystemPrompt
+	for _, want := range []string{
+		"## 登録済みジョブ (jobs)",
+		"weather_alert (朝の天気) [active]",
+		"新しい job_id を乱立させず",
+	} {
+		if !strings.Contains(sp, want) {
+			t.Errorf("system prompt missing %q:\n%s", want, sp)
+		}
+	}
+}

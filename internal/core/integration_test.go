@@ -314,7 +314,7 @@ func TestSchedulerPeriodicExecutionAndMultiLaunchPrevention(t *testing.T) {
 }
 
 func TestSchedulerOnceAndRestartRestoration(t *testing.T) {
-	t.Run("future once executes and archives", func(t *testing.T) {
+	t.Run("future once executes and auto-deletes", func(t *testing.T) {
 		cfg := setupTestEnv(t)
 		cfg.Dispatcher.QuietHours.Enabled = false
 
@@ -357,19 +357,18 @@ func TestSchedulerOnceAndRestartRestoration(t *testing.T) {
 		if runs.Load() != 1 {
 			t.Fatalf("runs = %d, want 1", runs.Load())
 		}
-		meta, err := eng.Jobs().GetJob("one_shot")
-		if err != nil {
-			t.Fatalf("GetJob: %v", err)
+		if _, err := eng.Jobs().GetJob("one_shot"); !errors.Is(err, ErrJobNotFound) {
+			t.Errorf("GetJob(one_shot) err = %v, want ErrJobNotFound (auto-deleted)", err)
 		}
-		if meta.Status != JobStatusArchived {
-			t.Errorf("status = %q, want archived", meta.Status)
+		if dir, _ := eng.Jobs().JobDir("one_shot"); fileExists(dir) {
+			t.Errorf("expected job dir %q to be auto-deleted", dir)
 		}
 		if len(sink.Notifications()) != 1 || sink.Notifications()[0].Message != "once fired" {
 			t.Errorf("notifications = %+v", sink.Notifications())
 		}
 	})
 
-	t.Run("expired once within 1 hour executes immediately on restart", func(t *testing.T) {
+	t.Run("expired once within 1 hour executes immediately on restart and auto-deletes", func(t *testing.T) {
 		cfg := setupTestEnv(t)
 		cfg.Dispatcher.QuietHours.Enabled = false
 		jst, _ := time.LoadLocation("Asia/Tokyo")
@@ -411,19 +410,15 @@ func TestSchedulerOnceAndRestartRestoration(t *testing.T) {
 		if runs.Load() != 1 {
 			t.Fatalf("runs = %d, want 1", runs.Load())
 		}
-		meta, err := eng.Jobs().GetJob("overdue_recent")
-		if err != nil {
-			t.Fatalf("GetJob: %v", err)
-		}
-		if meta.Status != JobStatusArchived {
-			t.Errorf("status = %q, want archived", meta.Status)
+		if _, err := eng.Jobs().GetJob("overdue_recent"); !errors.Is(err, ErrJobNotFound) {
+			t.Errorf("GetJob(overdue_recent) err = %v, want ErrJobNotFound (auto-deleted)", err)
 		}
 		if len(sink.Notifications()) != 1 || sink.Notifications()[0].Message != "late but within 1h" {
 			t.Errorf("notifications = %+v", sink.Notifications())
 		}
 	})
 
-	t.Run("expired once over 1 hour notifies and archives without running script", func(t *testing.T) {
+	t.Run("expired once over 1 hour notifies and auto-deletes without running script", func(t *testing.T) {
 		cfg := setupTestEnv(t)
 		jst, _ := time.LoadLocation("Asia/Tokyo")
 		now := time.Date(2026, 12, 4, 12, 0, 0, 0, jst)
@@ -458,16 +453,105 @@ func TestSchedulerOnceAndRestartRestoration(t *testing.T) {
 		if runs.Load() != 0 {
 			t.Fatalf("runs = %d, want 0 (stale once must not execute)", runs.Load())
 		}
-		meta, err := eng.Jobs().GetJob("overdue_stale")
-		if err != nil {
-			t.Fatalf("GetJob: %v", err)
-		}
-		if meta.Status != JobStatusArchived {
-			t.Errorf("status = %q, want archived", meta.Status)
+		if _, err := eng.Jobs().GetJob("overdue_stale"); !errors.Is(err, ErrJobNotFound) {
+			t.Errorf("GetJob(overdue_stale) err = %v, want ErrJobNotFound (auto-deleted)", err)
 		}
 		notifs := sink.Notifications()
-		if len(notifs) != 1 || !strings.Contains(notifs[0].Message, "アーカイブ") {
+		if len(notifs) != 1 || !strings.Contains(notifs[0].Message, "自動削除") {
 			t.Errorf("expected delayed-skip notification, got %+v", notifs)
+		}
+	})
+
+	t.Run("failed once job is retained on disk for inspection and retry", func(t *testing.T) {
+		cfg := setupTestEnv(t)
+		jst, _ := time.LoadLocation("Asia/Tokyo")
+		now := time.Date(2026, 12, 4, 12, 0, 0, 0, jst)
+		clock := newFakeClock(now)
+
+		runner := func(_ context.Context, _ *config.Config, job JobMeta, input RunScriptInput) (RunScriptResult, error) {
+			return RunScriptResult{ExitCode: 1, Stderr: "boom"}, ErrScriptFailed
+		}
+
+		eng, _ := newTestEngine(t, cfg, WithClock(clock.Now), WithScriptRunner(runner))
+		if _, err := eng.Jobs().SaveJob(JobMeta{
+			ID:       "failing_once",
+			Name:     "失敗する単発",
+			Status:   JobStatusActive,
+			Triggers: []Trigger{{Type: "once", At: now.Add(-1 * time.Minute).Format(time.RFC3339)}},
+		}); err != nil {
+			t.Fatalf("SaveJob: %v", err)
+		}
+
+		ctx := context.Background()
+		if err := eng.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer eng.Stop()
+		if err := eng.WaitIdle(ctx); err != nil {
+			t.Fatalf("WaitIdle: %v", err)
+		}
+
+		meta, err := eng.Jobs().GetJob("failing_once")
+		if err != nil {
+			t.Fatalf("failed once job must remain on disk, got err=%v", err)
+		}
+		if meta.State.ConsecutiveFailures != 1 {
+			t.Errorf("consecutive_failures = %d, want 1", meta.State.ConsecutiveFailures)
+		}
+	})
+
+	t.Run("startup cleans up leftover archived once-only jobs while keeping schedules and drafts", func(t *testing.T) {
+		cfg := setupTestEnv(t)
+		jst, _ := time.LoadLocation("Asia/Tokyo")
+		now := time.Date(2026, 12, 4, 12, 0, 0, 0, jst)
+		clock := newFakeClock(now)
+
+		eng, _ := newTestEngine(t, cfg, WithClock(clock.Now))
+		// 1. Leftover archived once-only job -> should be deleted on Start.
+		if _, err := eng.Jobs().SaveJob(JobMeta{
+			ID:       "stale_archived_once",
+			Name:     "古い単発",
+			Status:   JobStatusArchived,
+			Triggers: []Trigger{{Type: "once", At: now.Add(-24 * time.Hour).Format(time.RFC3339)}},
+		}); err != nil {
+			t.Fatalf("SaveJob stale_archived_once: %v", err)
+		}
+		// 2. Archived schedule job -> must NOT be deleted.
+		if _, err := eng.Jobs().SaveJob(JobMeta{
+			ID:       "archived_schedule",
+			Name:     "停止した定期",
+			Status:   JobStatusArchived,
+			Triggers: []Trigger{{Type: "schedule", Expr: "0 7 * * *"}},
+		}); err != nil {
+			t.Fatalf("SaveJob archived_schedule: %v", err)
+		}
+		// 3. Archived once job with a pending draft -> must NOT be deleted.
+		if _, err := eng.Jobs().SaveJob(JobMeta{
+			ID:       "archived_once_with_draft",
+			Name:     "修正中の単発",
+			Status:   JobStatusArchived,
+			Triggers: []Trigger{{Type: "once", At: now.Add(-1 * time.Hour).Format(time.RFC3339)}},
+		}); err != nil {
+			t.Fatalf("SaveJob archived_once_with_draft: %v", err)
+		}
+		if _, _, err := eng.Jobs().SaveDraftPatch("archived_once_with_draft", map[string]any{"name": "再挑戦"}, nil, false); err != nil {
+			t.Fatalf("SaveDraftPatch: %v", err)
+		}
+
+		ctx := context.Background()
+		if err := eng.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer eng.Stop()
+
+		if _, err := eng.Jobs().GetJob("stale_archived_once"); !errors.Is(err, ErrJobNotFound) {
+			t.Errorf("stale_archived_once err = %v, want ErrJobNotFound", err)
+		}
+		if _, err := eng.Jobs().GetJob("archived_schedule"); err != nil {
+			t.Errorf("archived_schedule should be preserved, got err=%v", err)
+		}
+		if _, err := eng.Jobs().GetJob("archived_once_with_draft"); err != nil {
+			t.Errorf("archived_once_with_draft should be preserved, got err=%v", err)
 		}
 	})
 }
@@ -1120,12 +1204,8 @@ func TestNextRunRetainedAcrossOtherTriggersAndCollisionRetry(t *testing.T) {
 			t.Fatalf("triggers = %v, want [manual once]", got)
 		}
 
-		meta, err := eng.Jobs().GetJob("collide_once")
-		if err != nil {
-			t.Fatalf("GetJob: %v", err)
-		}
-		if meta.Status != JobStatusArchived {
-			t.Errorf("status = %q, want archived after retried once completed", meta.Status)
+		if _, err := eng.Jobs().GetJob("collide_once"); !errors.Is(err, ErrJobNotFound) {
+			t.Errorf("GetJob(collide_once) err = %v, want ErrJobNotFound after retried once completed", err)
 		}
 	})
 }
@@ -1528,9 +1608,27 @@ print(json.dumps({"notify": True, "mode": "direct", "message": f"{city}:{has_key
 		t.Fatalf("discarded approval = %+v (err=%v), want revised", apDiscarded, err)
 	}
 
-	// 8. ArchiveJob transitions job to archived.
+	// 8. ArchiveJob transitions job to archived, and /delete removes it completely.
 	archived, err := eng.ArchiveJob("edit_target")
 	if err != nil || archived.Status != JobStatusArchived {
 		t.Fatalf("ArchiveJob = (%+v, %v), want archived", archived, err)
+	}
+	if _, _, err := eng.Jobs().SaveDraftPatch("edit_target", map[string]any{"name": "削除前の下書き"}, nil, false); err != nil {
+		t.Fatalf("SaveDraftPatch before delete: %v", err)
+	}
+	reqDelete, err := eng.RequestApproval(ctx, "edit_target", "削除前", "{}")
+	if err != nil {
+		t.Fatalf("RequestApproval before delete: %v", err)
+	}
+	handled, cmdReply, err := eng.HandleCommand(ctx, "/delete edit_target")
+	if err != nil || !handled || !strings.Contains(cmdReply, "削除しました") {
+		t.Fatalf("/delete = (%t, %q, %v), want handled deletion", handled, cmdReply, err)
+	}
+	if _, err := eng.Jobs().GetJob("edit_target"); !errors.Is(err, ErrJobNotFound) {
+		t.Fatalf("GetJob after /delete err = %v, want ErrJobNotFound", err)
+	}
+	apDeleted, err := eng.DB().GetApproval(ctx, reqDelete.RequestID)
+	if err != nil || apDeleted.Status != db.ApprovalStatusRevised {
+		t.Fatalf("approval after /delete = %+v (err=%v), want revised", apDeleted, err)
 	}
 }

@@ -795,6 +795,115 @@ func (jm *JobManager) ArchiveJob(jobID string) (JobMeta, error) {
 	})
 }
 
+// CleanupArchivedOnce deletes jobID's directory if (and only if) it is currently archived,
+// has only `once` triggers, and has no pending draft files.
+// Execution history remains preserved in core.db (job_runs and messages).
+func (jm *JobManager) CleanupArchivedOnce(jobID string) (bool, error) {
+	if err := ValidateJobID(jobID); err != nil {
+		return false, err
+	}
+	jm.mu.Lock()
+	defer jm.mu.Unlock()
+
+	dir, err := jm.JobDir(jobID)
+	if err != nil {
+		return false, err
+	}
+	meta, err := jm.getJobLocked(jobID)
+	if err != nil {
+		if errors.Is(err, ErrJobNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	if meta.Status != JobStatusArchived || !IsOnceOnlyTriggers(meta.Triggers) {
+		return false, nil
+	}
+	if fileExists(filepath.Join(dir, "meta.draft.json")) || fileExists(filepath.Join(dir, "script.draft.py")) {
+		return false, nil
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		return false, fmt.Errorf("remove archived once job %q: %w", jobID, err)
+	}
+	return true, nil
+}
+
+// CleanupAllArchivedOnce sweeps the jobs directory and removes any archived once-only jobs
+// that have no pending draft files (e.g., leftovers from prior versions or mid-cleanup crashes).
+func (jm *JobManager) CleanupAllArchivedOnce() ([]string, error) {
+	jm.mu.Lock()
+	defer jm.mu.Unlock()
+
+	entries, err := os.ReadDir(jm.cfg.Paths.JobsDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read jobs dir %q: %w", jm.cfg.Paths.JobsDir, err)
+	}
+
+	var removed []string
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		jobID := entry.Name()
+		if err := ValidateJobID(jobID); err != nil {
+			continue
+		}
+		dir := filepath.Join(jm.cfg.Paths.JobsDir, jobID)
+		if fileExists(filepath.Join(dir, "meta.draft.json")) || fileExists(filepath.Join(dir, "script.draft.py")) {
+			continue
+		}
+		meta, err := jm.getJobLocked(jobID)
+		if err != nil {
+			continue
+		}
+		if meta.Status != JobStatusArchived || !IsOnceOnlyTriggers(meta.Triggers) {
+			continue
+		}
+		if err := os.RemoveAll(dir); err != nil {
+			return removed, fmt.Errorf("remove archived once job %q: %w", jobID, err)
+		}
+		removed = append(removed, jobID)
+	}
+	sort.Strings(removed)
+	return removed, nil
+}
+
+// DeleteJob removes a job directory completely (production files, drafts, and backups)
+// and marks any pending approvals for jobID as revised.
+func (jm *JobManager) DeleteJob(ctx context.Context, jobID, resolvedBy string) error {
+	if err := ValidateJobID(jobID); err != nil {
+		return err
+	}
+	jm.mu.Lock()
+	defer jm.mu.Unlock()
+
+	dir, err := jm.JobDir(jobID)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(dir); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%w: %s", ErrJobNotFound, jobID)
+		}
+		return err
+	}
+	if jm.db != nil {
+		if strings.TrimSpace(resolvedBy) == "" {
+			resolvedBy = "delete_job"
+		}
+		if _, err := jm.db.MarkPendingApprovalsRevised(ctx, jobID, "", resolvedBy); err != nil {
+			return fmt.Errorf("mark pending approvals revised for %q: %w", jobID, err)
+		}
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		return fmt.Errorf("delete job dir %q: %w", jobID, err)
+	}
+	return nil
+}
+
 // ArchiveExpiredOnce atomically re-verifies that jobID is still active and still owns the
 // matching expired `once` scheduledAt timestamp before transitioning it to archived.
 // If the job was replaced or modified in the meantime, archived is false and nothing is changed.

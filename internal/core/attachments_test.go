@@ -382,13 +382,14 @@ func TestOneOffAttachmentJobDryRunIsolationApprovalAndFeedback(t *testing.T) {
 		t.Fatalf("unexpected notifications: %+v", notes)
 	}
 
-	// Verify job was automatically archived after once execution.
-	metaAfter, err := eng.Jobs().GetJob("inspect_sqlite")
-	if err != nil {
-		t.Fatalf("GetJob after run: %v", err)
+	// Verify once-only job directory was automatically deleted after successful execution,
+	// while job_runs history remains in core.db.
+	if _, err := eng.Jobs().GetJob("inspect_sqlite"); !errors.Is(err, ErrJobNotFound) {
+		t.Fatalf("GetJob after once run: err = %v, want ErrJobNotFound (auto-deleted)", err)
 	}
-	if metaAfter.Status != JobStatusArchived {
-		t.Fatalf("job status = %s, want archived", metaAfter.Status)
+	runs, err := coreDB.ListJobRuns(ctx, "inspect_sqlite", 5)
+	if err != nil || len(runs) != 1 || runs[0].ExitCode != 0 {
+		t.Fatalf("expected job_runs history to remain after auto-delete, got runs=%+v err=%v", runs, err)
 	}
 }
 
@@ -530,6 +531,33 @@ func TestDraftScriptValidationAndDryRunStdinSample(t *testing.T) {
 	firstAtt := stdinVal.Context.Attachments[0]
 	if firstAtt.ID != rec.ID || firstAtt.Available || firstAtt.Path != "" || firstAtt.SourcePath != "" {
 		t.Fatalf("dry_run stdin_input must not expose path and must have available=false: %+v", firstAtt)
+	}
+
+	// 6. Rejects script that reads context['attachments'] when meta.attachment_ids is empty.
+	_, err = reg.Execute(ctx, "save_draft", map[string]any{
+		"job_id": "missing_meta_att_ids",
+		"meta": map[string]any{
+			"name":     "forgot attachment_ids",
+			"triggers": []map[string]any{{"type": "once", "on_approve": true}},
+		},
+		"script": "import json, sys\npayload = json.load(sys.stdin)\natts = payload.get('context', {}).get('attachments', [])\nprint(json.dumps({'notify': False}))\n",
+	})
+	if err == nil || !strings.Contains(err.Error(), "attachment_ids") {
+		t.Fatalf("expected missing meta.attachment_ids error when script reads attachments, got %v", err)
+	}
+
+	// 7. Rejects meta.args carrying attachment_id / att_... when meta.attachment_ids is empty.
+	_, err = reg.Execute(ctx, "save_draft", map[string]any{
+		"job_id": "att_in_args",
+		"meta": map[string]any{
+			"name":     "wrong field",
+			"args":     map[string]any{"attachment_id": rec.ID},
+			"triggers": []map[string]any{{"type": "once", "on_approve": true}},
+		},
+		"script": validScript,
+	})
+	if err == nil || !strings.Contains(err.Error(), "meta.attachment_ids") {
+		t.Fatalf("expected error when attachment_id is put in meta.args instead of meta.attachment_ids, got %v", err)
 	}
 }
 

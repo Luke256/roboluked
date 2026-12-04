@@ -268,6 +268,19 @@ func ResolveOnApproveTriggers(triggers []Trigger, now time.Time, loc *time.Locat
 	return out
 }
 
+// IsOnceOnlyTriggers reports whether triggers is non-empty and consists solely of `once` triggers.
+func IsOnceOnlyTriggers(triggers []Trigger) bool {
+	if len(triggers) == 0 {
+		return false
+	}
+	for _, tr := range triggers {
+		if tr.Type != "once" {
+			return false
+		}
+	}
+	return true
+}
+
 func parseTimestamp(raw string) (time.Time, error) {
 	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
 		if t, err := time.Parse(layout, raw); err == nil {

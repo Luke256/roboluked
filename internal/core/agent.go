@@ -66,6 +66,7 @@ func WithChatMaxSteps(n int) AgentOption {
 type Agent struct {
 	cfg           *config.Config
 	db            *db.DB
+	jobs          *JobManager
 	client        llm.Client
 	tools         *ToolRegistry
 	loc           *time.Location
@@ -86,6 +87,7 @@ func NewAgent(eng *Engine, client llm.Client, opts ...AgentOption) (*Agent, erro
 	a := &Agent{
 		cfg:           eng.Config(),
 		db:            eng.DB(),
+		jobs:          eng.Jobs(),
 		client:        client,
 		loc:           eng.loc,
 		now:           eng.now,
@@ -393,15 +395,16 @@ func (a *Agent) buildSystemPrompt(ctx context.Context, mode string, excludeMessa
 		}
 		b.WriteString("\n## ジョブ作成・編集ルール\n")
 		b.WriteString("- 新規作成・既存編集ともに、必ず save_draft -> dry_run -> request_approval の手順を踏んでください（直接の本番変更は不可）。\n")
+		b.WriteString("- 新規ジョブを作る前に、必ず登録済みジョブ一覧（または list_jobs）で既存ジョブを確認してください。同じ目的・類似機能・前回のやり直しや修正にあたる場合は、新しい job_id を乱立させず既存ジョブを read_job で確認して同じ job_id を上書き編集（save_draft）してください。\n")
 		b.WriteString("- 既存ジョブを編集するときは、必ず先に read_job で現在の meta / script を確認してから save_draft を呼んでください。save_draft の meta は既存ジョブに対して部分更新（指定した項目のみ上書き）されます。\n")
 		b.WriteString("- シークレットが必要な場合は list_available_secrets でキー名のみ確認し、meta.env_keys に指定してください（値や秘密情報をスクリプトへ直書きしない）。\n")
 		b.WriteString("- meta.json の triggers 使い分け:\n")
-		b.WriteString("  - 単発実行（「2分後に〜」「明日7時に〜」など1回限りの依頼）: {\"type\":\"once\",\"after\":\"2m\"} または {\"type\":\"once\",\"at\":\"RFC3339時刻\"}（実行後に自動アーカイブ）\n")
-		b.WriteString("  - 承認直後に1回だけ実行（添付ファイルの一度限りの解析など）: {\"type\":\"once\",\"on_approve\":true}（承認直後に即実行され、完了後に自動アーカイブ）\n")
+		b.WriteString("  - 単発実行（「2分後に〜」「明日7時に〜」など1回限りの依頼）: {\"type\":\"once\",\"after\":\"2m\"} または {\"type\":\"once\",\"at\":\"RFC3339時刻\"}（実行成功後・期限切れ後に自動削除）\n")
+		b.WriteString("  - 承認直後に1回だけ実行（添付ファイルの一度限りの解析など）: {\"type\":\"once\",\"on_approve\":true}（承認直後に即実行され、成功後に自動削除。失敗時のみ修正・再実行のため残る）\n")
 		b.WriteString("  - 定期実行（「毎朝7時」「30分ごと」など繰り返し）: {\"type\":\"schedule\",\"expr\":\"0 7 * * *\"} または {\"type\":\"schedule\",\"expr\":\"@every 30m\"}\n")
 		b.WriteString("  - イベント駆動: {\"type\":\"event\",\"name\":\"イベント名\"}\n")
 		b.WriteString("- meta には分かりやすい日本語の name と description を必ず設定してください。\n")
-		b.WriteString("- script.py は PEP 723 形式で書き、デバッグ出力は stderr、stdout には必ず単一の JSON オブジェクトのみを出力してください。\n")
+		b.WriteString("- script.py は PEP 723 形式で書き、標準ライブラリ（sqlite3, json, csv, os, sys 等）だけで済む場合は dependencies = [] にしてください。デバッグ出力は stderr、stdout には必ず単一の JSON オブジェクトのみを出力してください。\n")
 		b.WriteString("- script.py への入力（args, context）は環境変数ではなく必ず標準入力（stdin）の JSON で渡されます: `payload = json.load(sys.stdin); args = payload.get(\"args\", {}); ctx = payload.get(\"context\", {})`。\n")
 		b.WriteString("- ユーザーへ通知するジョブは、stdout JSON に必ず \"notify\": true を含めてください（省略すると false 扱いとなり自動実行時に通知されません）。\n")
 		b.WriteString("- stdout JSON 例: {\"notify\":true,\"mode\":\"direct\",\"priority\":\"casual\",\"channel\":\"default\",\"message\":\"本文\"}\n")
@@ -411,10 +414,26 @@ func (a *Agent) buildSystemPrompt(ctx context.Context, mode string, excludeMessa
 		b.WriteString("- 添付ファイルは短期キャッシュに保存され、メッセージにはメタ情報（id, name, size, type）のみ届きます。一覧確認は list_attachments を使ってください。\n")
 		b.WriteString("- テキスト系ファイル（.txt, .md, .csv, .json, .log, コード等）は read_attachment で必要な範囲だけ読み取ってください（大きいファイルは先頭で構造を確認し、全件集計が必要なら一度限りのジョブを作成）。\n")
 		b.WriteString("- SQLite / PDF / Excel などのバイナリ・特殊形式は read_attachment では読めません。解析を求められたら一度限りのジョブを作成して承認リクエストを送ってください:\n")
-		b.WriteString("  - meta に attachment_ids: [\"att_...\"] と triggers: [{\"type\":\"once\",\"on_approve\":true}] を指定する。\n")
+		b.WriteString("  - 必ず meta のトップレベルに attachment_ids: [\"att_...\"] と triggers: [{\"type\":\"once\",\"on_approve\":true}] を指定する（attachment_ids を args の中に書かないこと）。\n")
 		b.WriteString("  - script.py では必ず `payload = json.load(sys.stdin); ctx = payload.get(\"context\", {})` で stdin から受け取り、`ctx.get(\"attachments\", [])`（各要素: `id`, `filename`, `path`, `available`）の `path` を読み込む（`JOB_CONTEXT` 等の環境変数は存在しない）。\n")
 		b.WriteString("  - dry_run 中はセキュリティのため実ファイルが渡されない（`ctx[\"dry_run\"] == True` かつ `available == False`）ので、`if ctx.get(\"dry_run\"): print(json.dumps({\"notify\": False, \"message\": \"dry_run ok\"})); return` で早期 return して構文チェックを通すこと。\n")
 		b.WriteString("  - 承認後の本番実行結果を相棒として回答するため、stdout JSON は {\"notify\":true,\"mode\":\"agent\",\"priority\":\"urgent\",\"message\":\"解析結果の概要\",\"data\":{...}} を出力すること。\n")
+
+		if a.jobs != nil {
+			if jobs, err := a.jobs.ListJobs(); err == nil && len(jobs) > 0 {
+				b.WriteString("\n## 登録済みジョブ (jobs)\n")
+				for _, j := range jobs {
+					fmt.Fprintf(&b, "- %s (%s) [%s]", j.ID, jobDisplayName(j), j.Status)
+					if tr := FormatTriggersSummary(j.Triggers); tr != "" {
+						fmt.Fprintf(&b, " triggers=%s", tr)
+					}
+					if desc := strings.TrimSpace(j.Description); desc != "" {
+						fmt.Fprintf(&b, " — %s", truncateRunes(desc, 80))
+					}
+					b.WriteByte('\n')
+				}
+			}
+		}
 	}
 
 	if a.db != nil {

@@ -199,6 +199,11 @@ func (e *Engine) Start(ctx context.Context) error {
 			log.Printf("engine: initial attachment cleanup failed: %v", err)
 		}
 	}
+	if removed, err := e.jobs.CleanupAllArchivedOnce(); err != nil {
+		log.Printf("engine: initial archived-once job cleanup failed: %v", err)
+	} else if len(removed) > 0 {
+		log.Printf("engine: cleaned up archived once jobs on startup: %v", removed)
+	}
 
 	return e.scheduler.Start(runCtx)
 }
@@ -340,7 +345,7 @@ func (e *Engine) onExpiredOnce(job JobMeta, scheduledAt time.Time) {
 		}
 		e.scheduler.SyncJob(updated)
 
-		msg := fmt.Sprintf("単発ジョブ「%s」(%s)は予定時刻(%s)から1時間以上経過していたため、実行せずアーカイブしました。",
+		msg := fmt.Sprintf("単発ジョブ「%s」(%s)は予定時刻(%s)から1時間以上経過していたため、実行せず自動削除しました。",
 			jobDisplayName(updated), updated.ID, scheduledAt.In(e.loc).Format(time.RFC3339))
 
 		res, err := e.dispatcher.DispatchNotification(ctx, Notification{
@@ -362,6 +367,15 @@ func (e *Engine) onExpiredOnce(job JobMeta, scheduledAt time.Time) {
 				Content:   msg,
 				CreatedAt: e.now().UTC(),
 			})
+		}
+
+		if IsOnceOnlyTriggers(updated.Triggers) {
+			if cleaned, cErr := e.jobs.CleanupArchivedOnce(updated.ID); cErr != nil {
+				log.Printf("engine: cleanup expired once job %q failed: %v", updated.ID, cErr)
+			} else if cleaned {
+				e.scheduler.RemoveJob(updated.ID)
+				log.Printf("engine: auto-deleted expired once job %q", updated.ID)
+			}
 		}
 	}()
 }
@@ -434,6 +448,25 @@ func (e *Engine) ArchiveJob(jobID string) (JobMeta, error) {
 	}
 	e.scheduler.SyncJob(meta)
 	return meta, nil
+}
+
+// DeleteJob unschedules and removes a job directory completely. It refuses to delete
+// a job that is currently executing.
+func (e *Engine) DeleteJob(ctx context.Context, jobID, resolvedBy string) error {
+	if err := ValidateJobID(jobID); err != nil {
+		return err
+	}
+	if !e.tryAcquireJobRun(jobID) {
+		return fmt.Errorf("%w: %s", ErrJobAlreadyRunning, jobID)
+	}
+	defer e.releaseJobRun(jobID)
+
+	e.scheduler.RemoveJob(jobID)
+	if err := e.jobs.DeleteJob(ctx, jobID, resolvedBy); err != nil {
+		return err
+	}
+	log.Printf("engine: deleted job %q (by=%s)", jobID, resolvedBy)
+	return nil
 }
 
 // RollbackJob restores a job from its *.prev backup files and reloads it in Scheduler.
@@ -737,7 +770,8 @@ func (e *Engine) handleJobSuccess(ctx context.Context, job JobMeta, triggerType 
 
 	// 3. Persist updated meta.json state and update Scheduler if status or next_run_at changed.
 	consumeNextRun := triggerType == "next_run"
-	archiveOnce := triggerType == "once"
+	archiveOnce := triggerType == "once" && nextRunAt == nil
+	cleanupOnce := archiveOnce && IsOnceOnlyTriggers(job.Triggers)
 	updated, err := e.jobs.RecordSuccess(job.ID, ranAt, nextRunAt, consumeNextRun, archiveOnce)
 	if err != nil {
 		log.Printf("engine: record success for %q: %v", job.ID, err)
@@ -873,6 +907,17 @@ func (e *Engine) handleJobSuccess(ctx context.Context, job JobMeta, triggerType 
 			if _, err := e.EmitEvent(nextDepthCtx, ev.Name, ev.Payload); err != nil {
 				log.Printf("engine: emit_events from %q (%q): %v", job.ID, ev.Name, err)
 			}
+		}
+	}
+
+	// 6. Auto-delete completed once-only job directories so ad-hoc one-shot jobs do not
+	// accumulate under jobs/. Execution history remains in core.db (job_runs / messages).
+	if cleanupOnce {
+		if cleaned, cErr := e.jobs.CleanupArchivedOnce(job.ID); cErr != nil {
+			log.Printf("engine: auto-delete completed once job %q failed: %v", job.ID, cErr)
+		} else if cleaned {
+			e.scheduler.RemoveJob(job.ID)
+			log.Printf("engine: auto-deleted completed once job %q", job.ID)
 		}
 	}
 }
