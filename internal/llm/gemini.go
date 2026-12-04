@@ -7,24 +7,31 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
 
 const (
-	DefaultGeminiBaseURL = "https://generativelanguage.googleapis.com"
-	DefaultGeminiModel   = "gemini-2.5-flash"
-	maxGeminiRespBytes   = 4 << 20 // 4 MiB
+	DefaultGeminiBaseURL  = "https://generativelanguage.googleapis.com"
+	DefaultGeminiModel    = "gemini-2.5-flash"
+	maxGeminiRespBytes    = 4 << 20 // 4 MiB
+	defaultMaxRetries     = 3
+	defaultRetryBaseDelay = 1 * time.Second
+	maxRetryDelay         = 15 * time.Second
 )
 
 // GeminiClient is a lightweight HTTP client for the Gemini generateContent REST API.
 type GeminiClient struct {
-	apiKey     string
-	model      string
-	baseURL    string
-	httpClient *http.Client
+	apiKey         string
+	model          string
+	baseURL        string
+	httpClient     *http.Client
+	maxRetries     int
+	retryBaseDelay time.Duration
 }
 
 // GeminiOption customizes GeminiClient construction.
@@ -48,6 +55,18 @@ func WithHTTPClient(hc *http.Client) GeminiOption {
 	}
 }
 
+// WithRetryPolicy overrides transient error retry count and initial backoff delay.
+func WithRetryPolicy(maxRetries int, baseDelay time.Duration) GeminiOption {
+	return func(c *GeminiClient) {
+		if maxRetries >= 0 {
+			c.maxRetries = maxRetries
+		}
+		if baseDelay >= 0 {
+			c.retryBaseDelay = baseDelay
+		}
+	}
+}
+
 // NewGeminiClient constructs a GeminiClient using the provided API key and model.
 // If model is empty, DefaultGeminiModel ("gemini-2.5-flash") is used.
 func NewGeminiClient(apiKey, model string, opts ...GeminiOption) (*GeminiClient, error) {
@@ -66,6 +85,8 @@ func NewGeminiClient(apiKey, model string, opts ...GeminiOption) (*GeminiClient,
 		httpClient: &http.Client{
 			Timeout: 60 * time.Second,
 		},
+		maxRetries:     defaultMaxRetries,
+		retryBaseDelay: defaultRetryBaseDelay,
 	}
 	for _, opt := range opts {
 		opt(c)
@@ -161,36 +182,75 @@ func (c *GeminiClient) Generate(ctx context.Context, req GenerateRequest) (Gener
 	}
 
 	endpoint := fmt.Sprintf("%s/v1beta/models/%s:generateContent", c.baseURL, url.PathEscape(c.model))
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
-	if err != nil {
-		return GenerateResponse{}, fmt.Errorf("create gemini request: %w", err)
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("x-goog-api-key", c.apiKey)
-
-	resp, err := c.httpClient.Do(httpReq)
-	if err != nil {
-		return GenerateResponse{}, fmt.Errorf("gemini API request: %w", err)
-	}
-	defer resp.Body.Close()
-
-	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxGeminiRespBytes))
-	if err != nil {
-		return GenerateResponse{}, fmt.Errorf("read gemini response: %w", err)
+	var (
+		statusCode int
+		respBytes  []byte
+		decoded    geminiResponse
+	)
+	totalAttempts := c.maxRetries + 1
+	if totalAttempts < 1 {
+		totalAttempts = 1
 	}
 
-	var decoded geminiResponse
-	if err := json.Unmarshal(respBytes, &decoded); err != nil {
-		if resp.StatusCode >= 400 {
-			return GenerateResponse{}, fmt.Errorf("gemini API error (status %d): %s", resp.StatusCode, truncateErrBody(respBytes))
+	for attempt := 0; attempt < totalAttempts; attempt++ {
+		var (
+			retryAfter time.Duration
+			reqErr     error
+		)
+		statusCode, respBytes, retryAfter, reqErr = c.doGenerateOnce(ctx, endpoint, bodyBytes)
+		if reqErr != nil {
+			if ctx.Err() != nil || attempt == totalAttempts-1 {
+				return GenerateResponse{}, reqErr
+			}
+			wait := c.backoffDelay(attempt, 0)
+			log.Printf("llm: gemini request error (attempt %d/%d), retrying in %s: %v", attempt+1, totalAttempts, wait, reqErr)
+			if err := sleepWithContext(ctx, wait); err != nil {
+				return GenerateResponse{}, err
+			}
+			continue
 		}
-		return GenerateResponse{}, fmt.Errorf("decode gemini response: %w", err)
-	}
-	if resp.StatusCode >= 400 || decoded.Error != nil {
-		if decoded.Error != nil {
-			return GenerateResponse{}, fmt.Errorf("gemini API error (status %d, %s): %s", resp.StatusCode, decoded.Error.Status, decoded.Error.Message)
+
+		decoded = geminiResponse{}
+		unmarshalErr := json.Unmarshal(respBytes, &decoded)
+		if unmarshalErr != nil {
+			if statusCode >= 400 {
+				apiErr := fmt.Errorf("gemini API error (status %d): %s", statusCode, truncateErrBody(respBytes))
+				if isRetryableGeminiStatus(statusCode) && attempt < totalAttempts-1 {
+					wait := c.backoffDelay(attempt, retryAfter)
+					log.Printf("llm: gemini transient error (attempt %d/%d), retrying in %s: %v", attempt+1, totalAttempts, wait, apiErr)
+					if err := sleepWithContext(ctx, wait); err != nil {
+						return GenerateResponse{}, err
+					}
+					continue
+				}
+				return GenerateResponse{}, apiErr
+			}
+			return GenerateResponse{}, fmt.Errorf("decode gemini response: %w", unmarshalErr)
 		}
-		return GenerateResponse{}, fmt.Errorf("gemini API error (status %d): %s", resp.StatusCode, truncateErrBody(respBytes))
+
+		if statusCode >= 400 || decoded.Error != nil {
+			effectiveCode := statusCode
+			var apiErr error
+			if decoded.Error != nil {
+				if effectiveCode < 400 && decoded.Error.Code >= 400 {
+					effectiveCode = decoded.Error.Code
+				}
+				apiErr = fmt.Errorf("gemini API error (status %d, %s): %s", statusCode, decoded.Error.Status, decoded.Error.Message)
+			} else {
+				apiErr = fmt.Errorf("gemini API error (status %d): %s", statusCode, truncateErrBody(respBytes))
+			}
+			if isRetryableGeminiStatus(effectiveCode) && attempt < totalAttempts-1 {
+				wait := c.backoffDelay(attempt, retryAfter)
+				log.Printf("llm: gemini transient error (attempt %d/%d), retrying in %s: %v", attempt+1, totalAttempts, wait, apiErr)
+				if err := sleepWithContext(ctx, wait); err != nil {
+					return GenerateResponse{}, err
+				}
+				continue
+			}
+			return GenerateResponse{}, apiErr
+		}
+
+		break
 	}
 
 	var usage *Usage
@@ -349,4 +409,86 @@ func truncateErrBody(b []byte) string {
 		return s[:400] + "..."
 	}
 	return s
+}
+
+func (c *GeminiClient) doGenerateOnce(ctx context.Context, endpoint string, bodyBytes []byte) (int, []byte, time.Duration, error) {
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return 0, nil, 0, fmt.Errorf("create gemini request: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("x-goog-api-key", c.apiKey)
+
+	resp, err := c.httpClient.Do(httpReq)
+	if err != nil {
+		return 0, nil, 0, fmt.Errorf("gemini API request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxGeminiRespBytes))
+	if err != nil {
+		return resp.StatusCode, nil, 0, fmt.Errorf("read gemini response: %w", err)
+	}
+	return resp.StatusCode, respBytes, parseRetryAfter(resp.Header.Get("Retry-After")), nil
+}
+
+func isRetryableGeminiStatus(code int) bool {
+	switch code {
+	case http.StatusTooManyRequests,
+		http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *GeminiClient) backoffDelay(attempt int, retryAfter time.Duration) time.Duration {
+	if retryAfter > 0 {
+		if retryAfter > maxRetryDelay {
+			return maxRetryDelay
+		}
+		return retryAfter
+	}
+	base := c.retryBaseDelay
+	if base <= 0 {
+		return 0
+	}
+	d := base << attempt
+	if d > maxRetryDelay {
+		return maxRetryDelay
+	}
+	return d
+}
+
+func parseRetryAfter(raw string) time.Duration {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(raw); err == nil && secs > 0 {
+		return time.Duration(secs) * time.Second
+	}
+	if t, err := http.ParseTime(raw); err == nil {
+		if d := time.Until(t); d > 0 {
+			return d
+		}
+	}
+	return 0
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }

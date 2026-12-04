@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -249,4 +250,97 @@ func TestRateLimitedClientDailyCircuitBreaker(t *testing.T) {
 	if rl.DailyCount() != 1 {
 		t.Errorf("DailyCount = %d, want 1", rl.DailyCount())
 	}
+}
+
+func TestGeminiClientRetriesTransientErrors(t *testing.T) {
+	t.Run("retries 503 and succeeds", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := attempts.Add(1)
+			if n <= 2 {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"error":{"code":503,"status":"UNAVAILABLE","message":"high demand"}}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"recovered"}]}}]}`))
+		}))
+		defer srv.Close()
+
+		client, err := NewGeminiClient("test-key", "gemini-2.5-flash",
+			WithBaseURL(srv.URL),
+			WithRetryPolicy(3, 5*time.Millisecond),
+		)
+		if err != nil {
+			t.Fatalf("NewGeminiClient: %v", err)
+		}
+		resp, err := client.Generate(context.Background(), GenerateRequest{
+			Messages: []Message{{Role: RoleUser, Text: "hi"}},
+		})
+		if err != nil {
+			t.Fatalf("Generate: %v", err)
+		}
+		if resp.Text != "recovered" {
+			t.Fatalf("Text = %q, want recovered", resp.Text)
+		}
+		if attempts.Load() != 3 {
+			t.Fatalf("attempts = %d, want 3", attempts.Load())
+		}
+	})
+
+	t.Run("does not retry 400 client errors", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attempts.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"bad request"}}`))
+		}))
+		defer srv.Close()
+
+		client, err := NewGeminiClient("test-key", "gemini-2.5-flash",
+			WithBaseURL(srv.URL),
+			WithRetryPolicy(3, 5*time.Millisecond),
+		)
+		if err != nil {
+			t.Fatalf("NewGeminiClient: %v", err)
+		}
+		if _, err := client.Generate(context.Background(), GenerateRequest{
+			Messages: []Message{{Role: RoleUser, Text: "hi"}},
+		}); err == nil {
+			t.Fatalf("expected 400 error")
+		}
+		if attempts.Load() != 1 {
+			t.Fatalf("attempts = %d, want 1 (400 must not be retried)", attempts.Load())
+		}
+	})
+
+	t.Run("returns error after exhausting retries", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attempts.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"code":503,"status":"UNAVAILABLE","message":"still busy"}}`))
+		}))
+		defer srv.Close()
+
+		client, err := NewGeminiClient("test-key", "gemini-2.5-flash",
+			WithBaseURL(srv.URL),
+			WithRetryPolicy(2, 5*time.Millisecond),
+		)
+		if err != nil {
+			t.Fatalf("NewGeminiClient: %v", err)
+		}
+		_, err = client.Generate(context.Background(), GenerateRequest{
+			Messages: []Message{{Role: RoleUser, Text: "hi"}},
+		})
+		if err == nil || !strings.Contains(err.Error(), "503") {
+			t.Fatalf("expected 503 error, got %v", err)
+		}
+		if attempts.Load() != 3 {
+			t.Fatalf("attempts = %d, want 3 (1 initial + 2 retries)", attempts.Load())
+		}
+	})
 }
