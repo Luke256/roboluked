@@ -1,0 +1,768 @@
+package core
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"strings"
+	"sync"
+	"time"
+
+	"roboluked/internal/config"
+	"roboluked/internal/db"
+)
+
+var (
+	ErrJobAlreadyRunning     = errors.New("job is already running")
+	ErrEventDebounced        = errors.New("event debounced")
+	ErrMaxEventDepthExceeded = errors.New("max_event_depth exceeded")
+)
+
+type eventDepthKey struct{}
+
+// WithEventDepth returns a context annotated with the current event emission depth.
+func WithEventDepth(ctx context.Context, depth int) context.Context {
+	return context.WithValue(ctx, eventDepthKey{}, depth)
+}
+
+// EventDepth extracts the current event emission depth from ctx (0 for top-level events).
+func EventDepth(ctx context.Context) int {
+	if ctx == nil {
+		return 0
+	}
+	if v, ok := ctx.Value(eventDepthKey{}).(int); ok && v > 0 {
+		return v
+	}
+	return 0
+}
+
+// ScriptRunnerFunc matches RunScript's signature for dependency injection in tests if desired.
+type ScriptRunnerFunc func(ctx context.Context, cfg *config.Config, job JobMeta, input RunScriptInput) (RunScriptResult, error)
+
+// EngineOption customizes Engine construction (primarily for deterministic clocks or hooks).
+type EngineOption func(*Engine)
+
+// WithClock overrides the clock used across Engine, JobManager, Scheduler, and Dispatcher.
+func WithClock(now func() time.Time) EngineOption {
+	return func(e *Engine) {
+		if now != nil {
+			e.now = now
+		}
+	}
+}
+
+// WithScriptRunner overrides the script execution function (defaults to RunScript).
+func WithScriptRunner(fn ScriptRunnerFunc) EngineOption {
+	return func(e *Engine) {
+		if fn != nil {
+			e.runner = fn
+		}
+	}
+}
+
+// WithBusyRetryDelay overrides the retry interval when a `once` or `next_run`
+// trigger fires while the same job is already running.
+func WithBusyRetryDelay(d time.Duration) EngineOption {
+	return func(e *Engine) {
+		if d > 0 {
+			e.busyRetryDelay = d
+		}
+	}
+}
+
+// Engine is the central CoreAPI coordinator connecting JobManager, Scheduler,
+// RunScript, Dispatcher, and frontends (Webhook / Discord / Web UI).
+type Engine struct {
+	cfg            *config.Config
+	db             *db.DB
+	jobs           *JobManager
+	scheduler      *Scheduler
+	dispatcher     *Dispatcher
+	loc            *time.Location
+	now            func() time.Time
+	runner         ScriptRunnerFunc
+	busyRetryDelay time.Duration
+
+	lifecycleMu sync.Mutex
+	runCtx      context.Context
+	runCancel   context.CancelFunc
+
+	// Per-job multi-launch guard.
+	runningMu sync.Mutex
+	running   map[string]bool
+
+	// Serializes casual notification limit checks + job_runs inserts so concurrent casual
+	// jobs cannot race past cooldown or daily limits. Urgent notifications bypass this lock.
+	casualDispatchMu sync.Mutex
+
+	// Event debounce state keyed by event name.
+	eventMu     sync.Mutex
+	lastEventAt map[string]time.Time
+
+	// Tracks all in-flight asynchronous executions (scheduled triggers + emitted events).
+	tasksMu     sync.Mutex
+	activeTasks int
+	idleCh      chan struct{}
+}
+
+// NewEngine initializes the Core Engine with its JobManager, Dispatcher, and Scheduler.
+func NewEngine(cfg *config.Config, coreDB *db.DB, opts ...EngineOption) (*Engine, error) {
+	if cfg == nil {
+		return nil, errors.New("config must not be nil")
+	}
+	loc, err := time.LoadLocation(cfg.Timezone)
+	if err != nil {
+		return nil, fmt.Errorf("load timezone %q: %w", cfg.Timezone, err)
+	}
+
+	idleCh := make(chan struct{})
+	close(idleCh)
+
+	e := &Engine{
+		cfg:            cfg,
+		db:             coreDB,
+		loc:            loc,
+		now:            time.Now,
+		runner:         RunScript,
+		busyRetryDelay: 1 * time.Second,
+		running:        make(map[string]bool),
+		lastEventAt:    make(map[string]time.Time),
+		idleCh:         idleCh,
+	}
+	for _, opt := range opts {
+		opt(e)
+	}
+
+	jm, err := NewJobManager(cfg, coreDB, e.now)
+	if err != nil {
+		return nil, err
+	}
+	disp, err := NewDispatcher(cfg, coreDB, e.now)
+	if err != nil {
+		return nil, err
+	}
+	e.jobs = jm
+	e.dispatcher = disp
+	e.scheduler = NewScheduler(jm, loc, e.now, e.onScheduledTrigger, e.onExpiredOnce)
+	return e, nil
+}
+
+func (e *Engine) Config() *config.Config  { return e.cfg }
+func (e *Engine) DB() *db.DB              { return e.db }
+func (e *Engine) Jobs() *JobManager       { return e.jobs }
+func (e *Engine) Scheduler() *Scheduler   { return e.scheduler }
+func (e *Engine) Dispatcher() *Dispatcher { return e.dispatcher }
+
+// RegisterSink attaches a FrontendSink to receive notifications and approval prompts.
+func (e *Engine) RegisterSink(sink FrontendSink) {
+	e.dispatcher.RegisterSink(sink)
+}
+
+// Start begins scheduling active jobs and enables background task execution.
+func (e *Engine) Start(ctx context.Context) error {
+	e.lifecycleMu.Lock()
+	if e.runCtx == nil {
+		e.runCtx, e.runCancel = context.WithCancel(ctx)
+	}
+	runCtx := e.runCtx
+	e.lifecycleMu.Unlock()
+
+	return e.scheduler.Start(runCtx)
+}
+
+// Stop halts the scheduler, cancels in-flight background jobs, and waits for completion.
+func (e *Engine) Stop() {
+	e.scheduler.Stop()
+
+	e.lifecycleMu.Lock()
+	cancel := e.runCancel
+	e.runCancel = nil
+	e.runCtx = nil
+	e.lifecycleMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	_ = e.WaitIdle(context.Background())
+}
+
+// WaitIdle blocks until all asynchronously triggered jobs (and cascaded emit_events) finish,
+// or ctx is canceled.
+func (e *Engine) WaitIdle(ctx context.Context) error {
+	for {
+		e.tasksMu.Lock()
+		if e.activeTasks == 0 {
+			e.tasksMu.Unlock()
+			return nil
+		}
+		ch := e.idleCh
+		e.tasksMu.Unlock()
+
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func (e *Engine) baseContext() context.Context {
+	e.lifecycleMu.Lock()
+	defer e.lifecycleMu.Unlock()
+	if e.runCtx != nil {
+		return e.runCtx
+	}
+	return context.Background()
+}
+
+func (e *Engine) beginAsyncTask() {
+	e.tasksMu.Lock()
+	if e.activeTasks == 0 {
+		e.idleCh = make(chan struct{})
+	}
+	e.activeTasks++
+	e.tasksMu.Unlock()
+}
+
+func (e *Engine) endAsyncTask() {
+	e.tasksMu.Lock()
+	e.activeTasks--
+	if e.activeTasks == 0 {
+		close(e.idleCh)
+	}
+	e.tasksMu.Unlock()
+}
+
+func (e *Engine) tryAcquireJobRun(jobID string) bool {
+	e.runningMu.Lock()
+	defer e.runningMu.Unlock()
+	if e.running[jobID] {
+		return false
+	}
+	e.running[jobID] = true
+	return true
+}
+
+func (e *Engine) releaseJobRun(jobID string) {
+	e.runningMu.Lock()
+	delete(e.running, jobID)
+	e.runningMu.Unlock()
+}
+
+func (e *Engine) onScheduledTrigger(jobID, triggerType string) {
+	e.beginAsyncTask()
+	ctx := e.baseContext()
+	go func() {
+		defer e.endAsyncTask()
+		for {
+			_, err := e.ExecuteJob(ctx, jobID, RunScriptInput{Trigger: triggerType})
+			if err == nil {
+				return
+			}
+			if errors.Is(err, ErrJobAlreadyRunning) && (triggerType == "once" || triggerType == "next_run") {
+				timer := time.NewTimer(e.busyRetryDelay)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+				if triggerType == "next_run" {
+					if meta, gErr := e.jobs.GetJob(jobID); gErr == nil && (meta.State.NextRunAt == nil || meta.State.NextRunAt.After(e.now())) {
+						return
+					}
+				}
+				continue
+			}
+			if !errors.Is(err, ErrJobAlreadyRunning) {
+				log.Printf("engine: scheduled job %q (%s) failed: %v", jobID, triggerType, err)
+			}
+			return
+		}
+	}()
+}
+
+func (e *Engine) onExpiredOnce(job JobMeta, scheduledAt time.Time) {
+	e.beginAsyncTask()
+	ctx := e.baseContext()
+	go func() {
+		defer e.endAsyncTask()
+
+		if !e.tryAcquireJobRun(job.ID) {
+			return
+		}
+		defer e.releaseJobRun(job.ID)
+
+		updated, archived, err := e.jobs.ArchiveExpiredOnce(job.ID, scheduledAt)
+		if err != nil {
+			log.Printf("engine: failed to archive expired once job %q: %v", job.ID, err)
+			return
+		}
+		if !archived {
+			// Job was already replaced, archived, or modified before this async handler ran.
+			return
+		}
+		e.scheduler.SyncJob(updated)
+
+		msg := fmt.Sprintf("単発ジョブ「%s」(%s)は予定時刻(%s)から1時間以上経過していたため、実行せずアーカイブしました。",
+			jobDisplayName(updated), updated.ID, scheduledAt.In(e.loc).Format(time.RFC3339))
+
+		res, err := e.dispatcher.DispatchNotification(ctx, Notification{
+			JobID:    updated.ID,
+			Channel:  "default",
+			Priority: PriorityUrgent,
+			Message:  msg,
+		})
+		if err != nil {
+			log.Printf("engine: failed to dispatch expired-once notice for %q: %v", updated.ID, err)
+		}
+		if res.Delivered && e.db != nil {
+			jobID := updated.ID
+			_, _ = e.db.InsertMessage(ctx, db.Message{
+				SessionID: db.DefaultSessionID,
+				Role:      "job_notification",
+				Source:    "job",
+				JobID:     &jobID,
+				Content:   msg,
+				CreatedAt: e.now().UTC(),
+			})
+		}
+	}()
+}
+
+// RequestApproval creates a pending approval record in core.db and notifies all FrontendSinks.
+func (e *Engine) RequestApproval(ctx context.Context, jobID, summary, payloadJSON string) (db.Approval, error) {
+	approval, err := e.jobs.CreateApprovalRequest(ctx, jobID, summary, payloadJSON)
+	if err != nil {
+		return db.Approval{}, err
+	}
+	if err := e.dispatcher.DispatchApprovalRequest(ctx, ApprovalPrompt{
+		RequestID: approval.RequestID,
+		JobID:     approval.JobID,
+		Summary:   approval.Summary,
+		Payload:   approval.PayloadJSON,
+	}); err != nil {
+		return approval, err
+	}
+	return approval, nil
+}
+
+// Approve atomically approves a pending request, promotes draft files (backing up to *.prev),
+// and reloads the job in Scheduler.
+func (e *Engine) Approve(ctx context.Context, requestID, resolvedBy string) (JobMeta, error) {
+	meta, err := e.jobs.PromoteDraft(ctx, requestID, resolvedBy)
+	if err != nil {
+		return JobMeta{}, err
+	}
+	e.scheduler.SyncJob(meta)
+	return meta, nil
+}
+
+// Reject atomically rejects a pending approval request.
+func (e *Engine) Reject(ctx context.Context, requestID, resolvedBy string) (db.Approval, error) {
+	return e.jobs.RejectApproval(ctx, requestID, resolvedBy)
+}
+
+// PauseJob pauses a job and removes it from the scheduler.
+func (e *Engine) PauseJob(jobID string) (JobMeta, error) {
+	meta, err := e.jobs.PauseJob(jobID)
+	if err != nil {
+		return JobMeta{}, err
+	}
+	e.scheduler.SyncJob(meta)
+	return meta, nil
+}
+
+// ResumeJob resumes a paused or broken job and re-registers it in the scheduler.
+func (e *Engine) ResumeJob(jobID string) (JobMeta, error) {
+	meta, err := e.jobs.ResumeJob(jobID)
+	if err != nil {
+		return JobMeta{}, err
+	}
+	e.scheduler.SyncJob(meta)
+	return meta, nil
+}
+
+// RunJobNow executes a job immediately with trigger "manual".
+func (e *Engine) RunJobNow(ctx context.Context, jobID string) (RunScriptResult, error) {
+	return e.ExecuteJob(ctx, jobID, RunScriptInput{Trigger: "manual"})
+}
+
+// EmitEvent dispatches an event through debounce and max_event_depth guards, then
+// asynchronously executes all active jobs subscribed to eventName.
+// Both Webhook (/events/:name) and job emit_events use this single path.
+func (e *Engine) EmitEvent(ctx context.Context, eventName string, payload any) ([]string, error) {
+	eventName = strings.TrimSpace(eventName)
+	if eventName == "" {
+		return nil, errors.New("event name must not be empty")
+	}
+
+	depth := EventDepth(ctx)
+	maxDepth := e.cfg.Runner.MaxEventDepth
+	if maxDepth <= 0 {
+		maxDepth = 3
+	}
+	if depth >= maxDepth {
+		return nil, fmt.Errorf("%w: event %q at depth %d (limit %d)", ErrMaxEventDepthExceeded, eventName, depth, maxDepth)
+	}
+
+	now := e.now()
+	debounceSec := e.cfg.Webhook.EventDebounceSeconds
+	if debounceSec > 0 {
+		e.eventMu.Lock()
+		last, exists := e.lastEventAt[eventName]
+		if exists && now.Sub(last) < time.Duration(debounceSec)*time.Second {
+			e.eventMu.Unlock()
+			return nil, fmt.Errorf("%w: %s", ErrEventDebounced, eventName)
+		}
+		e.lastEventAt[eventName] = now
+		e.eventMu.Unlock()
+	}
+
+	allJobs, err := e.jobs.ListJobs()
+	if err != nil {
+		return nil, fmt.Errorf("list jobs for event %q: %w", eventName, err)
+	}
+
+	var matched []JobMeta
+	for _, job := range allJobs {
+		if job.Status != JobStatusActive {
+			continue
+		}
+		if hasEventTrigger(job.Triggers, eventName) {
+			matched = append(matched, job)
+		}
+	}
+
+	triggered := make([]string, 0, len(matched))
+	baseCtx := WithEventDepth(e.baseContext(), depth)
+	for _, job := range matched {
+		triggered = append(triggered, job.ID)
+		jobID := job.ID
+		e.beginAsyncTask()
+		go func() {
+			defer e.endAsyncTask()
+			_, execErr := e.ExecuteJob(baseCtx, jobID, RunScriptInput{
+				Trigger:      "event",
+				EventName:    eventName,
+				EventPayload: payload,
+			})
+			if execErr != nil && !errors.Is(execErr, ErrJobAlreadyRunning) {
+				log.Printf("engine: event job %q (event=%q) failed: %v", jobID, eventName, execErr)
+			}
+		}()
+	}
+
+	return triggered, nil
+}
+
+// ExecuteJob runs a single job via RunScript, applies state transitions, records job_runs,
+// stores memory_note, dispatches notifications, schedules next_run, and chains emit_events.
+func (e *Engine) ExecuteJob(ctx context.Context, jobID string, input RunScriptInput) (RunScriptResult, error) {
+	if !input.DryRun {
+		if !e.tryAcquireJobRun(jobID) {
+			return RunScriptResult{}, fmt.Errorf("%w: %s", ErrJobAlreadyRunning, jobID)
+		}
+		defer e.releaseJobRun(jobID)
+	}
+
+	job, err := e.jobs.GetJob(jobID)
+	if err != nil {
+		return RunScriptResult{}, err
+	}
+	if !input.DryRun && input.Trigger != "manual" && job.Status != JobStatusActive {
+		return RunScriptResult{}, nil
+	}
+
+	res, runErr := e.runner(ctx, e.cfg, job, input)
+	if input.DryRun {
+		return res, runErr
+	}
+
+	ranAt := e.now().UTC()
+	durationMS := res.Duration.Milliseconds()
+	triggerType := input.Trigger
+	if triggerType == "" {
+		triggerType = "manual"
+	}
+
+	if runErr != nil {
+		e.handleJobFailure(ctx, job, triggerType, ranAt, durationMS, res, runErr)
+		return res, runErr
+	}
+
+	e.handleJobSuccess(ctx, job, triggerType, ranAt, durationMS, res)
+	return res, nil
+}
+
+func (e *Engine) handleJobFailure(ctx context.Context, job JobMeta, triggerType string, ranAt time.Time, durationMS int64, res RunScriptResult, runErr error) {
+	isSelfScheduled := triggerType == "next_run" || (!hasScheduleTrigger(job.Triggers) && job.State.NextRunAt != nil)
+	fallbackRetry := time.Duration(e.cfg.Runner.FallbackRetryMinutes) * time.Minute
+
+	updated, becameBroken, err := e.jobs.RecordFailure(job.ID, ranAt, fallbackRetry, isSelfScheduled)
+	if err != nil {
+		log.Printf("engine: failed to record failure for %q: %v", job.ID, err)
+	} else if updated.Status != job.Status || !equalTimePtr(updated.State.NextRunAt, job.State.NextRunAt) {
+		e.scheduler.SyncJob(updated)
+	}
+
+	errSummary := summarizeRunError(runErr, res.Stderr)
+	notified := false
+	var priorityPtr *string
+
+	if becameBroken {
+		urgent := PriorityUrgent
+		priorityPtr = &urgent
+		msg := fmt.Sprintf("ジョブ「%s」(%s)が連続失敗上限(%d回)に達したため自動停止(broken)しました: %s",
+			jobDisplayName(job), job.ID, updated.MaxConsecutiveFailures, errSummary)
+
+		// Urgent alerts bypass casualDispatchMu so slow casual sinks never block them.
+		dRes, dErr := e.dispatcher.DispatchNotification(ctx, Notification{
+			JobID:    job.ID,
+			Channel:  "urgent",
+			Priority: PriorityUrgent,
+			Message:  msg,
+		})
+		if dErr != nil {
+			log.Printf("engine: dispatch broken alert for %q: %v", job.ID, dErr)
+		}
+		notified = dRes.Delivered
+		if e.db != nil {
+			if notified {
+				jobID := job.ID
+				_, _ = e.db.InsertMessage(ctx, db.Message{
+					SessionID: db.DefaultSessionID,
+					Role:      "job_notification",
+					Source:    "job",
+					JobID:     &jobID,
+					Content:   msg,
+					CreatedAt: ranAt,
+				})
+			}
+			_, _ = e.db.InsertJobRun(ctx, db.JobRun{
+				JobID:        job.ID,
+				TriggerType:  triggerType,
+				ExitCode:     res.ExitCode,
+				Notified:     notified,
+				Priority:     priorityPtr,
+				DurationMS:   durationMS,
+				ErrorSummary: &errSummary,
+				RanAt:        ranAt,
+			})
+		}
+		return
+	}
+
+	if e.db != nil {
+		_, _ = e.db.InsertJobRun(ctx, db.JobRun{
+			JobID:        job.ID,
+			TriggerType:  triggerType,
+			ExitCode:     res.ExitCode,
+			Notified:     false,
+			Priority:     nil,
+			DurationMS:   durationMS,
+			ErrorSummary: &errSummary,
+			RanAt:        ranAt,
+		})
+	}
+}
+
+func (e *Engine) handleJobSuccess(ctx context.Context, job JobMeta, triggerType string, ranAt time.Time, durationMS int64, res RunScriptResult) {
+	out := res.Output
+	if out == nil {
+		return
+	}
+
+	// 1. Persist optional memory_note into core.db.
+	if out.MemoryNote != nil && strings.TrimSpace(out.MemoryNote.Content) != "" && e.db != nil {
+		var expiresAt *time.Time
+		if out.MemoryNote.TTLHours > 0 {
+			exp := ranAt.Add(time.Duration(out.MemoryNote.TTLHours) * time.Hour)
+			expiresAt = &exp
+		}
+		jobID := job.ID
+		if _, err := e.db.InsertMemory(ctx, db.Memory{
+			Category:    "job_note",
+			Content:     out.MemoryNote.Content,
+			SourceJobID: &jobID,
+			ExpiresAt:   expiresAt,
+			CreatedAt:   ranAt,
+		}); err != nil {
+			log.Printf("engine: insert memory_note for %q: %v", job.ID, err)
+		}
+	}
+
+	// 2. Resolve optional next_run (enforcing min_next_run_seconds floor).
+	var nextRunAt *time.Time
+	if out.NextRun != nil && (strings.TrimSpace(out.NextRun.After) != "" || strings.TrimSpace(out.NextRun.At) != "") {
+		resolved, err := e.resolveNextRun(out.NextRun, ranAt)
+		if err != nil {
+			log.Printf("engine: invalid next_run from job %q: %v", job.ID, err)
+		} else {
+			nextRunAt = &resolved
+		}
+	}
+
+	// 3. Persist updated meta.json state and update Scheduler if status or next_run_at changed.
+	consumeNextRun := triggerType == "next_run"
+	archiveOnce := triggerType == "once"
+	updated, err := e.jobs.RecordSuccess(job.ID, ranAt, nextRunAt, consumeNextRun, archiveOnce)
+	if err != nil {
+		log.Printf("engine: record success for %q: %v", job.ID, err)
+	} else if updated.Status != job.Status || !equalTimePtr(updated.State.NextRunAt, job.State.NextRunAt) {
+		e.scheduler.SyncJob(updated)
+	}
+
+	// 4. Dispatch notification and record job_runs.
+	// Only casual notifications acquire casualDispatchMu (to serialize cooldown/daily-limit
+	// checks with job_runs inserts); urgent notifications deliver immediately without waiting.
+	notified := false
+	var priorityPtr *string
+	var priority string
+	var msgText string
+	if out.Notify {
+		priority = strings.TrimSpace(strings.ToLower(out.Priority))
+		if priority == "" {
+			priority = PriorityCasual
+		}
+		priorityPtr = &priority
+
+		msgText = out.Message
+		if msgText == "" && out.Data != nil {
+			if raw, err := json.Marshal(out.Data); err == nil {
+				msgText = string(raw)
+			}
+		}
+	}
+
+	isCasualNotify := out.Notify && priority != PriorityUrgent
+	if isCasualNotify {
+		e.casualDispatchMu.Lock()
+	}
+
+	if out.Notify {
+		dRes, dErr := e.dispatcher.DispatchNotification(ctx, Notification{
+			JobID:    job.ID,
+			Channel:  out.Channel,
+			Priority: priority,
+			Message:  msgText,
+		})
+		if dErr != nil {
+			log.Printf("engine: dispatch notification for %q: %v", job.ID, dErr)
+		}
+		notified = dRes.Delivered
+		if notified && e.db != nil {
+			jobID := job.ID
+			_, _ = e.db.InsertMessage(ctx, db.Message{
+				SessionID: db.DefaultSessionID,
+				Role:      "job_notification",
+				Source:    "job",
+				JobID:     &jobID,
+				Content:   msgText,
+				CreatedAt: ranAt,
+			})
+		}
+	}
+
+	if e.db != nil {
+		_, _ = e.db.InsertJobRun(ctx, db.JobRun{
+			JobID:       job.ID,
+			TriggerType: triggerType,
+			ExitCode:    res.ExitCode,
+			Notified:    notified,
+			Priority:    priorityPtr,
+			DurationMS:  durationMS,
+			RanAt:       ranAt,
+		})
+	}
+
+	if isCasualNotify {
+		e.casualDispatchMu.Unlock()
+	}
+
+	// 5. Chain emit_events through Engine.EmitEvent with incremented depth.
+	if len(out.EmitEvents) > 0 {
+		nextDepthCtx := WithEventDepth(ctx, EventDepth(ctx)+1)
+		for _, ev := range out.EmitEvents {
+			if _, err := e.EmitEvent(nextDepthCtx, ev.Name, ev.Payload); err != nil {
+				log.Printf("engine: emit_events from %q (%q): %v", job.ID, ev.Name, err)
+			}
+		}
+	}
+}
+
+func (e *Engine) resolveNextRun(spec *NextRunSpec, ranAt time.Time) (time.Time, error) {
+	var target time.Time
+	if after := strings.TrimSpace(spec.After); after != "" {
+		d, err := time.ParseDuration(after)
+		if err != nil {
+			return time.Time{}, fmt.Errorf("parse next_run.after %q: %w", after, err)
+		}
+		target = ranAt.Add(d)
+	} else if at := strings.TrimSpace(spec.At); at != "" {
+		parsed, err := parseTimestamp(at)
+		if err != nil {
+			return time.Time{}, fmt.Errorf("parse next_run.at %q: %w", at, err)
+		}
+		target = parsed
+	} else {
+		return time.Time{}, errors.New("next_run requires 'after' or 'at'")
+	}
+
+	minSec := e.cfg.Runner.MinNextRunSeconds
+	if minSec > 0 {
+		floor := ranAt.Add(time.Duration(minSec) * time.Second)
+		if target.Before(floor) {
+			target = floor
+		}
+	}
+	return target.In(e.loc), nil
+}
+
+func hasEventTrigger(triggers []Trigger, eventName string) bool {
+	for _, tr := range triggers {
+		if tr.Type == "event" && tr.Name == eventName {
+			return true
+		}
+	}
+	return false
+}
+
+func hasScheduleTrigger(triggers []Trigger) bool {
+	for _, tr := range triggers {
+		if tr.Type == "schedule" {
+			return true
+		}
+	}
+	return false
+}
+
+func equalTimePtr(a, b *time.Time) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.Equal(*b)
+}
+
+func jobDisplayName(job JobMeta) string {
+	if strings.TrimSpace(job.Name) != "" {
+		return job.Name
+	}
+	return job.ID
+}
+
+func summarizeRunError(runErr error, stderr string) string {
+	s := strings.TrimSpace(stderr)
+	if s == "" {
+		return runErr.Error()
+	}
+	if len(s) > 300 {
+		s = s[:300] + "..."
+	}
+	return fmt.Sprintf("%s: %s", runErr.Error(), s)
+}

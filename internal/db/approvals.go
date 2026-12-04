@@ -155,6 +155,23 @@ func (d *DB) ResolveApproval(ctx context.Context, requestID, newStatus, resolved
 	return updated, nil
 }
 
+// ResetApprovalToPending reverts an approved record back to pending if post-commit
+// promotion steps fail and are rolled back.
+func (d *DB) ResetApprovalToPending(ctx context.Context, requestID string) error {
+	_, err := d.sqlDB.ExecContext(ctx,
+		`UPDATE approvals
+		 SET status = ?, resolved_by = NULL, resolved_at = NULL
+		 WHERE request_id = ? AND status = ?`,
+		ApprovalStatusPending,
+		requestID,
+		ApprovalStatusApproved,
+	)
+	if err != nil {
+		return fmt.Errorf("reset approval %q to pending: %w", requestID, err)
+	}
+	return nil
+}
+
 type rowScanner interface {
 	Scan(dest ...any) error
 }

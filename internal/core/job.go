@@ -98,23 +98,108 @@ func SaveJobMeta(path string, meta JobMeta) error {
 	}
 	data = append(data, '\n')
 
-	tmp, err := os.CreateTemp(dir, ".meta-*.tmp")
+	return writeFileAtomic(path, data, 0o600)
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("create dir %q: %w", dir, err)
+	}
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
 	if err != nil {
-		return fmt.Errorf("create temp meta file: %w", err)
+		return fmt.Errorf("create temp file: %w", err)
 	}
 	tmpName := tmp.Name()
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpName)
-		return fmt.Errorf("write temp meta file: %w", err)
+		return fmt.Errorf("write temp file: %w", err)
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		// Best-effort on platforms that ignore POSIX mode bits.
+		_ = err
 	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpName)
-		return fmt.Errorf("close temp meta file: %w", err)
+		return fmt.Errorf("close temp file: %w", err)
 	}
 	if err := os.Rename(tmpName, path); err != nil {
 		_ = os.Remove(tmpName)
-		return fmt.Errorf("rename meta file %q: %w", path, err)
+		return fmt.Errorf("rename %q: %w", path, err)
 	}
 	return nil
+}
+
+// NormalizeTriggers validates triggers and converts any `once.after` relative duration
+// into an absolute RFC3339 timestamp in `once.at`, as required by SPEC.md Section 6.
+func NormalizeTriggers(triggers []Trigger, now time.Time, loc *time.Location) ([]Trigger, error) {
+	if loc == nil {
+		loc = time.UTC
+	}
+	out := make([]Trigger, len(triggers))
+	for i, tr := range triggers {
+		switch tr.Type {
+		case "schedule":
+			if strings.TrimSpace(tr.Expr) == "" {
+				return nil, fmt.Errorf("trigger[%d]: schedule expr must not be empty", i)
+			}
+			if _, err := parseSchedule(tr.Expr, loc); err != nil {
+				return nil, fmt.Errorf("trigger[%d]: invalid schedule expr %q: %w", i, tr.Expr, err)
+			}
+		case "once":
+			hasAt := strings.TrimSpace(tr.At) != ""
+			hasAfter := strings.TrimSpace(tr.After) != ""
+			if !hasAt && !hasAfter {
+				return nil, fmt.Errorf("trigger[%d]: once trigger requires 'at' or 'after'", i)
+			}
+			if hasAt && hasAfter {
+				return nil, fmt.Errorf("trigger[%d]: once trigger cannot specify both 'at' and 'after'", i)
+			}
+			var target time.Time
+			if hasAfter {
+				d, err := time.ParseDuration(strings.TrimSpace(tr.After))
+				if err != nil {
+					return nil, fmt.Errorf("trigger[%d]: invalid once after %q: %w", i, tr.After, err)
+				}
+				if d < 0 {
+					return nil, fmt.Errorf("trigger[%d]: once after must be non-negative", i)
+				}
+				target = now.Add(d).In(loc)
+			} else {
+				parsed, err := parseTimestamp(strings.TrimSpace(tr.At))
+				if err != nil {
+					return nil, fmt.Errorf("trigger[%d]: invalid once at %q: %w", i, tr.At, err)
+				}
+				target = parsed.In(loc)
+			}
+			tr.At = formatRFC3339(target)
+			tr.After = ""
+		case "event":
+			if strings.TrimSpace(tr.Name) == "" {
+				return nil, fmt.Errorf("trigger[%d]: event name must not be empty", i)
+			}
+			tr.Name = strings.TrimSpace(tr.Name)
+		default:
+			return nil, fmt.Errorf("trigger[%d]: unsupported trigger type %q", i, tr.Type)
+		}
+		out[i] = tr
+	}
+	return out, nil
+}
+
+func parseTimestamp(raw string) (time.Time, error) {
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+		if t, err := time.Parse(layout, raw); err == nil {
+			return t, nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("unsupported ISO8601 timestamp %q", raw)
+}
+
+func formatRFC3339(t time.Time) string {
+	if t.Nanosecond() == 0 {
+		return t.Format(time.RFC3339)
+	}
+	return t.Format(time.RFC3339Nano)
 }
