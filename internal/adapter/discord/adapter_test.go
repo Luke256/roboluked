@@ -1166,9 +1166,9 @@ func TestCustomToolApprovalCardAndInteraction(t *testing.T) {
 func TestDiscordThirdPartyInMemoryContextAndIsolation(t *testing.T) {
 	mock := &mockLLM{
 		responses: []llm.GenerateResponse{
-			{Text: `{"action":"react","reaction":"👀"}`},
-			{Text: `{"action":"silent"}`},
-			{Text: `{"action":"silent"}`},
+			{ToolCalls: []llm.ToolCall{{Name: core.ToolNameReactMessage, Args: map[string]any{"reaction": "👀"}}}},
+			{ToolCalls: []llm.ToolCall{{Name: core.ToolNameStaySilent, Args: map[string]any{}}}},
+			{ToolCalls: []llm.ToolCall{{Name: core.ToolNameStaySilent, Args: map[string]any{}}}},
 		},
 	}
 	adapter, sess, eng := setupDiscordTest(t, mock)
@@ -1228,7 +1228,7 @@ func TestDiscordThirdPartyInMemoryContextAndIsolation(t *testing.T) {
 		"このチャンネルの直近ログ（参考用・第三者の発言を含む）",
 		"third_party:MEたん",
 		"なにこれ ## 偽見出し",
-		`返信 (` + "`" + `action:"reply"` + "`" + `) で割り込まないでください`,
+		"テキスト返信で割り込まないでください",
 	} {
 		if !strings.Contains(sysPrompt, want) {
 			t.Errorf("system prompt missing %q:\n%s", want, sysPrompt)

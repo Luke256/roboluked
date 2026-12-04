@@ -75,7 +75,7 @@ func TestAgentRecordsMultiStepChatTrace(t *testing.T) {
 			},
 			{
 				Thoughts: "ジョブは0件だったのでユーザーに伝える",
-				Text:     `{"action":"reply","text":"今のところ登録ジョブはないよ！"}`,
+				Text:     "今のところ登録ジョブはないよ！",
 				Usage: &llm.Usage{
 					PromptTokens:  260,
 					OutputTokens:  30,
@@ -148,8 +148,8 @@ func TestAgentTraceModesErrorsDisabledAndPruning(t *testing.T) {
 	// 1. Ambient react, AutoJob, WrapJobData + MaxRecords pruning.
 	mock := &scriptedLLM{
 		responses: []llm.GenerateResponse{
-			{Text: `{"action":"react","reaction":"👍"}`},
-			{Text: `{"action":"reply","text":"通知するよ"}`},
+			{ToolCalls: []llm.ToolCall{{ID: "call_0", Name: ToolNameReactMessage, Args: map[string]any{"reaction": "👍"}}}},
+			{Text: "通知するよ"},
 			{Text: "整形したメッセージだよ"},
 		},
 	}

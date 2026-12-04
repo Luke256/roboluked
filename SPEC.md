@@ -257,6 +257,8 @@ type Reply struct {
     Reaction string // Action == "react" のとき（例: "👍"）
 }
 ```
+* 通常返信（`reply`）は JSON で包まず通常のプレーンテキストとして返す。
+* リアクションのみ（`react`）および沈黙終了（`silent`）はそれぞれ終端ツール `react_message` / `stay_silent` を呼び出して表現する（`auto_job` では `stay_silent` のみ提供）。
 
 ### Agent に提供する標準ツール（ToolRegistry）
 * `list_jobs` / `read_job`: ジョブ一覧・コード・ログの参照

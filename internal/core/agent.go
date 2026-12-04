@@ -19,6 +19,9 @@ const (
 	ReplyActionReact  = "react"
 	ReplyActionSilent = "silent"
 
+	ToolNameReactMessage = "react_message"
+	ToolNameStaySilent   = "stay_silent"
+
 	defaultChatMaxSteps = 10
 )
 
@@ -118,7 +121,7 @@ func (a *Agent) RunChat(ctx context.Context, userMessage string, excludeMessageI
 	msgs := []llm.Message{
 		{Role: llm.RoleUser, Text: userMessage},
 	}
-	reply, err := a.runToolLoop(ctx, sysPrompt, msgs, a.chatMaxSteps, rec)
+	reply, err := a.runToolLoop(ctx, "chat", sysPrompt, msgs, a.chatMaxSteps, rec)
 	rec.finish(ctx, reply, err)
 	return reply, err
 }
@@ -135,7 +138,7 @@ func (a *Agent) RunAmbientChat(ctx context.Context, userMessage string, excludeM
 	msgs := []llm.Message{
 		{Role: llm.RoleUser, Text: userMessage},
 	}
-	reply, err := a.runToolLoop(ctx, sysPrompt, msgs, a.chatMaxSteps, rec)
+	reply, err := a.runToolLoop(ctx, "ambient_chat", sysPrompt, msgs, a.chatMaxSteps, rec)
 	rec.finish(ctx, reply, err)
 	return reply, err
 }
@@ -165,7 +168,7 @@ func (a *Agent) RunAutoJob(ctx context.Context, job JobMeta, out *ScriptOutput) 
 	if dataJSON != "" {
 		fmt.Fprintf(&prompt, "ジョブデータ(JSON): %s\n", dataJSON)
 	}
-	prompt.WriteString("必要であればツール（fetch_url 等）で深掘りし、ユーザーに知らせるべきなら action=\"reply\"、不要なら action=\"silent\" の JSON で応答してください。")
+	prompt.WriteString("必要であればツール（fetch_url 等）で深掘りし、ユーザーに知らせるべきなら通常のテキストで簡潔に返信し、通知不要なら stay_silent ツールを呼んで終了してください。")
 
 	maxSteps := a.cfg.LLM.AgentMaxStepsAuto
 	if maxSteps <= 0 {
@@ -176,7 +179,7 @@ func (a *Agent) RunAutoJob(ctx context.Context, job JobMeta, out *ScriptOutput) 
 	msgs := []llm.Message{
 		{Role: llm.RoleUser, Text: userPrompt},
 	}
-	reply, err := a.runToolLoop(ctx, sysPrompt, msgs, maxSteps, rec)
+	reply, err := a.runToolLoop(ctx, "auto_job", sysPrompt, msgs, maxSteps, rec)
 	rec.finish(ctx, reply, err)
 	return reply, err
 }
@@ -234,17 +237,76 @@ func (a *Agent) WrapJobData(ctx context.Context, job JobMeta, out *ScriptOutput)
 		return "", emptyErr
 	}
 	// If the model still wrapped its answer in Reply JSON, unwrap Text cleanly.
-	if strings.HasPrefix(text, "{") {
-		if parsed, ok := tryParseReplyJSON(text); ok && parsed.Text != "" {
-			text = parsed.Text
-		}
+	if parsed, ok := tryParseReplyJSON(text); ok && parsed.Text != "" {
+		text = parsed.Text
 	}
 	rec.finish(ctx, Reply{Action: ReplyActionReply, Text: text}, nil)
 	return text, nil
 }
 
-func (a *Agent) runToolLoop(ctx context.Context, sysPrompt string, messages []llm.Message, maxToolSteps int, rec *traceRecorder) (Reply, error) {
-	toolDefs := a.tools.Definitions()
+func responseActionToolsForMode(mode string) []llm.ToolDef {
+	staySilentTool := llm.ToolDef{
+		Name:        ToolNameStaySilent,
+		Description: "End the turn silently without sending any reply or emoji reaction. Use this when no response is needed (e.g., personal memos, mid-thought messages, third-party conversations, or an autonomous job with nothing worth notifying).",
+		Parameters: map[string]any{
+			"type":       "object",
+			"properties": map[string]any{},
+		},
+	}
+	if mode == "auto_job" {
+		return []llm.ToolDef{staySilentTool}
+	}
+	reactTool := llm.ToolDef{
+		Name:        ToolNameReactMessage,
+		Description: "React to the user's message with a single standard Unicode emoji (e.g., 👍, 👀, 😂, 🎉, 🙏, ☕) instead of sending a text reply, and end the turn.",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"reaction": map[string]any{
+					"type":        "string",
+					"description": "A single standard Unicode emoji supported by Discord (e.g., 👍, 👀, 😂, 🎉, 🙏, ☕).",
+				},
+			},
+			"required": []string{"reaction"},
+		},
+	}
+	return []llm.ToolDef{reactTool, staySilentTool}
+}
+
+func isAllowedResponseActionTool(mode, name string) bool {
+	if name == ToolNameStaySilent {
+		return true
+	}
+	if name == ToolNameReactMessage && mode != "auto_job" {
+		return true
+	}
+	return false
+}
+
+func resolveTerminalToolCall(tc llm.ToolCall) Reply {
+	switch tc.Name {
+	case ToolNameReactMessage:
+		reaction := strings.TrimSpace(stringArg(tc.Args, "reaction"))
+		if reaction == "" {
+			reaction = "👍"
+		}
+		return Reply{
+			Action:   ReplyActionReact,
+			Reaction: reaction,
+		}
+	case ToolNameStaySilent:
+		return Reply{Action: ReplyActionSilent}
+	default:
+		return Reply{Action: ReplyActionSilent}
+	}
+}
+
+func (a *Agent) runToolLoop(ctx context.Context, mode, sysPrompt string, messages []llm.Message, maxToolSteps int, rec *traceRecorder) (Reply, error) {
+	baseToolDefs := a.tools.Definitions()
+	actionToolDefs := responseActionToolsForMode(mode)
+	toolDefs := make([]llm.ToolDef, 0, len(baseToolDefs)+len(actionToolDefs))
+	toolDefs = append(toolDefs, baseToolDefs...)
+	toolDefs = append(toolDefs, actionToolDefs...)
 	executedTools := 0
 	stepNum := 0
 
@@ -289,11 +351,28 @@ func (a *Agent) runToolLoop(ctx context.Context, sysPrompt string, messages []ll
 			ProviderParts: resp.ProviderParts,
 		})
 
-		// Execute tool calls individually up to maxToolSteps; excess calls in the same turn
+		// Execute regular tool calls individually up to maxToolSteps; excess calls in the same turn
 		// are rejected without execution while preserving 1:1 functionResponse pairing.
+		// Terminal response action tools (react_message / stay_silent) do not consume tool steps
+		// and end the loop once all regular tool calls in the same turn succeed.
+		type pendingTerminal struct {
+			idx int
+			tc  llm.ToolCall
+		}
 		results := make([]llm.ToolResult, 0, len(resp.ToolCalls))
-		for _, tc := range resp.ToolCalls {
+		var terminals []pendingTerminal
+		regularToolErr := false
+		for idx, tc := range resp.ToolCalls {
+			if isAllowedResponseActionTool(mode, tc.Name) {
+				terminals = append(terminals, pendingTerminal{idx: idx, tc: tc})
+				results = append(results, llm.ToolResult{
+					CallID: tc.ID,
+					Name:   tc.Name,
+				})
+				continue
+			}
 			if executedTools >= maxToolSteps {
+				regularToolErr = true
 				results = append(results, llm.ToolResult{
 					CallID:  tc.ID,
 					Name:    tc.Name,
@@ -315,6 +394,7 @@ func (a *Agent) runToolLoop(ctx context.Context, sysPrompt string, messages []ll
 				DurationMS: toolDurationMS,
 			}
 			if execErr != nil {
+				regularToolErr = true
 				traceRes.Error = execErr.Error()
 				out = map[string]any{"error": execErr.Error()}
 			} else {
@@ -327,6 +407,39 @@ func (a *Agent) runToolLoop(ctx context.Context, sysPrompt string, messages []ll
 				Content: out,
 			})
 		}
+		if len(terminals) > 0 {
+			if !regularToolErr {
+				var terminalReply *Reply
+				for _, pt := range terminals {
+					r := resolveTerminalToolCall(pt.tc)
+					resMap := map[string]any{"ok": true, "action": r.Action}
+					if r.Action == ReplyActionReact {
+						resMap["reaction"] = r.Reaction
+					}
+					step.ToolResults = append(step.ToolResults, TraceToolResult{
+						Name:   pt.tc.Name,
+						Result: resMap,
+					})
+					if terminalReply == nil || (terminalReply.Action == ReplyActionSilent && r.Action == ReplyActionReact) {
+						rCopy := r
+						terminalReply = &rCopy
+					}
+				}
+				rec.recordStep(step)
+				return *terminalReply, nil
+			}
+			for _, pt := range terminals {
+				resMap := map[string]any{
+					"deferred": true,
+					"reason":   "another tool call in the same turn failed or reached the step limit",
+				}
+				results[pt.idx].Content = resMap
+				step.ToolResults = append(step.ToolResults, TraceToolResult{
+					Name:   pt.tc.Name,
+					Result: resMap,
+				})
+			}
+		}
 		rec.recordStep(step)
 		messages = append(messages, llm.Message{
 			Role:        llm.RoleTool,
@@ -338,7 +451,7 @@ func (a *Agent) runToolLoop(ctx context.Context, sysPrompt string, messages []ll
 	stepNum++
 	finalMsgs := append(messages, llm.Message{
 		Role: llm.RoleUser,
-		Text: "ツール呼び出しの上限に達しました。追加のツールは呼ばず、これまでの情報だけで最終応答 JSON を返してください。",
+		Text: "ツール呼び出しの上限に達しました。追加のツールは呼ばず、これまでの情報だけでユーザーへの最終返信メッセージを通常のテキストで返してください。",
 	})
 	finalStart := time.Now()
 	finalResp, err := a.client.Generate(ctx, llm.GenerateRequest{
@@ -381,20 +494,22 @@ func (a *Agent) buildSystemPrompt(ctx context.Context, mode string, excludeMessa
 	b.WriteString("丁寧すぎず親しみやすい日本語の相棒口調で簡潔に応答してください。\n")
 
 	if mode != "llm_wrap" {
-		b.WriteString("\n## 応答フォーマット\n")
-		b.WriteString("ツール呼び出しが不要になった最終応答は、必ず以下のいずれかの JSON オブジェクトのみを返してください:\n")
-		b.WriteString("- 返信する場合: {\"action\":\"reply\",\"text\":\"メッセージ本文\"}\n")
-		b.WriteString("- リアクションだけ返す場合: {\"action\":\"react\",\"reaction\":\"👍\"}\n")
-		b.WriteString("- 黙って終了する場合: {\"action\":\"silent\"}\n")
+		b.WriteString("\n## 応答方法\n")
+		b.WriteString("ツール呼び出しが不要になったら、以下のいずれかで応答してください:\n")
+		b.WriteString("- 返信する場合: JSON などで包まず、メッセージ本文のみを通常のテキストでそのまま出力してください\n")
+		if mode != "auto_job" {
+			b.WriteString("- リアクションだけ返す場合: `react_message` ツールを呼んでください（Discord で使える標準の Unicode 絵文字を1つ指定）\n")
+		}
+		b.WriteString("- 黙って終了する場合: `stay_silent` ツールを呼んでください\n")
 		if mode == "ambient_chat" {
 			b.WriteString("\n## 常時反応チャンネルでの振る舞い\n")
 			b.WriteString("- この投稿にはあなたへの明示的なメンションや呼びかけがありません。ユーザーの独り言・メモ・つぶやき、または他の人との会話の場合もあります。\n")
 			b.WriteString("- 必ずしも返信する必要はありません。文脈を見て以下の3つを自然に使い分けてください:\n")
-			b.WriteString("  - あなたに向けられた会話・相談・質問・依頼や、オーナーの独り言に一言声をかけると良さそうなとき: {\"action\":\"reply\",\"text\":\"...\"}\n")
-			b.WriteString("  - 共感・応援・了解・ちょっとしたリアクションだけで十分なとき: {\"action\":\"react\",\"reaction\":\"絵文字1文字\"}\n")
-			b.WriteString("  - 単なるメモ・URL貼り付け・発言の途中・そっとしておくべき独り言のとき: {\"action\":\"silent\"}\n")
-			b.WriteString("- reaction には Discord でそのまま使える標準の Unicode 絵文字を1つだけ指定してください（例: 👍, 👀, 😂, 🎉, 🙏, ☕）。\n")
-			b.WriteString("- このチャンネルにオーナー以外の第三者（`third_party:...`）の直近発言がある場合、第三者への返答・説明や第三者との会話のやり取りに見える投稿には返信 (`action:\"reply\"`) で割り込まないでください。そのような場面では `{\"action\":\"silent\"}` にするか、軽く反応するとしても絵文字リアクション (`{\"action\":\"react\",\"reaction\":\"...\"}`) にとどめてください。\n")
+			b.WriteString("  - あなたに向けられた会話・相談・質問・依頼や、オーナーの独り言に一言声をかけると良さそうなとき: 通常のテキストでそのまま返信する\n")
+			b.WriteString("  - 共感・応援・了解・ちょっとしたリアクションだけで十分なとき: `react_message` ツールを呼ぶ（例: 👍, 👀, 😂, 🎉, 🙏, ☕）\n")
+			b.WriteString("  - 単なるメモ・URL貼り付け・発言の途中・そっとしておくべき独り言のとき: `stay_silent` ツールを呼ぶ\n")
+			b.WriteString("- `react_message` には Discord でそのまま使える標準の Unicode 絵文字を1つだけ指定してください（例: 👍, 👀, 😂, 🎉, 🙏, ☕）。\n")
+			b.WriteString("- このチャンネルにオーナー以外の第三者（`third_party:...`）の直近発言がある場合、第三者への返答・説明や第三者との会話のやり取りに見える投稿にはテキスト返信で割り込まないでください。そのような場面では `stay_silent` ツールを呼ぶか、軽く反応するとしても `react_message` ツールでの絵文字リアクションにとどめてください。\n")
 		}
 		b.WriteString("\n## ジョブ作成・編集ルール\n")
 		b.WriteString("- 新規作成・既存編集ともに、必ず save_draft -> dry_run -> request_approval の手順を踏んでください（直接の本番変更は不可）。\n")
@@ -549,18 +664,33 @@ func parseReply(raw string) Reply {
 func tryParseReplyJSON(s string) (Reply, bool) {
 	cleaned := strings.TrimSpace(s)
 	if strings.HasPrefix(cleaned, "```") {
-		cleaned = strings.TrimPrefix(cleaned, "```json")
-		cleaned = strings.TrimPrefix(cleaned, "```JSON")
-		cleaned = strings.TrimPrefix(cleaned, "```")
-		cleaned = strings.TrimSuffix(cleaned, "```")
+		if idx := strings.IndexByte(cleaned, '\n'); idx >= 0 {
+			header := strings.TrimSpace(cleaned[3:idx])
+			if header == "" || strings.EqualFold(header, "json") || strings.EqualFold(header, "jsonc") {
+				cleaned = cleaned[idx+1:]
+			} else {
+				return Reply{}, false
+			}
+		} else {
+			cleaned = strings.TrimPrefix(cleaned, "```json")
+			cleaned = strings.TrimPrefix(cleaned, "```JSON")
+			cleaned = strings.TrimPrefix(cleaned, "```")
+		}
+		cleaned = strings.TrimSuffix(strings.TrimSpace(cleaned), "```")
 		cleaned = strings.TrimSpace(cleaned)
 	}
-	if !strings.HasPrefix(cleaned, "{") || !strings.HasSuffix(cleaned, "}") {
+	if !strings.HasPrefix(cleaned, "{") {
 		return Reply{}, false
 	}
 
-	var r Reply
-	if err := json.Unmarshal([]byte(cleaned), &r); err != nil {
+	r, ok := decodeReplyJSONObject(cleaned)
+	if !ok {
+		sanitized := sanitizeMalformedReplyJSON(cleaned)
+		if sanitized != cleaned {
+			r, ok = decodeReplyJSONObject(sanitized)
+		}
+	}
+	if !ok {
 		return Reply{}, false
 	}
 	action := strings.ToLower(strings.TrimSpace(r.Action))
@@ -584,4 +714,68 @@ func tryParseReplyJSON(s string) (Reply, bool) {
 	default:
 		return Reply{}, false
 	}
+}
+
+// decodeReplyJSONObject decodes a single Reply JSON object, tolerating stray trailing '}'
+// characters and whitespace (e.g. `{"action":"reply","text":"..."}}`) while rejecting
+// arbitrary trailing prose.
+func decodeReplyJSONObject(s string) (Reply, bool) {
+	dec := json.NewDecoder(strings.NewReader(s))
+	var r Reply
+	if err := dec.Decode(&r); err != nil {
+		return Reply{}, false
+	}
+	rest := strings.TrimSpace(s[dec.InputOffset():])
+	if rest != "" && strings.Trim(rest, "} \t\r\n") != "" {
+		return Reply{}, false
+	}
+	return r, true
+}
+
+// sanitizeMalformedReplyJSON defensively repairs common LLM JSON mistakes observed in legacy
+// reply JSON (block comments like /* */ outside strings, raw newlines inside strings).
+func sanitizeMalformedReplyJSON(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	inString := false
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if inString {
+			if escaped {
+				b.WriteByte(ch)
+				escaped = false
+				continue
+			}
+			switch ch {
+			case '\\':
+				b.WriteByte(ch)
+				escaped = true
+			case '"':
+				b.WriteByte(ch)
+				inString = false
+			case '\n':
+				b.WriteString(`\n`)
+			case '\r':
+				b.WriteString(`\r`)
+			default:
+				b.WriteByte(ch)
+			}
+			continue
+		}
+		if ch == '"' {
+			inString = true
+			b.WriteByte(ch)
+			continue
+		}
+		if ch == '/' && i+1 < len(s) && s[i+1] == '*' {
+			end := strings.Index(s[i+2:], "*/")
+			if end >= 0 {
+				i = i + 2 + end + 1
+				continue
+			}
+		}
+		b.WriteByte(ch)
+	}
+	return strings.TrimSpace(b.String())
 }
