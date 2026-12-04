@@ -111,10 +111,13 @@ func (a *Agent) RunChat(ctx context.Context, userMessage string, excludeMessageI
 	if err != nil {
 		return Reply{}, err
 	}
+	rec := a.newTraceRecorder("chat", excludeMessageID, "", sysPrompt, userMessage)
 	msgs := []llm.Message{
 		{Role: llm.RoleUser, Text: userMessage},
 	}
-	return a.runToolLoop(ctx, sysPrompt, msgs, a.chatMaxSteps)
+	reply, err := a.runToolLoop(ctx, sysPrompt, msgs, a.chatMaxSteps, rec)
+	rec.finish(ctx, reply, err)
+	return reply, err
 }
 
 // RunAmbientChat executes the unified Agent for an unaddressed user message in an always-respond channel,
@@ -124,10 +127,13 @@ func (a *Agent) RunAmbientChat(ctx context.Context, userMessage string, excludeM
 	if err != nil {
 		return Reply{}, err
 	}
+	rec := a.newTraceRecorder("ambient_chat", excludeMessageID, "", sysPrompt, userMessage)
 	msgs := []llm.Message{
 		{Role: llm.RoleUser, Text: userMessage},
 	}
-	return a.runToolLoop(ctx, sysPrompt, msgs, a.chatMaxSteps)
+	reply, err := a.runToolLoop(ctx, sysPrompt, msgs, a.chatMaxSteps, rec)
+	rec.finish(ctx, reply, err)
+	return reply, err
 }
 
 // RunAutoJob executes the unified Agent autonomously for a job with mode: "agent",
@@ -161,10 +167,14 @@ func (a *Agent) RunAutoJob(ctx context.Context, job JobMeta, out *ScriptOutput) 
 	if maxSteps <= 0 {
 		maxSteps = 5
 	}
+	userPrompt := prompt.String()
+	rec := a.newTraceRecorder("auto_job", 0, job.ID, sysPrompt, userPrompt)
 	msgs := []llm.Message{
-		{Role: llm.RoleUser, Text: prompt.String()},
+		{Role: llm.RoleUser, Text: userPrompt},
 	}
-	return a.runToolLoop(ctx, sysPrompt, msgs, maxSteps)
+	reply, err := a.runToolLoop(ctx, sysPrompt, msgs, maxSteps, rec)
+	rec.finish(ctx, reply, err)
+	return reply, err
 }
 
 // WrapJobData formats structured job output into a natural companion-style message (mode: "llm_wrap")
@@ -190,43 +200,81 @@ func (a *Agent) WrapJobData(ctx context.Context, job JobMeta, out *ScriptOutput)
 		fmt.Fprintf(&prompt, "データ(JSON): %s\n", dataJSON)
 	}
 
+	userPrompt := prompt.String()
+	rec := a.newTraceRecorder("llm_wrap", 0, job.ID, sysPrompt, userPrompt)
+	stepStart := time.Now()
 	resp, err := a.client.Generate(ctx, llm.GenerateRequest{
 		SystemPrompt: sysPrompt,
-		Messages:     []llm.Message{{Role: llm.RoleUser, Text: prompt.String()}},
+		Messages:     []llm.Message{{Role: llm.RoleUser, Text: userPrompt}},
 		Tools:        nil,
 	})
+	step := TraceStep{
+		Step:       1,
+		DurationMS: time.Since(stepStart).Milliseconds(),
+		Usage:      resp.Usage,
+		Thoughts:   truncateTraceText(resp.Thoughts, rec.maxFieldChars),
+		ModelText:  truncateTraceText(resp.Text, rec.maxFieldChars),
+	}
 	if err != nil {
+		step.Error = err.Error()
+		rec.recordStep(step)
+		rec.finish(ctx, Reply{}, err)
 		return "", err
 	}
+	rec.recordStep(step)
+
 	text := strings.TrimSpace(resp.Text)
 	if text == "" {
-		return "", errors.New("llm_wrap returned empty response")
+		emptyErr := errors.New("llm_wrap returned empty response")
+		rec.finish(ctx, Reply{}, emptyErr)
+		return "", emptyErr
 	}
 	// If the model still wrapped its answer in Reply JSON, unwrap Text cleanly.
 	if strings.HasPrefix(text, "{") {
 		if parsed, ok := tryParseReplyJSON(text); ok && parsed.Text != "" {
-			return parsed.Text, nil
+			text = parsed.Text
 		}
 	}
+	rec.finish(ctx, Reply{Action: ReplyActionReply, Text: text}, nil)
 	return text, nil
 }
 
-func (a *Agent) runToolLoop(ctx context.Context, sysPrompt string, messages []llm.Message, maxToolSteps int) (Reply, error) {
+func (a *Agent) runToolLoop(ctx context.Context, sysPrompt string, messages []llm.Message, maxToolSteps int, rec *traceRecorder) (Reply, error) {
 	toolDefs := a.tools.Definitions()
 	executedTools := 0
+	stepNum := 0
 
 	for executedTools < maxToolSteps {
+		stepNum++
+		stepStart := time.Now()
 		resp, err := a.client.Generate(ctx, llm.GenerateRequest{
 			SystemPrompt: sysPrompt,
 			Messages:     messages,
 			Tools:        toolDefs,
 		})
+		step := TraceStep{
+			Step:       stepNum,
+			DurationMS: time.Since(stepStart).Milliseconds(),
+			Usage:      resp.Usage,
+			Thoughts:   truncateTraceText(resp.Thoughts, rec.maxFieldChars),
+			ModelText:  truncateTraceText(resp.Text, rec.maxFieldChars),
+		}
 		if err != nil {
+			step.Error = err.Error()
+			rec.recordStep(step)
 			return Reply{}, err
 		}
 
 		if len(resp.ToolCalls) == 0 {
+			rec.recordStep(step)
 			return parseReply(resp.Text), nil
+		}
+
+		for _, tc := range resp.ToolCalls {
+			step.ToolCalls = append(step.ToolCalls, TraceToolCall{
+				Name: tc.Name,
+				Args: truncateTraceValue(tc.Args, rec.maxFieldChars),
+			})
 		}
 
 		// Record assistant's tool call turn, preserving provider-native parts (e.g., thoughtSignature).
@@ -247,19 +295,35 @@ func (a *Agent) runToolLoop(ctx context.Context, sysPrompt string, messages []ll
 					Name:    tc.Name,
 					Content: map[string]any{"error": "tool call limit reached"},
 				})
+				step.ToolResults = append(step.ToolResults, TraceToolResult{
+					Name:     tc.Name,
+					Rejected: true,
+					Error:    "tool call limit reached",
+				})
 				continue
 			}
 			executedTools++
+			toolStart := time.Now()
 			out, execErr := a.tools.Execute(ctx, tc.Name, tc.Args)
-			if execErr != nil {
-				out = map[string]any{"error": execErr.Error()}
+			toolDurationMS := time.Since(toolStart).Milliseconds()
+			traceRes := TraceToolResult{
+				Name:       tc.Name,
+				DurationMS: toolDurationMS,
 			}
+			if execErr != nil {
+				traceRes.Error = execErr.Error()
+				out = map[string]any{"error": execErr.Error()}
+			} else {
+				traceRes.Result = truncateTraceValue(out, rec.maxFieldChars)
+			}
+			step.ToolResults = append(step.ToolResults, traceRes)
 			results = append(results, llm.ToolResult{
 				CallID:  tc.ID,
 				Name:    tc.Name,
 				Content: out,
 			})
 		}
+		rec.recordStep(step)
 		messages = append(messages, llm.Message{
 			Role:        llm.RoleTool,
 			ToolResults: results,
@@ -267,18 +331,37 @@ func (a *Agent) runToolLoop(ctx context.Context, sysPrompt string, messages []ll
 	}
 
 	// Maximum tool calls exhausted: make one final tool-less call to synthesize an answer.
+	stepNum++
 	finalMsgs := append(messages, llm.Message{
 		Role: llm.RoleUser,
 		Text: "ツール呼び出しの上限に達しました。追加のツールは呼ばず、これまでの情報だけで最終応答 JSON を返してください。",
 	})
+	finalStart := time.Now()
 	finalResp, err := a.client.Generate(ctx, llm.GenerateRequest{
 		SystemPrompt: sysPrompt,
 		Messages:     finalMsgs,
 		Tools:        nil,
 	})
+	finalStep := TraceStep{
+		Step:       stepNum,
+		FinalSynth: true,
+		DurationMS: time.Since(finalStart).Milliseconds(),
+		Usage:      finalResp.Usage,
+		Thoughts:   truncateTraceText(finalResp.Thoughts, rec.maxFieldChars),
+		ModelText:  truncateTraceText(finalResp.Text, rec.maxFieldChars),
+	}
 	if err != nil {
+		finalStep.Error = err.Error()
+		rec.recordStep(finalStep)
 		return Reply{}, err
 	}
+	for _, tc := range finalResp.ToolCalls {
+		finalStep.ToolCalls = append(finalStep.ToolCalls, TraceToolCall{
+			Name: tc.Name,
+			Args: truncateTraceValue(tc.Args, rec.maxFieldChars),
+		})
+	}
+	rec.recordStep(finalStep)
 	if len(finalResp.ToolCalls) > 0 || strings.TrimSpace(finalResp.Text) == "" {
 		return Reply{}, fmt.Errorf("%w (max %d tool calls)", ErrAgentMaxStepsExceeded, maxToolSteps)
 	}

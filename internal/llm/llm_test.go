@@ -45,7 +45,14 @@ func TestGeminiClientRequestAndToolCallParsing(t *testing.T) {
 							{"functionCall": {"name": "list_jobs", "args": {"only_active": true}}}
 						]
 					}
-				}]
+				}],
+				"usageMetadata": {
+					"promptTokenCount": 120,
+					"candidatesTokenCount": 35,
+					"thoughtsTokenCount": 18,
+					"cachedContentTokenCount": 40,
+					"totalTokenCount": 173
+				}
 			}`
 			return &http.Response{
 				StatusCode: http.StatusOK,
@@ -94,7 +101,13 @@ func TestGeminiClientRequestAndToolCallParsing(t *testing.T) {
 		t.Errorf("expected functionResponse part, got %s (err=%v)", string(gotBody.Contents[1].Parts[0]), err)
 	}
 	if resp.Text != "" {
-		t.Errorf("thought text should be ignored, got %q", resp.Text)
+		t.Errorf("thought text should be ignored in Text, got %q", resp.Text)
+	}
+	if resp.Thoughts != "internal reasoning" {
+		t.Errorf("Thoughts = %q, want %q", resp.Thoughts, "internal reasoning")
+	}
+	if resp.Usage == nil || resp.Usage.PromptTokens != 120 || resp.Usage.OutputTokens != 35 || resp.Usage.ThoughtTokens != 18 || resp.Usage.CachedTokens != 40 || resp.Usage.TotalTokens != 173 {
+		t.Errorf("unexpected Usage: %+v", resp.Usage)
 	}
 	if len(resp.ToolCalls) != 1 || resp.ToolCalls[0].Name != "list_jobs" || resp.ToolCalls[0].Args["only_active"] != true {
 		t.Errorf("unexpected ToolCalls: %+v", resp.ToolCalls)

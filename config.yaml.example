@@ -59,3 +59,9 @@ attachments:
   ttl_hours: 24                 # 短期キャッシュ保持時間
   max_cached_files: 20          # 短期キャッシュ最大保持件数
   read_max_chars: 8000          # read_attachment の最大読み取り文字数
+
+agent_trace:
+  enabled: true                 # エージェントのツール往復・プロンプト・トークン数を core.db (agent_traces) に記録
+  max_records: 500              # 保持する最大件数（0 で上限なし）
+  retention_days: 30            # 保持期間（日、0 で期限なし）
+  max_field_chars: 16000        # 1ステップ内のテキスト・ツール入出力の最大保存文字数

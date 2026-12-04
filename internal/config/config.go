@@ -23,6 +23,7 @@ type Config struct {
 	Webhook     WebhookConfig     `yaml:"webhook"`
 	Runner      RunnerConfig      `yaml:"runner"`
 	Attachments AttachmentsConfig `yaml:"attachments"`
+	AgentTrace  AgentTraceConfig  `yaml:"agent_trace"`
 }
 
 type PathsConfig struct {
@@ -117,6 +118,13 @@ type AttachmentsConfig struct {
 	ReadMaxChars     int    `yaml:"read_max_chars"`
 }
 
+type AgentTraceConfig struct {
+	Enabled       bool `yaml:"enabled"`
+	MaxRecords    int  `yaml:"max_records"`
+	RetentionDays int  `yaml:"retention_days"`
+	MaxFieldChars int  `yaml:"max_field_chars"`
+}
+
 // CoreSecrets holds secrets exclusively for the Core process.
 // These are loaded from process environment variables and never passed to jobs.
 type CoreSecrets struct {
@@ -177,6 +185,12 @@ func Default() *Config {
 			TTLHours:         24,
 			MaxCachedFiles:   20,
 			ReadMaxChars:     8000,
+		},
+		AgentTrace: AgentTraceConfig{
+			Enabled:       true,
+			MaxRecords:    500,
+			RetentionDays: 30,
+			MaxFieldChars: 16000,
 		},
 	}
 }
@@ -282,6 +296,15 @@ func (c *Config) Validate() error {
 	}
 	if c.Attachments.ReadMaxChars <= 0 {
 		return errors.New("attachments.read_max_chars must be positive")
+	}
+	if c.AgentTrace.MaxRecords < 0 {
+		return errors.New("agent_trace.max_records must be non-negative")
+	}
+	if c.AgentTrace.RetentionDays < 0 {
+		return errors.New("agent_trace.retention_days must be non-negative")
+	}
+	if c.AgentTrace.MaxFieldChars <= 0 {
+		return errors.New("agent_trace.max_field_chars must be positive")
 	}
 	return nil
 }

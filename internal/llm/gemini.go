@@ -113,6 +113,13 @@ type geminiResponse struct {
 			Parts []json.RawMessage `json:"parts"`
 		} `json:"content"`
 	} `json:"candidates"`
+	UsageMetadata *struct {
+		PromptTokenCount        int `json:"promptTokenCount"`
+		CandidatesTokenCount    int `json:"candidatesTokenCount"`
+		ThoughtsTokenCount      int `json:"thoughtsTokenCount"`
+		CachedContentTokenCount int `json:"cachedContentTokenCount"`
+		TotalTokenCount         int `json:"totalTokenCount"`
+	} `json:"usageMetadata,omitempty"`
 	Error *struct {
 		Code    int    `json:"code"`
 		Message string `json:"message"`
@@ -186,13 +193,25 @@ func (c *GeminiClient) Generate(ctx context.Context, req GenerateRequest) (Gener
 		return GenerateResponse{}, fmt.Errorf("gemini API error (status %d): %s", resp.StatusCode, truncateErrBody(respBytes))
 	}
 
+	var usage *Usage
+	if um := decoded.UsageMetadata; um != nil {
+		usage = &Usage{
+			PromptTokens:  um.PromptTokenCount,
+			OutputTokens:  um.CandidatesTokenCount,
+			ThoughtTokens: um.ThoughtsTokenCount,
+			CachedTokens:  um.CachedContentTokenCount,
+			TotalTokens:   um.TotalTokenCount,
+		}
+	}
+
 	if len(decoded.Candidates) == 0 {
-		return GenerateResponse{}, nil
+		return GenerateResponse{Usage: usage}, nil
 	}
 
 	rawParts := decoded.Candidates[0].Content.Parts
 	preserved := make([]json.RawMessage, 0, len(rawParts))
 	var texts []string
+	var thoughts []string
 	var calls []ToolCall
 	for i, raw := range rawParts {
 		cp := append(json.RawMessage(nil), raw...)
@@ -203,6 +222,9 @@ func (c *GeminiClient) Generate(ctx context.Context, req GenerateRequest) (Gener
 			continue
 		}
 		if part.Thought {
+			if part.Text != "" {
+				thoughts = append(thoughts, part.Text)
+			}
 			continue
 		}
 		if part.FunctionCall != nil {
@@ -223,8 +245,10 @@ func (c *GeminiClient) Generate(ctx context.Context, req GenerateRequest) (Gener
 
 	return GenerateResponse{
 		Text:          strings.TrimSpace(strings.Join(texts, "\n")),
+		Thoughts:      strings.TrimSpace(strings.Join(thoughts, "\n")),
 		ToolCalls:     calls,
 		ProviderParts: preserved,
+		Usage:         usage,
 	}, nil
 }
 

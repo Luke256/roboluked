@@ -109,6 +109,37 @@ CREATE INDEX IF NOT EXISTS idx_attachments_expires ON attachments(expires_at);
 CREATE INDEX IF NOT EXISTS idx_attachments_created ON attachments(created_at DESC);
 `,
 	},
+	{
+		version: 3,
+		name:    "agent_traces",
+		sql: `
+-- 6. エージェント実行トレース（プロンプト・ターン数・ツール往復の分析用）
+CREATE TABLE IF NOT EXISTS agent_traces (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    mode               TEXT NOT NULL,
+    trigger_message_id INTEGER,
+    job_id             TEXT,
+    model              TEXT NOT NULL,
+    system_prompt      TEXT NOT NULL,
+    user_input         TEXT NOT NULL,
+    steps_json         TEXT NOT NULL,
+    llm_calls          INTEGER NOT NULL DEFAULT 0,
+    tool_calls         INTEGER NOT NULL DEFAULT 0,
+    final_action       TEXT NOT NULL,
+    final_text         TEXT NOT NULL DEFAULT '',
+    error_text         TEXT,
+    prompt_tokens      INTEGER NOT NULL DEFAULT 0,
+    output_tokens      INTEGER NOT NULL DEFAULT 0,
+    thought_tokens     INTEGER NOT NULL DEFAULT 0,
+    cached_tokens      INTEGER NOT NULL DEFAULT 0,
+    total_tokens       INTEGER NOT NULL DEFAULT 0,
+    duration_ms        INTEGER NOT NULL DEFAULT 0,
+    created_at         DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_agent_traces_created ON agent_traces(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_agent_traces_mode_created ON agent_traces(mode, created_at DESC);
+`,
+	},
 }
 
 // Open opens (or creates) the SQLite database at path, applies required PRAGMAs,

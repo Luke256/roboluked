@@ -60,11 +60,22 @@ type GenerateRequest struct {
 	Tools        []ToolDef
 }
 
+// Usage holds token counts reported by the LLM provider for a single Generate call.
+type Usage struct {
+	PromptTokens  int `json:"prompt_tokens,omitempty"`
+	OutputTokens  int `json:"output_tokens,omitempty"`
+	ThoughtTokens int `json:"thought_tokens,omitempty"`
+	CachedTokens  int `json:"cached_tokens,omitempty"`
+	TotalTokens   int `json:"total_tokens,omitempty"`
+}
+
 // GenerateResponse is the provider-agnostic output of an LLM call.
 type GenerateResponse struct {
 	Text          string
+	Thoughts      string
 	ToolCalls     []ToolCall
 	ProviderParts []json.RawMessage
+	Usage         *Usage
 }
 
 // Client is the minimal interface implemented by LLM providers and test mocks.
