@@ -1,0 +1,15 @@
+# Runtime data & secrets
+/.env
+/data/config.yaml
+/data/core.db
+/data/core.db-wal
+/data/core.db-shm
+/data/job_secrets.env
+/uv-cache/
+/jobs/
+
+# Build & test artifacts
+roboluked
+roboluked.exe
+*.test
+*.log

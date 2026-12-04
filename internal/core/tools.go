@@ -1,0 +1,567 @@
+package core
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"roboluked/internal/config"
+	"roboluked/internal/db"
+	"roboluked/internal/llm"
+)
+
+// ToolHandler executes a single tool invocation and returns a JSON-serializable map.
+type ToolHandler func(ctx context.Context, args map[string]any) (map[string]any, error)
+
+type registeredTool struct {
+	def     llm.ToolDef
+	handler ToolHandler
+}
+
+// ToolRegistry manages tools exposed to the unified Agent.
+type ToolRegistry struct {
+	order []string
+	tools map[string]registeredTool
+}
+
+// NewToolRegistry creates an empty ToolRegistry.
+func NewToolRegistry() *ToolRegistry {
+	return &ToolRegistry{
+		tools: make(map[string]registeredTool),
+	}
+}
+
+// Register adds or replaces a tool definition and handler.
+func (r *ToolRegistry) Register(def llm.ToolDef, handler ToolHandler) {
+	if _, exists := r.tools[def.Name]; !exists {
+		r.order = append(r.order, def.Name)
+	}
+	r.tools[def.Name] = registeredTool{def: def, handler: handler}
+}
+
+// Definitions returns all registered tool schemas in registration order.
+func (r *ToolRegistry) Definitions() []llm.ToolDef {
+	defs := make([]llm.ToolDef, 0, len(r.order))
+	for _, name := range r.order {
+		defs = append(defs, r.tools[name].def)
+	}
+	return defs
+}
+
+// Execute invokes the named tool. Errors are returned both via map or error for caller formatting.
+func (r *ToolRegistry) Execute(ctx context.Context, name string, args map[string]any) (map[string]any, error) {
+	t, ok := r.tools[name]
+	if !ok {
+		return nil, fmt.Errorf("unknown tool %q", name)
+	}
+	if args == nil {
+		args = map[string]any{}
+	}
+	return t.handler(ctx, args)
+}
+
+// NewStandardToolRegistry builds the 9 standard tools specified in SPEC.md Section 8.
+func NewStandardToolRegistry(eng *Engine, httpClient *http.Client, fetchMaxChars int) *ToolRegistry {
+	reg := NewToolRegistry()
+	if fetchMaxChars <= 0 {
+		fetchMaxChars = DefaultFetchMaxChars
+	}
+
+	// 1. list_jobs
+	reg.Register(llm.ToolDef{
+		Name:        "list_jobs",
+		Description: "List all registered jobs (including draft-only jobs) with their status, triggers, and state.",
+		Parameters: map[string]any{
+			"type":       "object",
+			"properties": map[string]any{},
+		},
+	}, func(_ context.Context, _ map[string]any) (map[string]any, error) {
+		return toolListJobs(eng)
+	})
+
+	// 2. read_job
+	reg.Register(llm.ToolDef{
+		Name:        "read_job",
+		Description: "Read a job's metadata, draft metadata, production/draft Python scripts, last_run.log, and recent run history.",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"job_id": map[string]any{"type": "string", "description": "Job ID"},
+			},
+			"required": []string{"job_id"},
+		},
+	}, func(ctx context.Context, args map[string]any) (map[string]any, error) {
+		jobID := stringArg(args, "job_id")
+		return toolReadJob(ctx, eng, jobID)
+	})
+
+	// 3. list_available_secrets (KEY NAMES ONLY; values are NEVER returned)
+	reg.Register(llm.ToolDef{
+		Name:        "list_available_secrets",
+		Description: "List available secret key names in job_secrets.env that can be referenced in meta.json env_keys. Secret values are never exposed.",
+		Parameters: map[string]any{
+			"type":       "object",
+			"properties": map[string]any{},
+		},
+	}, func(_ context.Context, _ map[string]any) (map[string]any, error) {
+		keys, err := config.ListJobSecretKeys(eng.Config().Paths.JobSecretsFile)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"keys": keys}, nil
+	})
+
+	// 4. save_draft
+	reg.Register(llm.ToolDef{
+		Name:        "save_draft",
+		Description: "Save script.draft.py and/or meta.draft.json for a new or existing job (does not activate until approved).",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"job_id": map[string]any{"type": "string", "description": "Job ID (safe directory name)"},
+				"meta":   map[string]any{"type": "object", "description": "Optional meta.draft.json object"},
+				"script": map[string]any{"type": "string", "description": "Optional PEP 723 Python script for script.draft.py"},
+			},
+			"required": []string{"job_id"},
+		},
+	}, func(_ context.Context, args map[string]any) (map[string]any, error) {
+		return toolSaveDraft(eng, args)
+	})
+
+	// 5. dry_run
+	reg.Register(llm.ToolDef{
+		Name:        "dry_run",
+		Description: "Execute a job's draft (or production) script in dry_run mode with isolated DB copy and whitelisted environment.",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"job_id":        map[string]any{"type": "string", "description": "Job ID"},
+				"use_draft":     map[string]any{"type": "boolean", "description": "Whether to run script.draft.py/meta.draft.json (default true if draft exists)"},
+				"args":          map[string]any{"type": "object", "description": "Optional args override"},
+				"event_name":    map[string]any{"type": "string", "description": "Optional simulated event name"},
+				"event_payload": map[string]any{"type": "object", "description": "Optional simulated event payload"},
+			},
+			"required": []string{"job_id"},
+		},
+	}, func(ctx context.Context, args map[string]any) (map[string]any, error) {
+		return toolDryRun(ctx, eng, args)
+	})
+
+	// 6. request_approval
+	reg.Register(llm.ToolDef{
+		Name:        "request_approval",
+		Description: "Create an approval request for a job's saved draft and send Approve/Reject buttons to the user.",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"job_id":  map[string]any{"type": "string", "description": "Job ID with saved draft files"},
+				"summary": map[string]any{"type": "string", "description": "Human-readable summary of what will be created or changed"},
+			},
+			"required": []string{"job_id", "summary"},
+		},
+	}, func(ctx context.Context, args map[string]any) (map[string]any, error) {
+		jobID := stringArg(args, "job_id")
+		summary := stringArg(args, "summary")
+		if summary == "" {
+			return nil, errors.New("summary must not be empty")
+		}
+		approval, err := eng.RequestApproval(ctx, jobID, summary, "{}")
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"request_id": approval.RequestID,
+			"job_id":     approval.JobID,
+			"status":     approval.Status,
+		}, nil
+	})
+
+	// 7. save_memory
+	reg.Register(llm.ToolDef{
+		Name:        "save_memory",
+		Description: "Save a long-term memory (preference or fact) to core.db.",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"category":  map[string]any{"type": "string", "description": "'preference' or 'fact'"},
+				"content":   map[string]any{"type": "string", "description": "Memory content"},
+				"ttl_hours": map[string]any{"type": "integer", "description": "Optional expiration in hours (0 or omitted = permanent)"},
+			},
+			"required": []string{"content"},
+		},
+	}, func(ctx context.Context, args map[string]any) (map[string]any, error) {
+		if eng.DB() == nil {
+			return nil, errors.New("core db is not configured")
+		}
+		category := strings.TrimSpace(stringArg(args, "category"))
+		if category == "" {
+			category = "fact"
+		}
+		if category != "preference" && category != "fact" && category != "job_note" {
+			return nil, fmt.Errorf("invalid memory category %q (must be preference or fact)", category)
+		}
+		content := strings.TrimSpace(stringArg(args, "content"))
+		if content == "" {
+			return nil, errors.New("content must not be empty")
+		}
+		var expiresAt *time.Time
+		if ttl := intArg(args, "ttl_hours"); ttl > 0 {
+			exp := eng.now().UTC().Add(time.Duration(ttl) * time.Hour)
+			expiresAt = &exp
+		}
+		id, err := eng.DB().InsertMemory(ctx, db.Memory{
+			Category:  category,
+			Content:   content,
+			ExpiresAt: expiresAt,
+			CreatedAt: eng.now().UTC(),
+		})
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"id":       id,
+			"category": category,
+			"content":  content,
+		}, nil
+	})
+
+	// 8. delete_memory
+	reg.Register(llm.ToolDef{
+		Name:        "delete_memory",
+		Description: "Delete an existing memory entry by its numeric ID.",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"id": map[string]any{"type": "integer", "description": "Memory ID to delete"},
+			},
+			"required": []string{"id"},
+		},
+	}, func(ctx context.Context, args map[string]any) (map[string]any, error) {
+		if eng.DB() == nil {
+			return nil, errors.New("core db is not configured")
+		}
+		id := int64(intArg(args, "id"))
+		if id <= 0 {
+			return nil, errors.New("id must be a positive integer")
+		}
+		if err := eng.DB().DeleteMemory(ctx, id); err != nil {
+			return nil, err
+		}
+		return map[string]any{"deleted": true, "id": id}, nil
+	})
+
+	// 9. fetch_url
+	reg.Register(llm.ToolDef{
+		Name:        "fetch_url",
+		Description: "Fetch a web page (read-only HTTP GET), strip HTML tags to plain text, and return truncated text for reading/research.",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"url": map[string]any{"type": "string", "description": "HTTP or HTTPS URL to fetch"},
+			},
+			"required": []string{"url"},
+		},
+	}, func(ctx context.Context, args map[string]any) (map[string]any, error) {
+		rawURL := stringArg(args, "url")
+		res, err := FetchURL(ctx, httpClient, rawURL, fetchMaxChars)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"url":         res.URL,
+			"status_code": res.StatusCode,
+			"content":     res.Content,
+			"truncated":   res.Truncated,
+		}, nil
+	})
+
+	return reg
+}
+
+func toolListJobs(eng *Engine) (map[string]any, error) {
+	jobsDir := eng.Config().Paths.JobsDir
+	entries, err := os.ReadDir(jobsDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return map[string]any{"jobs": []any{}}, nil
+		}
+		return nil, err
+	}
+
+	items := make([]map[string]any, 0, len(entries))
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		dir := filepath.Join(jobsDir, e.Name())
+		hasProd := fileExists(filepath.Join(dir, "meta.json"))
+		hasDraft := fileExists(filepath.Join(dir, "meta.draft.json")) || fileExists(filepath.Join(dir, "script.draft.py"))
+		if !hasProd && !hasDraft {
+			continue
+		}
+		var meta JobMeta
+		if hasProd {
+			if m, err := LoadJobMeta(filepath.Join(dir, "meta.json")); err == nil {
+				meta = m
+			}
+		} else if fileExists(filepath.Join(dir, "meta.draft.json")) {
+			if m, err := LoadJobMeta(filepath.Join(dir, "meta.draft.json")); err == nil {
+				meta = m
+				meta.Status = JobStatusDraft
+			}
+		} else {
+			meta = JobMeta{ID: e.Name(), Status: JobStatusDraft}
+		}
+		items = append(items, map[string]any{
+			"id":          meta.ID,
+			"name":        meta.Name,
+			"description": meta.Description,
+			"status":      meta.Status,
+			"triggers":    meta.Triggers,
+			"use_db":      meta.UseDB,
+			"env_keys":    meta.EnvKeys,
+			"state":       meta.State,
+			"has_draft":   hasDraft,
+		})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		return fmt.Sprint(items[i]["id"]) < fmt.Sprint(items[j]["id"])
+	})
+	return map[string]any{"jobs": items}, nil
+}
+
+func toolReadJob(ctx context.Context, eng *Engine, jobID string) (map[string]any, error) {
+	dir, err := eng.Jobs().JobDir(jobID)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := os.Stat(dir); err != nil {
+		return nil, fmt.Errorf("%w: %s", ErrJobNotFound, jobID)
+	}
+
+	out := map[string]any{"job_id": jobID}
+	if m, err := LoadJobMeta(filepath.Join(dir, "meta.json")); err == nil {
+		out["meta"] = m
+	}
+	if m, err := LoadJobMeta(filepath.Join(dir, "meta.draft.json")); err == nil {
+		out["draft_meta"] = m
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, "script.py")); err == nil {
+		out["script"] = string(b)
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, "script.draft.py")); err == nil {
+		out["draft_script"] = string(b)
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, "last_run.log")); err == nil {
+		out["last_run_log"] = truncateRunes(string(b), 4000)
+	}
+	if eng.DB() != nil {
+		if runs, err := eng.DB().ListJobRuns(ctx, jobID, 5); err == nil {
+			out["recent_runs"] = runs
+		}
+	}
+	return redactToolOutput(eng, out), nil
+}
+
+func toolSaveDraft(eng *Engine, args map[string]any) (map[string]any, error) {
+	jobID := stringArg(args, "job_id")
+	if err := ValidateJobID(jobID); err != nil {
+		return nil, err
+	}
+	var metaPtr *JobMeta
+	if rawMeta, ok := args["meta"]; ok && rawMeta != nil {
+		b, err := json.Marshal(rawMeta)
+		if err != nil {
+			return nil, fmt.Errorf("marshal meta arg: %w", err)
+		}
+		var m JobMeta
+		if err := json.Unmarshal(b, &m); err != nil {
+			return nil, fmt.Errorf("parse meta arg: %w", err)
+		}
+		m.ID = jobID
+		metaPtr = &m
+	}
+	var scriptPtr *string
+	if rawScript, ok := args["script"]; ok && rawScript != nil {
+		s, ok := rawScript.(string)
+		if !ok {
+			return nil, errors.New("script must be a string")
+		}
+		scriptPtr = &s
+	}
+	if err := eng.Jobs().SaveDraft(jobID, metaPtr, scriptPtr); err != nil {
+		return nil, err
+	}
+	return map[string]any{"ok": true, "job_id": jobID}, nil
+}
+
+func toolDryRun(ctx context.Context, eng *Engine, args map[string]any) (map[string]any, error) {
+	jobID := stringArg(args, "job_id")
+	dir, err := eng.Jobs().JobDir(jobID)
+	if err != nil {
+		return nil, err
+	}
+
+	useDraft := fileExists(filepath.Join(dir, "script.draft.py"))
+	if rawUseDraft, ok := args["use_draft"]; ok {
+		if b, ok := rawUseDraft.(bool); ok {
+			useDraft = b
+		}
+	}
+
+	var argsOverride map[string]any
+	if rawArgs, ok := args["args"]; ok && rawArgs != nil {
+		if m, ok := rawArgs.(map[string]any); ok {
+			argsOverride = m
+		}
+	}
+
+	res, runErr := eng.DryRunJob(ctx, jobID, RunScriptInput{
+		Trigger:      "manual",
+		EventName:    stringArg(args, "event_name"),
+		EventPayload: args["event_payload"],
+		DryRun:       true,
+		UseDraft:     useDraft,
+		ArgsOverride: argsOverride,
+	})
+
+	out := map[string]any{
+		"exit_code":   res.ExitCode,
+		"timed_out":   res.TimedOut,
+		"duration_ms": res.Duration.Milliseconds(),
+		"stdout":      truncateRunes(res.Stdout, 4000),
+		"stderr":      truncateRunes(res.Stderr, 4000),
+		"output":      res.Output,
+	}
+	if runErr != nil {
+		out["error"] = runErr.Error()
+	}
+	return redactToolOutput(eng, out), nil
+}
+
+const redactedPlaceholder = "[REDACTED]"
+
+// redactToolOutput replaces any secret values from job_secrets.env found anywhere
+// in a tool output map (including nested structs such as ScriptOutput or JobRun)
+// with "[REDACTED]" before returning data to the LLM.
+func redactToolOutput(eng *Engine, out map[string]any) map[string]any {
+	if eng == nil || out == nil {
+		return out
+	}
+	secretVals := loadSecretValuesForRedaction(eng.Config().Paths.JobSecretsFile)
+	if len(secretVals) == 0 {
+		return out
+	}
+	raw, err := json.Marshal(out)
+	if err != nil {
+		return out
+	}
+	var generic any
+	if err := json.Unmarshal(raw, &generic); err != nil {
+		return out
+	}
+	redacted, ok := redactValue(generic, secretVals).(map[string]any)
+	if !ok {
+		return out
+	}
+	return redacted
+}
+
+func loadSecretValuesForRedaction(path string) []string {
+	if strings.TrimSpace(path) == "" {
+		return nil
+	}
+	secrets, err := config.LoadJobSecrets(path)
+	if err != nil || len(secrets) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(secrets))
+	vals := make([]string, 0, len(secrets))
+	for _, v := range secrets {
+		if v == "" {
+			continue
+		}
+		if _, dup := seen[v]; dup {
+			continue
+		}
+		seen[v] = struct{}{}
+		vals = append(vals, v)
+	}
+	// Replace longer secrets first so shorter substrings do not partially mask longer ones.
+	sort.Slice(vals, func(i, j int) bool {
+		if len(vals[i]) != len(vals[j]) {
+			return len(vals[i]) > len(vals[j])
+		}
+		return vals[i] < vals[j]
+	})
+	return vals
+}
+
+func redactValue(v any, secrets []string) any {
+	switch tv := v.(type) {
+	case string:
+		s := tv
+		for _, sec := range secrets {
+			if strings.Contains(s, sec) {
+				s = strings.ReplaceAll(s, sec, redactedPlaceholder)
+			}
+		}
+		return s
+	case []any:
+		for i, item := range tv {
+			tv[i] = redactValue(item, secrets)
+		}
+		return tv
+	case map[string]any:
+		for k, val := range tv {
+			tv[k] = redactValue(val, secrets)
+		}
+		return tv
+	default:
+		return v
+	}
+}
+
+func stringArg(args map[string]any, key string) string {
+	if v, ok := args[key]; ok {
+		if s, ok := v.(string); ok {
+			return s
+		}
+	}
+	return ""
+}
+
+func intArg(args map[string]any, key string) int {
+	v, ok := args[key]
+	if !ok || v == nil {
+		return 0
+	}
+	switch n := v.(type) {
+	case float64:
+		return int(n)
+	case int:
+		return n
+	case int64:
+		return int(n)
+	case json.Number:
+		i, _ := n.Int64()
+		return int(i)
+	default:
+		return 0
+	}
+}
+
+func truncateRunes(s string, maxChars int) string {
+	r := []rune(s)
+	if len(r) <= maxChars {
+		return s
+	}
+	return string(r[:maxChars]) + "...(truncated)"
+}

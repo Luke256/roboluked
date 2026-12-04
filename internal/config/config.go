@@ -57,8 +57,10 @@ type QuietHoursConfig struct {
 }
 
 type DiscordConfig struct {
-	Enabled  bool              `yaml:"enabled"`
-	Channels map[string]string `yaml:"channels"`
+	Enabled           bool              `yaml:"enabled"`
+	Channels          map[string]string `yaml:"channels"`
+	AllowedUserIDs    []string          `yaml:"allowed_user_ids"`
+	AllowedChannelIDs []string          `yaml:"allowed_channel_ids"`
 }
 
 type WebhookConfig struct {
@@ -94,8 +96,8 @@ func Default() *Config {
 			JobSecretsFile: "./data/job_secrets.env",
 		},
 		LLM: LLMConfig{
-			Provider:          "openai_compatible",
-			Model:             "gpt-4o-mini",
+			Provider:          "gemini",
+			Model:             "gemini-2.5-flash",
 			DailyCallLimit:    100,
 			AgentMaxStepsAuto: 5,
 		},

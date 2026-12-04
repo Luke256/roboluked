@@ -1,0 +1,43 @@
+# syntax=docker/dockerfile:1
+
+FROM --platform=$BUILDPLATFORM golang:1-bookworm AS builder
+
+ARG TARGETOS=linux
+ARG TARGETARCH
+
+WORKDIR /src
+
+# Allow Go to fetch the exact toolchain version declared in go.mod if newer than the base image.
+ENV GOTOOLCHAIN=auto
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY cmd/ ./cmd/
+COPY internal/ ./internal/
+
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
+    go build -trimpath -ldflags="-s -w" -o /out/roboluked ./cmd/roboluked
+
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    tzdata \
+    python3 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
+
+WORKDIR /app
+RUN mkdir -p /app/data /app/jobs /app/uv-cache
+
+COPY --from=builder /out/roboluked /app/roboluked
+
+ENV TZ=Asia/Tokyo \
+    UV_CACHE_DIR=/app/uv-cache
+
+EXPOSE 8080
+
+ENTRYPOINT ["/app/roboluked"]
+CMD ["-config", "/app/data/config.yaml"]

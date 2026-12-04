@@ -41,6 +41,8 @@ dispatcher:
 
 discord:
   enabled: true
+  allowed_user_ids: ["user-1", "user-2"]
+  allowed_channel_ids: ["111111"]
   channels:
     default: "111111"
     urgent: "222222"
@@ -80,6 +82,12 @@ runner:
 	}
 	if cfg.Discord.Channels["urgent"] != "222222" {
 		t.Errorf("Discord.Channels = %v", cfg.Discord.Channels)
+	}
+	if !reflect.DeepEqual(cfg.Discord.AllowedUserIDs, []string{"user-1", "user-2"}) {
+		t.Errorf("Discord.AllowedUserIDs = %v", cfg.Discord.AllowedUserIDs)
+	}
+	if !reflect.DeepEqual(cfg.Discord.AllowedChannelIDs, []string{"111111"}) {
+		t.Errorf("Discord.AllowedChannelIDs = %v", cfg.Discord.AllowedChannelIDs)
 	}
 	if cfg.Runner.MaxOutputBytes != 524288 || cfg.Runner.MaxEventDepth != 5 {
 		t.Errorf("Runner = %+v", cfg.Runner)

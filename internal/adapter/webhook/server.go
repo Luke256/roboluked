@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -59,13 +60,27 @@ func (s *Server) Handler() http.Handler {
 	return mux
 }
 
-// ListenAndServe starts serving HTTP traffic until Shutdown is called.
-func (s *Server) ListenAndServe() error {
-	err := s.httpSrv.ListenAndServe()
+// Listen binds the configured TCP address synchronously so startup can fail fast on port conflicts.
+func (s *Server) Listen() (net.Listener, error) {
+	return net.Listen("tcp", s.addr)
+}
+
+// Serve accepts connections on ln until Shutdown is called.
+func (s *Server) Serve(ln net.Listener) error {
+	err := s.httpSrv.Serve(ln)
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}
 	return err
+}
+
+// ListenAndServe binds and serves HTTP traffic until Shutdown is called.
+func (s *Server) ListenAndServe() error {
+	ln, err := s.Listen()
+	if err != nil {
+		return err
+	}
+	return s.Serve(ln)
 }
 
 // Shutdown gracefully stops the HTTP server.

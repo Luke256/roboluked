@@ -1,0 +1,12 @@
+.git
+.env
+data/
+jobs/
+uv-cache/
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.test
+roboluked
+roboluked.exe

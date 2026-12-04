@@ -1,0 +1,26 @@
+{
+  "id": "hello_ping",
+  "name": "疎通確認サンプル",
+  "description": "PEP 723 と stdin/stdout JSON プロトコルを確認するための最小サンプルジョブ",
+  "status": "active",
+  "triggers": [
+    {
+      "type": "schedule",
+      "expr": "@every 1h"
+    }
+  ],
+  "args": {
+    "greeting": "こんにちは"
+  },
+  "use_db": false,
+  "env_keys": [],
+  "timeout_seconds": 30,
+  "max_consecutive_failures": 3,
+  "state": {
+    "consecutive_failures": 0,
+    "next_run_at": null,
+    "last_run_at": null
+  },
+  "created_at": "2026-12-04T00:00:00+09:00",
+  "updated_at": "2026-12-04T00:00:00+09:00"
+}

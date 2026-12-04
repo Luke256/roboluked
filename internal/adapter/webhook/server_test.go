@@ -180,3 +180,14 @@ func TestNewServerRejectsEmptyToken(t *testing.T) {
 		}
 	}
 }
+
+func TestServerListenReturnsErrorOnInvalidAddr(t *testing.T) {
+	srv, err := NewServer("127.0.0.1:999999", "tok", nil)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if ln, err := srv.Listen(); err == nil {
+		_ = ln.Close()
+		t.Fatal("expected Listen error for invalid port, got nil")
+	}
+}

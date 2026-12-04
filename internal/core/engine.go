@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -85,6 +86,9 @@ type Engine struct {
 	runner         ScriptRunnerFunc
 	busyRetryDelay time.Duration
 
+	agentMu sync.RWMutex
+	agent   *Agent
+
 	lifecycleMu sync.Mutex
 	runCtx      context.Context
 	runCancel   context.CancelFunc
@@ -154,6 +158,20 @@ func (e *Engine) DB() *db.DB              { return e.db }
 func (e *Engine) Jobs() *JobManager       { return e.jobs }
 func (e *Engine) Scheduler() *Scheduler   { return e.scheduler }
 func (e *Engine) Dispatcher() *Dispatcher { return e.dispatcher }
+
+// SetAgent attaches the unified Agent used for chat, mode="agent", and mode="llm_wrap".
+func (e *Engine) SetAgent(a *Agent) {
+	e.agentMu.Lock()
+	e.agent = a
+	e.agentMu.Unlock()
+}
+
+// Agent returns the configured unified Agent (or nil if not attached).
+func (e *Engine) Agent() *Agent {
+	e.agentMu.RLock()
+	defer e.agentMu.RUnlock()
+	return e.agent
+}
 
 // RegisterSink attaches a FrontendSink to receive notifications and approval prompts.
 func (e *Engine) RegisterSink(sink FrontendSink) {
@@ -390,6 +408,30 @@ func (e *Engine) RunJobNow(ctx context.Context, jobID string) (RunScriptResult, 
 	return e.ExecuteJob(ctx, jobID, RunScriptInput{Trigger: "manual"})
 }
 
+// DryRunJob executes a job in dry_run mode without mutating state or job_runs.
+// When input.UseDraft is true and meta.draft.json exists, draft metadata is loaded
+// so newly created draft jobs can be dry-run before approval.
+func (e *Engine) DryRunJob(ctx context.Context, jobID string, input RunScriptInput) (RunScriptResult, error) {
+	input.DryRun = true
+	dir, err := e.jobs.JobDir(jobID)
+	if err != nil {
+		return RunScriptResult{}, err
+	}
+	var job JobMeta
+	if input.UseDraft && fileExists(filepath.Join(dir, "meta.draft.json")) {
+		job, err = LoadJobMeta(filepath.Join(dir, "meta.draft.json"))
+		if err != nil {
+			return RunScriptResult{}, err
+		}
+	} else {
+		job, err = e.jobs.GetJob(jobID)
+		if err != nil {
+			return RunScriptResult{}, err
+		}
+	}
+	return e.runner(ctx, e.cfg, job, input)
+}
+
 // EmitEvent dispatches an event through debounce and max_event_depth guards, then
 // asynchronously executes all active jobs subscribed to eventName.
 // Both Webhook (/events/:name) and job emit_events use this single path.
@@ -615,34 +657,74 @@ func (e *Engine) handleJobSuccess(ctx context.Context, job JobMeta, triggerType 
 		e.scheduler.SyncJob(updated)
 	}
 
-	// 4. Dispatch notification and record job_runs.
+	// 4. Resolve notification content according to mode ("direct", "llm_wrap", "agent"),
+	// then dispatch notification and record job_runs.
+	// LLM calls run outside casualDispatchMu so slow model/tool execution never blocks other jobs.
+	mode := strings.TrimSpace(strings.ToLower(out.Mode))
+	if mode == "" {
+		mode = "direct"
+	}
+
+	shouldNotify := out.Notify
+	var msgText string
+
+	switch mode {
+	case "agent":
+		if agent := e.Agent(); agent != nil {
+			reply, aErr := agent.RunAutoJob(ctx, job, out)
+			if aErr != nil {
+				log.Printf("engine: autonomous agent for %q failed: %v", job.ID, aErr)
+				shouldNotify = false
+			} else if reply.Action == ReplyActionReply && strings.TrimSpace(reply.Text) != "" {
+				shouldNotify = true
+				msgText = reply.Text
+			} else {
+				shouldNotify = false
+			}
+		} else if shouldNotify {
+			msgText = fallbackOutputMessage(out)
+		}
+
+	case "llm_wrap":
+		if shouldNotify {
+			if agent := e.Agent(); agent != nil {
+				wrapped, wErr := agent.WrapJobData(ctx, job, out)
+				if wErr != nil {
+					log.Printf("engine: llm_wrap for %q failed (falling back): %v", job.ID, wErr)
+					msgText = fallbackOutputMessage(out)
+				} else {
+					msgText = wrapped
+				}
+			} else {
+				msgText = fallbackOutputMessage(out)
+			}
+		}
+
+	default: // "direct"
+		if shouldNotify {
+			msgText = fallbackOutputMessage(out)
+		}
+	}
+
 	// Only casual notifications acquire casualDispatchMu (to serialize cooldown/daily-limit
 	// checks with job_runs inserts); urgent notifications deliver immediately without waiting.
 	notified := false
 	var priorityPtr *string
 	var priority string
-	var msgText string
-	if out.Notify {
+	if shouldNotify {
 		priority = strings.TrimSpace(strings.ToLower(out.Priority))
 		if priority == "" {
 			priority = PriorityCasual
 		}
 		priorityPtr = &priority
-
-		msgText = out.Message
-		if msgText == "" && out.Data != nil {
-			if raw, err := json.Marshal(out.Data); err == nil {
-				msgText = string(raw)
-			}
-		}
 	}
 
-	isCasualNotify := out.Notify && priority != PriorityUrgent
+	isCasualNotify := shouldNotify && priority != PriorityUrgent
 	if isCasualNotify {
 		e.casualDispatchMu.Lock()
 	}
 
-	if out.Notify {
+	if shouldNotify {
 		dRes, dErr := e.dispatcher.DispatchNotification(ctx, Notification{
 			JobID:    job.ID,
 			Channel:  out.Channel,
@@ -765,4 +847,19 @@ func summarizeRunError(runErr error, stderr string) string {
 		s = s[:300] + "..."
 	}
 	return fmt.Sprintf("%s: %s", runErr.Error(), s)
+}
+
+func fallbackOutputMessage(out *ScriptOutput) string {
+	if out == nil {
+		return ""
+	}
+	if strings.TrimSpace(out.Message) != "" {
+		return out.Message
+	}
+	if out.Data != nil {
+		if raw, err := json.Marshal(out.Data); err == nil {
+			return string(raw)
+		}
+	}
+	return ""
 }

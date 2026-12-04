@@ -1,0 +1,401 @@
+package core
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"roboluked/internal/config"
+	"roboluked/internal/db"
+	"roboluked/internal/llm"
+)
+
+const (
+	ReplyActionReply  = "reply"
+	ReplyActionReact  = "react"
+	ReplyActionSilent = "silent"
+
+	defaultChatMaxSteps = 10
+)
+
+// ErrAgentMaxStepsExceeded is returned when an Agent tool loop hits its configured step cap
+// and still attempts to invoke tools instead of returning a final answer.
+var ErrAgentMaxStepsExceeded = errors.New("agent exceeded maximum tool-calling steps")
+
+// Reply is the structured response action produced by the unified Agent (SPEC.md Section 8).
+type Reply struct {
+	Action   string `json:"action"`             // "reply", "react", "silent"
+	Text     string `json:"text,omitempty"`     // when Action == "reply"
+	Reaction string `json:"reaction,omitempty"` // when Action == "react" (e.g. "👍")
+}
+
+// AgentOption customizes Agent construction.
+type AgentOption func(*Agent)
+
+// WithAgentHTTPClient overrides the HTTP client used by the fetch_url tool.
+func WithAgentHTTPClient(hc *http.Client) AgentOption {
+	return func(a *Agent) {
+		a.httpClient = hc
+	}
+}
+
+// WithFetchMaxChars overrides the character truncation cap of fetch_url.
+func WithFetchMaxChars(n int) AgentOption {
+	return func(a *Agent) {
+		if n > 0 {
+			a.fetchMaxChars = n
+		}
+	}
+}
+
+// WithChatMaxSteps overrides the tool-calling loop cap for interactive chat.
+func WithChatMaxSteps(n int) AgentOption {
+	return func(a *Agent) {
+		if n > 0 {
+			a.chatMaxSteps = n
+		}
+	}
+}
+
+// Agent is the single unified LLM entity used for interactive chat, autonomous job runs
+// (mode: "agent"), and companion-tone wrapping (mode: "llm_wrap").
+type Agent struct {
+	cfg           *config.Config
+	db            *db.DB
+	client        llm.Client
+	tools         *ToolRegistry
+	loc           *time.Location
+	now           func() time.Time
+	httpClient    *http.Client
+	fetchMaxChars int
+	chatMaxSteps  int
+}
+
+// NewAgent constructs a unified Agent wired to engine, llmClient, and the standard ToolRegistry.
+func NewAgent(eng *Engine, client llm.Client, opts ...AgentOption) (*Agent, error) {
+	if eng == nil {
+		return nil, errors.New("engine must not be nil")
+	}
+	if client == nil {
+		return nil, errors.New("llm client must not be nil")
+	}
+	a := &Agent{
+		cfg:           eng.Config(),
+		db:            eng.DB(),
+		client:        client,
+		loc:           eng.loc,
+		now:           eng.now,
+		fetchMaxChars: DefaultFetchMaxChars,
+		chatMaxSteps:  defaultChatMaxSteps,
+	}
+	for _, opt := range opts {
+		opt(a)
+	}
+	a.tools = NewStandardToolRegistry(eng, a.httpClient, a.fetchMaxChars)
+	return a, nil
+}
+
+// Tools returns the Agent's ToolRegistry.
+func (a *Agent) Tools() *ToolRegistry {
+	return a.tools
+}
+
+// RunChat executes the unified Agent for an interactive user message.
+// excludeMessageID optionally omits a just-inserted message ID from history lookup so it is not duplicated.
+func (a *Agent) RunChat(ctx context.Context, userMessage string, excludeMessageID int64) (Reply, error) {
+	sysPrompt, err := a.buildSystemPrompt(ctx, "chat", excludeMessageID)
+	if err != nil {
+		return Reply{}, err
+	}
+	msgs := []llm.Message{
+		{Role: llm.RoleUser, Text: userMessage},
+	}
+	return a.runToolLoop(ctx, sysPrompt, msgs, a.chatMaxSteps)
+}
+
+// RunAutoJob executes the unified Agent autonomously for a job with mode: "agent",
+// strictly bounding tool-calling rounds by config llm.agent_max_steps_auto.
+func (a *Agent) RunAutoJob(ctx context.Context, job JobMeta, out *ScriptOutput) (Reply, error) {
+	sysPrompt, err := a.buildSystemPrompt(ctx, "auto_job", 0)
+	if err != nil {
+		return Reply{}, err
+	}
+
+	var dataJSON string
+	if out != nil && out.Data != nil {
+		if b, err := json.Marshal(out.Data); err == nil {
+			dataJSON = string(b)
+		}
+	}
+	var prompt strings.Builder
+	fmt.Fprintf(&prompt, "ジョブ「%s」(%s)が自律エージェントモード(mode: agent)で起動しました。\n", jobDisplayName(job), job.ID)
+	if job.Description != "" {
+		fmt.Fprintf(&prompt, "ジョブ概要: %s\n", job.Description)
+	}
+	if out != nil && out.Message != "" {
+		fmt.Fprintf(&prompt, "ジョブメッセージ: %s\n", out.Message)
+	}
+	if dataJSON != "" {
+		fmt.Fprintf(&prompt, "ジョブデータ(JSON): %s\n", dataJSON)
+	}
+	prompt.WriteString("必要であればツール（fetch_url 等）で深掘りし、ユーザーに知らせるべきなら action=\"reply\"、不要なら action=\"silent\" の JSON で応答してください。")
+
+	maxSteps := a.cfg.LLM.AgentMaxStepsAuto
+	if maxSteps <= 0 {
+		maxSteps = 5
+	}
+	msgs := []llm.Message{
+		{Role: llm.RoleUser, Text: prompt.String()},
+	}
+	return a.runToolLoop(ctx, sysPrompt, msgs, maxSteps)
+}
+
+// WrapJobData formats structured job output into a natural companion-style message (mode: "llm_wrap")
+// using a single tool-free LLM call.
+func (a *Agent) WrapJobData(ctx context.Context, job JobMeta, out *ScriptOutput) (string, error) {
+	sysPrompt, err := a.buildSystemPrompt(ctx, "llm_wrap", 0)
+	if err != nil {
+		return "", err
+	}
+
+	var dataJSON string
+	if out != nil && out.Data != nil {
+		if b, err := json.Marshal(out.Data); err == nil {
+			dataJSON = string(b)
+		}
+	}
+	var prompt strings.Builder
+	fmt.Fprintf(&prompt, "ジョブ「%s」(%s)の結果を、親しみやすい相棒口調の簡潔な一言に整形してください（JSONではなく通常の本文のみ出力）。\n", jobDisplayName(job), job.ID)
+	if out != nil && out.Message != "" {
+		fmt.Fprintf(&prompt, "元メッセージ: %s\n", out.Message)
+	}
+	if dataJSON != "" {
+		fmt.Fprintf(&prompt, "データ(JSON): %s\n", dataJSON)
+	}
+
+	resp, err := a.client.Generate(ctx, llm.GenerateRequest{
+		SystemPrompt: sysPrompt,
+		Messages:     []llm.Message{{Role: llm.RoleUser, Text: prompt.String()}},
+		Tools:        nil,
+	})
+	if err != nil {
+		return "", err
+	}
+	text := strings.TrimSpace(resp.Text)
+	if text == "" {
+		return "", errors.New("llm_wrap returned empty response")
+	}
+	// If the model still wrapped its answer in Reply JSON, unwrap Text cleanly.
+	if strings.HasPrefix(text, "{") {
+		if parsed, ok := tryParseReplyJSON(text); ok && parsed.Text != "" {
+			return parsed.Text, nil
+		}
+	}
+	return text, nil
+}
+
+func (a *Agent) runToolLoop(ctx context.Context, sysPrompt string, messages []llm.Message, maxToolSteps int) (Reply, error) {
+	toolDefs := a.tools.Definitions()
+	executedTools := 0
+
+	for executedTools < maxToolSteps {
+		resp, err := a.client.Generate(ctx, llm.GenerateRequest{
+			SystemPrompt: sysPrompt,
+			Messages:     messages,
+			Tools:        toolDefs,
+		})
+		if err != nil {
+			return Reply{}, err
+		}
+
+		if len(resp.ToolCalls) == 0 {
+			return parseReply(resp.Text), nil
+		}
+
+		// Record assistant's tool call turn, preserving provider-native parts (e.g., thoughtSignature).
+		messages = append(messages, llm.Message{
+			Role:          llm.RoleModel,
+			Text:          resp.Text,
+			ToolCalls:     resp.ToolCalls,
+			ProviderParts: resp.ProviderParts,
+		})
+
+		// Execute tool calls individually up to maxToolSteps; excess calls in the same turn
+		// are rejected without execution while preserving 1:1 functionResponse pairing.
+		results := make([]llm.ToolResult, 0, len(resp.ToolCalls))
+		for _, tc := range resp.ToolCalls {
+			if executedTools >= maxToolSteps {
+				results = append(results, llm.ToolResult{
+					CallID:  tc.ID,
+					Name:    tc.Name,
+					Content: map[string]any{"error": "tool call limit reached"},
+				})
+				continue
+			}
+			executedTools++
+			out, execErr := a.tools.Execute(ctx, tc.Name, tc.Args)
+			if execErr != nil {
+				out = map[string]any{"error": execErr.Error()}
+			}
+			results = append(results, llm.ToolResult{
+				CallID:  tc.ID,
+				Name:    tc.Name,
+				Content: out,
+			})
+		}
+		messages = append(messages, llm.Message{
+			Role:        llm.RoleTool,
+			ToolResults: results,
+		})
+	}
+
+	// Maximum tool calls exhausted: make one final tool-less call to synthesize an answer.
+	finalMsgs := append(messages, llm.Message{
+		Role: llm.RoleUser,
+		Text: "ツール呼び出しの上限に達しました。追加のツールは呼ばず、これまでの情報だけで最終応答 JSON を返してください。",
+	})
+	finalResp, err := a.client.Generate(ctx, llm.GenerateRequest{
+		SystemPrompt: sysPrompt,
+		Messages:     finalMsgs,
+		Tools:        nil,
+	})
+	if err != nil {
+		return Reply{}, err
+	}
+	if len(finalResp.ToolCalls) > 0 || strings.TrimSpace(finalResp.Text) == "" {
+		return Reply{}, fmt.Errorf("%w (max %d tool calls)", ErrAgentMaxStepsExceeded, maxToolSteps)
+	}
+	return parseReply(finalResp.Text), nil
+}
+
+func (a *Agent) buildSystemPrompt(ctx context.Context, mode string, excludeMessageID int64) (string, error) {
+	now := a.now()
+	var b strings.Builder
+
+	fmt.Fprintf(&b, "あなたは個人用の自律型常駐アシスタント（相棒）です。現在時刻: %s (%s)\n",
+		now.In(a.loc).Format(time.RFC3339), a.cfg.Timezone)
+	b.WriteString("丁寧すぎず親しみやすい日本語の相棒口調で簡潔に応答してください。\n")
+
+	if mode != "llm_wrap" {
+		b.WriteString("\n## 応答フォーマット\n")
+		b.WriteString("ツール呼び出しが不要になった最終応答は、必ず以下のいずれかの JSON オブジェクトのみを返してください:\n")
+		b.WriteString("- 返信する場合: {\"action\":\"reply\",\"text\":\"メッセージ本文\"}\n")
+		b.WriteString("- リアクションだけ返す場合: {\"action\":\"react\",\"reaction\":\"👍\"}\n")
+		b.WriteString("- 黙って終了する場合: {\"action\":\"silent\"}\n")
+		b.WriteString("ジョブの作成・変更時は必ず save_draft -> dry_run -> request_approval の手順を踏み、シークレットキー確認には list_available_secrets を使用してください。\n")
+	}
+
+	if a.db != nil {
+		// Active memories (long-term + non-expired job_notes).
+		mems, err := a.db.ListActiveMemories(ctx, now.UTC())
+		if err != nil {
+			return "", fmt.Errorf("load active memories: %w", err)
+		}
+		if len(mems) > 0 {
+			b.WriteString("\n## 記憶 (memories)\n")
+			for _, m := range mems {
+				fmt.Fprintf(&b, "- [id=%d category=%s] %s\n", m.ID, m.Category, m.Content)
+			}
+		}
+
+		// Recent unified timeline within bot.history_limit and bot.history_max_age_hours.
+		limit := a.cfg.Bot.HistoryLimit
+		if limit <= 0 {
+			limit = 30
+		}
+		queryLimit := limit
+		if excludeMessageID > 0 {
+			queryLimit++
+		}
+		var sincePtr *time.Time
+		if a.cfg.Bot.HistoryMaxAgeHours > 0 {
+			since := now.UTC().Add(-time.Duration(a.cfg.Bot.HistoryMaxAgeHours) * time.Hour)
+			sincePtr = &since
+		}
+		msgs, err := a.db.ListRecentMessages(ctx, db.DefaultSessionID, queryLimit, sincePtr)
+		if err != nil {
+			return "", fmt.Errorf("load recent messages: %w", err)
+		}
+		filtered := make([]db.Message, 0, len(msgs))
+		for _, m := range msgs {
+			if excludeMessageID > 0 && m.ID == excludeMessageID {
+				continue
+			}
+			filtered = append(filtered, m)
+		}
+		if len(filtered) > limit {
+			filtered = filtered[len(filtered)-limit:]
+		}
+		if len(filtered) > 0 {
+			b.WriteString("\n## 直近のタイムライン (messages)\n")
+			for _, m := range filtered {
+				ts := m.CreatedAt.In(a.loc).Format("01/02 15:04")
+				label := m.Role
+				if m.JobID != nil && *m.JobID != "" {
+					label = fmt.Sprintf("%s:%s", m.Role, *m.JobID)
+				}
+				fmt.Fprintf(&b, "- [%s %s] %s\n", ts, label, m.Content)
+			}
+		}
+	}
+
+	return b.String(), nil
+}
+
+func parseReply(raw string) Reply {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return Reply{Action: ReplyActionSilent}
+	}
+	if parsed, ok := tryParseReplyJSON(trimmed); ok {
+		return parsed
+	}
+	return Reply{
+		Action: ReplyActionReply,
+		Text:   trimmed,
+	}
+}
+
+func tryParseReplyJSON(s string) (Reply, bool) {
+	cleaned := strings.TrimSpace(s)
+	if strings.HasPrefix(cleaned, "```") {
+		cleaned = strings.TrimPrefix(cleaned, "```json")
+		cleaned = strings.TrimPrefix(cleaned, "```JSON")
+		cleaned = strings.TrimPrefix(cleaned, "```")
+		cleaned = strings.TrimSuffix(cleaned, "```")
+		cleaned = strings.TrimSpace(cleaned)
+	}
+	if !strings.HasPrefix(cleaned, "{") || !strings.HasSuffix(cleaned, "}") {
+		return Reply{}, false
+	}
+
+	var r Reply
+	if err := json.Unmarshal([]byte(cleaned), &r); err != nil {
+		return Reply{}, false
+	}
+	action := strings.ToLower(strings.TrimSpace(r.Action))
+	switch action {
+	case ReplyActionReply:
+		r.Action = ReplyActionReply
+		r.Text = strings.TrimSpace(r.Text)
+		if r.Text == "" {
+			return Reply{Action: ReplyActionSilent}, true
+		}
+		return r, true
+	case ReplyActionReact:
+		r.Action = ReplyActionReact
+		r.Reaction = strings.TrimSpace(r.Reaction)
+		if r.Reaction == "" {
+			r.Reaction = "👍"
+		}
+		return r, true
+	case ReplyActionSilent:
+		return Reply{Action: ReplyActionSilent}, true
+	default:
+		return Reply{}, false
+	}
+}

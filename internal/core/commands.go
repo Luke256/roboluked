@@ -1,0 +1,172 @@
+package core
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"roboluked/internal/db"
+)
+
+// IncomingMessage represents a chat message sent from a frontend (e.g., Discord or Web UI).
+type IncomingMessage struct {
+	Source    string // "discord", "web", etc.
+	Content   string
+	Addressed bool // true if explicitly mentioned or matched bot.names
+}
+
+// MatchesBotName reports whether content contains any configured bot name (case-insensitive).
+func MatchesBotName(content string, names []string) bool {
+	lower := strings.ToLower(content)
+	for _, name := range names {
+		n := strings.TrimSpace(name)
+		if n == "" {
+			continue
+		}
+		if strings.Contains(lower, strings.ToLower(n)) {
+			return true
+		}
+	}
+	return false
+}
+
+// HandleCommand processes built-in fixed commands directly in Core without invoking any LLM:
+//   - /jobs
+//   - /pause <id>
+//   - /resume <id>
+//   - /run <id>
+func (e *Engine) HandleCommand(ctx context.Context, text string) (bool, string, error) {
+	trimmed := strings.TrimSpace(text)
+	if !strings.HasPrefix(trimmed, "/") {
+		return false, "", nil
+	}
+	fields := strings.Fields(trimmed)
+	if len(fields) == 0 {
+		return false, "", nil
+	}
+
+	switch strings.ToLower(fields[0]) {
+	case "/jobs":
+		jobs, err := e.jobs.ListJobs()
+		if err != nil {
+			return true, "", err
+		}
+		if len(jobs) == 0 {
+			return true, "登録されているジョブはありません。", nil
+		}
+		var b strings.Builder
+		b.WriteString("登録ジョブ一覧:\n")
+		for _, j := range jobs {
+			fmt.Fprintf(&b, "- `%s` (%s) [%s]", j.ID, jobDisplayName(j), j.Status)
+			if j.State.ConsecutiveFailures > 0 {
+				fmt.Fprintf(&b, " failures=%d", j.State.ConsecutiveFailures)
+			}
+			if j.State.NextRunAt != nil {
+				fmt.Fprintf(&b, " next=%s", j.State.NextRunAt.In(e.loc).Format("01/02 15:04"))
+			}
+			b.WriteByte('\n')
+		}
+		return true, strings.TrimSpace(b.String()), nil
+
+	case "/pause":
+		if len(fields) < 2 {
+			return true, "使い方: `/pause <job_id>`", nil
+		}
+		meta, err := e.PauseJob(fields[1])
+		if err != nil {
+			return true, fmt.Sprintf("ジョブ `%s` の一時停止に失敗しました: %v", fields[1], err), nil
+		}
+		return true, fmt.Sprintf("ジョブ `%s` (%s) を一時停止しました。", meta.ID, jobDisplayName(meta)), nil
+
+	case "/resume":
+		if len(fields) < 2 {
+			return true, "使い方: `/resume <job_id>`", nil
+		}
+		meta, err := e.ResumeJob(fields[1])
+		if err != nil {
+			return true, fmt.Sprintf("ジョブ `%s` の再開に失敗しました: %v", fields[1], err), nil
+		}
+		return true, fmt.Sprintf("ジョブ `%s` (%s) を再開しました。", meta.ID, jobDisplayName(meta)), nil
+
+	case "/run":
+		if len(fields) < 2 {
+			return true, "使い方: `/run <job_id>`", nil
+		}
+		res, err := e.RunJobNow(ctx, fields[1])
+		if err != nil {
+			return true, fmt.Sprintf("ジョブ `%s` の実行に失敗しました (exit=%d): %v", fields[1], res.ExitCode, err), nil
+		}
+		msg := ""
+		if res.Output != nil && res.Output.Message != "" {
+			msg = " / " + res.Output.Message
+		}
+		return true, fmt.Sprintf("ジョブ `%s` を実行しました (%dms)%s", fields[1], res.Duration.Milliseconds(), msg), nil
+
+	default:
+		return false, "", nil
+	}
+}
+
+// HandleIncomingMessage implements the chat routing rules from SPEC.md Section 8:
+//  1. Fixed commands (/jobs, /pause, /resume, /run) are executed directly by Core (no LLM).
+//  2. All non-command user messages are saved to the messages table.
+//  3. Messages that do not mention the bot or match bot.names return silent without calling LLM.
+//  4. Addressed messages invoke the unified Agent and persist assistant replies to messages.
+func (e *Engine) HandleIncomingMessage(ctx context.Context, msg IncomingMessage) (Reply, error) {
+	source := strings.TrimSpace(msg.Source)
+	if source == "" {
+		source = "discord"
+	}
+
+	if handled, cmdReply, err := e.HandleCommand(ctx, msg.Content); handled {
+		if err != nil {
+			return Reply{}, err
+		}
+		return Reply{Action: ReplyActionReply, Text: cmdReply}, nil
+	}
+
+	var savedID int64
+	if e.db != nil {
+		id, err := e.db.InsertMessage(ctx, db.Message{
+			SessionID: db.DefaultSessionID,
+			Role:      "user",
+			Source:    source,
+			Content:   msg.Content,
+			CreatedAt: e.now().UTC(),
+		})
+		if err != nil {
+			return Reply{}, fmt.Errorf("record user message: %w", err)
+		}
+		savedID = id
+	}
+
+	addressed := msg.Addressed || MatchesBotName(msg.Content, e.cfg.Bot.Names)
+	if !addressed {
+		return Reply{Action: ReplyActionSilent}, nil
+	}
+
+	agent := e.Agent()
+	if agent == nil {
+		return Reply{}, errors.New("agent is not configured")
+	}
+
+	reply, err := agent.RunChat(ctx, msg.Content, savedID)
+	if err != nil {
+		return Reply{}, err
+	}
+
+	if reply.Action == ReplyActionReply && strings.TrimSpace(reply.Text) != "" && e.db != nil {
+		if _, err := e.db.InsertMessage(ctx, db.Message{
+			SessionID: db.DefaultSessionID,
+			Role:      "assistant",
+			Source:    source,
+			Content:   reply.Text,
+			CreatedAt: e.now().UTC().Add(time.Microsecond),
+		}); err != nil {
+			return reply, fmt.Errorf("record assistant message: %w", err)
+		}
+	}
+	return reply, nil
+}

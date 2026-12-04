@@ -10,10 +10,12 @@ import (
 	"syscall"
 	"time"
 
+	"roboluked/internal/adapter/discord"
 	"roboluked/internal/adapter/webhook"
 	"roboluked/internal/config"
 	"roboluked/internal/core"
 	"roboluked/internal/db"
+	"roboluked/internal/llm"
 )
 
 func main() {
@@ -35,6 +37,11 @@ func main() {
 		log.Fatalf("ensure directories: %v", err)
 	}
 
+	loc, err := time.LoadLocation(cfg.Timezone)
+	if err != nil {
+		log.Fatalf("load timezone %q: %v", cfg.Timezone, err)
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -48,32 +55,94 @@ func main() {
 	if err != nil {
 		log.Fatalf("init engine: %v", err)
 	}
+
+	// Wire unified Agent (validated provider + daily call limit circuit breaker) when LLM_API_KEY is set.
+	if secrets.LLMAPIKey != "" {
+		llmClient, err := llm.NewClient(cfg.LLM.Provider, secrets.LLMAPIKey, cfg.LLM.Model)
+		if err != nil {
+			log.Fatalf("init llm client: %v", err)
+		}
+		rateLimited := llm.NewRateLimitedClient(llmClient, cfg.LLM.DailyCallLimit, loc, time.Now)
+		agent, err := core.NewAgent(engine, rateLimited)
+		if err != nil {
+			log.Fatalf("init agent: %v", err)
+		}
+		engine.SetAgent(agent)
+		log.Printf("agent initialized (provider=%s, model=%s, daily_limit=%d)", cfg.LLM.Provider, cfg.LLM.Model, cfg.LLM.DailyCallLimit)
+	} else {
+		log.Printf("LLM_API_KEY is not set; Agent disabled (fixed commands and direct jobs remain active)")
+	}
+
+	// Wire Discord adapter (both input handler and FrontendSink).
+	var discordAdapter *discord.Adapter
+	if cfg.Discord.Enabled {
+		discordAdapter, err = discord.NewAdapter(cfg, engine, secrets.DiscordBotToken)
+		if err != nil {
+			log.Fatalf("init discord adapter: %v", err)
+		}
+		engine.RegisterSink(discordAdapter)
+		if err := discordAdapter.Start(ctx); err != nil {
+			log.Fatalf("start discord adapter: %v", err)
+		}
+		log.Printf("discord adapter connected")
+	}
+
+	// Start Scheduler and Core Engine.
 	if err := engine.Start(ctx); err != nil {
+		if discordAdapter != nil {
+			_ = discordAdapter.Close()
+		}
 		log.Fatalf("start engine: %v", err)
 	}
-	defer engine.Stop()
 
+	// Start Webhook HTTP server (bind synchronously so port conflicts fail startup immediately).
 	var whSrv *webhook.Server
+	webhookErrCh := make(chan error, 1)
 	if cfg.Webhook.Enabled {
 		whSrv, err = webhook.NewServer(cfg.Webhook.ListenAddr, secrets.WebhookToken, engine)
 		if err != nil {
+			engine.Stop()
+			if discordAdapter != nil {
+				_ = discordAdapter.Close()
+			}
 			log.Fatalf("init webhook server: %v", err)
 		}
+		ln, err := whSrv.Listen()
+		if err != nil {
+			engine.Stop()
+			if discordAdapter != nil {
+				_ = discordAdapter.Close()
+			}
+			log.Fatalf("listen webhook server on %s: %v", cfg.Webhook.ListenAddr, err)
+		}
+		log.Printf("webhook server listening on %s", ln.Addr().String())
 		go func() {
-			log.Printf("webhook server listening on %s", cfg.Webhook.ListenAddr)
-			if err := whSrv.ListenAndServe(); err != nil {
-				log.Printf("webhook server stopped with error: %v", err)
+			if err := whSrv.Serve(ln); err != nil {
+				webhookErrCh <- err
 			}
 		}()
 	}
 
 	log.Printf("roboluked running (timezone=%s, db=%s)", cfg.Timezone, cfg.CoreDBPath())
-	<-ctx.Done()
-	log.Printf("shutting down roboluked...")
+	var fatalErr error
+	select {
+	case <-ctx.Done():
+		log.Printf("shutting down roboluked...")
+	case fatalErr = <-webhookErrCh:
+		log.Printf("webhook server exited unexpectedly: %v", fatalErr)
+	}
 
 	if whSrv != nil {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = whSrv.Shutdown(shutdownCtx)
 		cancel()
+	}
+	if discordAdapter != nil {
+		_ = discordAdapter.Close()
+	}
+	engine.Stop()
+
+	if fatalErr != nil {
+		log.Fatalf("roboluked terminated due to webhook error: %v", fatalErr)
 	}
 }

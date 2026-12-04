@@ -1,0 +1,52 @@
+# roboluked 設定テンプレート
+# ./data/config.yaml にコピーして編集してください。
+# シークレット（DISCORD_BOT_TOKEN, LLM_API_KEY, WEBHOOK_TOKEN）は .env / 環境変数で設定します。
+
+timezone: "Asia/Tokyo"
+
+paths:
+  data_dir: "./data"
+  jobs_dir: "./jobs"
+  uv_cache_dir: "./uv-cache"
+  job_secrets_file: "./data/job_secrets.env"
+
+llm:
+  provider: "gemini"            # 現在対応しているプロバイダは "gemini" のみ
+  model: "gemini-2.5-flash"
+  daily_call_limit: 100         # 1日の最大呼び出し回数（サーキットブレーカー）
+  agent_max_steps_auto: 5       # 自律起動 (mode: "agent") 時の最大ツール呼び出し回数
+
+bot:
+  names: ["ろぼるーく", "るーく"] # メンション以外に反応する呼び名
+  history_limit: 30             # プロンプトに含める直近メッセージ件数
+  history_max_age_hours: 24     # プロンプトに含めるメッセージの最大経過時間
+
+dispatcher:
+  quiet_hours:
+    enabled: true
+    start: "23:00"
+    end: "07:00"
+  casual_cooldown_minutes: 120  # casual 通知間の最小間隔（分）
+  casual_daily_limit: 5         # casual 通知の1日上限
+
+discord:
+  enabled: true
+  allowed_user_ids:             # 操作・会話・承認を許可する Discord ユーザー ID
+    - "123456789012345678"
+  allowed_channel_ids:          # 監視・応答を許可する Discord チャンネル ID
+    - "123456789012345678"
+  channels:
+    default: "123456789012345678"
+    urgent: "123456789012345678"
+
+webhook:
+  enabled: false                # true にする場合は WEBHOOK_TOKEN の設定が必須
+  listen_addr: ":8080"
+  event_debounce_seconds: 60    # 同一イベント連打防止（秒）
+
+runner:
+  default_timeout_seconds: 60
+  max_output_bytes: 1048576     # stdout/stderr の読み取り上限 (1MB)
+  min_next_run_seconds: 60      # next_run の最短間隔下限（秒）
+  fallback_retry_minutes: 60    # 自己スケジュール型ジョブ異常終了時の再予約間隔（分）
+  max_event_depth: 3            # emit_events の連鎖ループ防止

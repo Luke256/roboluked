@@ -1,0 +1,577 @@
+package core
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"roboluked/internal/config"
+	"roboluked/internal/db"
+	"roboluked/internal/llm"
+)
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+type scriptedLLM struct {
+	mu        sync.Mutex
+	responses []llm.GenerateResponse
+	requests  []llm.GenerateRequest
+	repeat    *llm.GenerateResponse
+}
+
+func (m *scriptedLLM) Generate(_ context.Context, req llm.GenerateRequest) (llm.GenerateResponse, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.requests = append(m.requests, req)
+	if len(m.responses) > 0 {
+		resp := m.responses[0]
+		m.responses = m.responses[1:]
+		return resp, nil
+	}
+	if m.repeat != nil {
+		return *m.repeat, nil
+	}
+	return llm.GenerateResponse{Text: `{"action":"silent"}`}, nil
+}
+
+func (m *scriptedLLM) Requests() []llm.GenerateRequest {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]llm.GenerateRequest, len(m.requests))
+	copy(out, m.requests)
+	return out
+}
+
+func TestFetchURLStripsHTMLAndTruncates(t *testing.T) {
+	longText := strings.Repeat("あいうえお", 2000) // 10,000 Japanese runes
+	htmlPage := `<!DOCTYPE html>
+<html>
+<head>
+  <title>テスト記事</title>
+  <style>.hidden { display: none; }</style>
+  <script>console.log("secret_js_code");</script>
+</head>
+<body>
+  <!-- HTML comment that must disappear -->
+  <h1>見出し &amp; サマリー</h1>
+  <p>` + longText + `</p>
+</body>
+</html>`
+
+	hc := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/html; charset=utf-8"}},
+				Body:       io.NopCloser(bytes.NewBufferString(htmlPage)),
+			}, nil
+		}),
+	}
+
+	// Default 8,000-rune cap.
+	res, err := FetchURL(context.Background(), hc, "https://example.com/news", 0)
+	if err != nil {
+		t.Fatalf("FetchURL: %v", err)
+	}
+	if res.StatusCode != 200 || !res.Truncated {
+		t.Fatalf("unexpected FetchResult: status=%d truncated=%t", res.StatusCode, res.Truncated)
+	}
+	if gotRunes := len([]rune(res.Content)); gotRunes != DefaultFetchMaxChars {
+		t.Fatalf("rune length = %d, want %d", gotRunes, DefaultFetchMaxChars)
+	}
+	if strings.Contains(res.Content, "secret_js_code") || strings.Contains(res.Content, "display: none") || strings.Contains(res.Content, "HTML comment") || strings.Contains(res.Content, "<h1>") {
+		t.Errorf("HTML/script/style/comment leaked into extracted text: %q", res.Content[:200])
+	}
+	if !strings.Contains(res.Content, "見出し & サマリー") {
+		t.Errorf("expected decoded heading text, got %q", res.Content[:100])
+	}
+
+	// Unsupported scheme rejected.
+	if _, err := FetchURL(context.Background(), hc, "file:///etc/passwd", 100); err == nil {
+		t.Errorf("expected error for file:// URL")
+	}
+}
+
+func TestFetchURLSSRFBlockingAndUnicodeHTML(t *testing.T) {
+	// 1. Verify IP classification covers loopback, private, link-local, CGNAT, and IPv4-mapped IPv6.
+	blockedIPs := []string{
+		"127.0.0.1",
+		"::1",
+		"::ffff:127.0.0.1",
+		"10.0.0.1",
+		"172.16.0.1",
+		"192.168.1.1",
+		"169.254.169.254",
+		"100.64.0.1",
+		"0.0.0.0",
+		"fe80::1",
+		"fc00::1",
+	}
+	for _, raw := range blockedIPs {
+		if !isBlockedIP(net.ParseIP(raw)) {
+			t.Errorf("expected IP %s to be blocked", raw)
+		}
+	}
+	for _, raw := range []string{"93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"} {
+		if isBlockedIP(net.ParseIP(raw)) {
+			t.Errorf("expected public IP %s to be allowed", raw)
+		}
+	}
+
+	// 2. Direct loopback / cloud metadata addresses are blocked by default safe client before dialing.
+	safeClient := NewSafeHTTPClient()
+	for _, blockedURL := range []string{
+		"http://127.0.0.1:8080/internal",
+		"http://[::1]:8080/internal",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://10.0.0.5/secret",
+	} {
+		if _, err := FetchURL(context.Background(), safeClient, blockedURL, 1000); !errors.Is(err, ErrBlockedAddress) {
+			t.Errorf("FetchURL(%q) err = %v, want ErrBlockedAddress", blockedURL, err)
+		}
+	}
+
+	// 3. Redirect from a public URL to a private/loopback IP is also blocked.
+	redirClient := NewSafeHTTPClient()
+	realTransport := redirClient.Transport
+	redirClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "public.example.com" {
+			return &http.Response{
+				StatusCode: http.StatusFound,
+				Header:     http.Header{"Location": []string{"http://127.0.0.1:9999/secret"}},
+				Body:       io.NopCloser(bytes.NewBuffer(nil)),
+			}, nil
+		}
+		return realTransport.RoundTrip(r)
+	})
+	if _, err := FetchURL(context.Background(), redirClient, "https://public.example.com/start", 1000); !errors.Is(err, ErrBlockedAddress) {
+		t.Errorf("redirect to loopback err = %v, want ErrBlockedAddress", err)
+	}
+
+	// 4. Unicode characters whose lowercase changes UTF-8 byte length must not panic.
+	trickyHTML := "<html><body><p>İstanbul \u0130stanbul \u212a Kelvin</p><SCRIPT>bad()</SCRIPT><div>OK &amp; Safe</div></body></html>"
+	extracted := extractTextFromHTML(trickyHTML)
+	if strings.Contains(extracted, "bad()") || !strings.Contains(extracted, "OK & Safe") || !strings.Contains(extracted, "Kelvin") {
+		t.Errorf("unexpected Unicode HTML extraction: %q", extracted)
+	}
+}
+
+func TestToolOutputRedactsSecretsInDryRunAndReadJob(t *testing.T) {
+	cfg := setupTestEnv(t)
+	secretVal := "top-secret-api-value-98765"
+	if err := os.WriteFile(cfg.Paths.JobSecretsFile, []byte("MY_SECRET="+secretVal+"\n"), 0o600); err != nil {
+		t.Fatalf("write job_secrets.env: %v", err)
+	}
+
+	eng, _ := newTestEngine(t, cfg)
+	agent, err := NewAgent(eng, &scriptedLLM{})
+	if err != nil {
+		t.Fatalf("NewAgent: %v", err)
+	}
+
+	leakyScript := `# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+import json, os, sys
+sec = os.environ["MY_SECRET"]
+print("stderr leak: " + sec, file=sys.stderr)
+print(json.dumps({"notify": True, "message": "msg leak " + sec, "data": {"token": sec}}))
+`
+	if err := eng.Jobs().SaveDraft("leaky_job", &JobMeta{
+		ID:             "leaky_job",
+		Name:           "Leaky",
+		Status:         JobStatusDraft,
+		EnvKeys:        []string{"MY_SECRET"},
+		TimeoutSeconds: 30,
+	}, &leakyScript); err != nil {
+		t.Fatalf("SaveDraft: %v", err)
+	}
+
+	// Write a last_run.log containing the secret to test read_job redaction too.
+	jobDir, _ := eng.Jobs().JobDir("leaky_job")
+	if err := os.WriteFile(filepath.Join(jobDir, "last_run.log"), []byte("log had "+secretVal+"\n"), 0o600); err != nil {
+		t.Fatalf("write last_run.log: %v", err)
+	}
+
+	ctx := context.Background()
+
+	// dry_run output must redact every occurrence of the secret value.
+	dryOut, err := agent.Tools().Execute(ctx, "dry_run", map[string]any{"job_id": "leaky_job", "use_draft": true})
+	if err != nil {
+		t.Fatalf("dry_run tool: %v", err)
+	}
+	dryJSON := string(mustJSON(dryOut))
+	if strings.Contains(dryJSON, secretVal) {
+		t.Fatalf("secret leaked in dry_run tool output: %s", dryJSON)
+	}
+	if !strings.Contains(dryJSON, "[REDACTED]") {
+		t.Errorf("expected [REDACTED] marker in dry_run tool output: %s", dryJSON)
+	}
+
+	// read_job output must also redact secrets from last_run.log.
+	readOut, err := agent.Tools().Execute(ctx, "read_job", map[string]any{"job_id": "leaky_job"})
+	if err != nil {
+		t.Fatalf("read_job tool: %v", err)
+	}
+	readJSON := string(mustJSON(readOut))
+	if strings.Contains(readJSON, secretVal) {
+		t.Fatalf("secret leaked in read_job tool output: %s", readJSON)
+	}
+	if !strings.Contains(readJSON, "[REDACTED]") {
+		t.Errorf("expected [REDACTED] marker in read_job tool output: %s", readJSON)
+	}
+}
+
+func TestAgentAutoJobCountsIndividualToolCalls(t *testing.T) {
+	cfg := setupTestEnv(t)
+	cfg.LLM.AgentMaxStepsAuto = 2
+	eng, _ := newTestEngine(t, cfg)
+	ctx := context.Background()
+
+	// Single model response requests 3 save_memory tool calls at once, while cap is 2.
+	mock := &scriptedLLM{
+		responses: []llm.GenerateResponse{
+			{ToolCalls: []llm.ToolCall{
+				{Name: "save_memory", Args: map[string]any{"category": "fact", "content": "fact-1"}},
+				{Name: "save_memory", Args: map[string]any{"category": "fact", "content": "fact-2"}},
+				{Name: "save_memory", Args: map[string]any{"category": "fact", "content": "fact-3-must-not-run"}},
+			}},
+			{Text: `{"action":"reply","text":"2件だけ保存して終了"}`},
+		},
+	}
+
+	agent, err := NewAgent(eng, mock)
+	if err != nil {
+		t.Fatalf("NewAgent: %v", err)
+	}
+	reply, err := agent.RunAutoJob(ctx, JobMeta{ID: "batch_auto"}, &ScriptOutput{Mode: "agent"})
+	if err != nil {
+		t.Fatalf("RunAutoJob: %v", err)
+	}
+	if reply.Action != ReplyActionReply || reply.Text != "2件だけ保存して終了" {
+		t.Fatalf("reply = %+v", reply)
+	}
+
+	// Verify strictly 2 tool calls executed (3rd was blocked without executing).
+	mems, err := eng.DB().ListActiveMemories(ctx, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("ListActiveMemories: %v", err)
+	}
+	if len(mems) != 2 {
+		t.Fatalf("saved memories = %d, want 2 (got %+v)", len(mems), mems)
+	}
+
+	// Finalization call must have no tools and must include 3 matching ToolResults (3rd with limit error).
+	reqs := mock.Requests()
+	if len(reqs) != 2 {
+		t.Fatalf("LLM calls = %d, want 2", len(reqs))
+	}
+	if len(reqs[1].Tools) != 0 {
+		t.Errorf("finalization call must pass 0 tools, got %d", len(reqs[1].Tools))
+	}
+	toolTurn := reqs[1].Messages[2]
+	if len(toolTurn.ToolResults) != 3 || toolTurn.ToolResults[2].Content["error"] != "tool call limit reached" {
+		t.Errorf("unexpected tool results on cap: %+v", toolTurn.ToolResults)
+	}
+}
+
+func TestAgentChatToolCallingWorkflowAndContext(t *testing.T) {
+	cfg := setupTestEnv(t)
+	cfg.Bot.HistoryLimit = 2
+	cfg.Bot.HistoryMaxAgeHours = 24
+	jst, _ := time.LoadLocation("Asia/Tokyo")
+	now := time.Date(2026, 12, 4, 15, 0, 0, 0, jst)
+	clock := newFakeClock(now)
+
+	// Write secrets file: value must NEVER appear in tool output.
+	if err := os.WriteFile(cfg.Paths.JobSecretsFile, []byte("WEATHER_API_KEY=super-secret-value-xyz\n"), 0o600); err != nil {
+		t.Fatalf("write job_secrets.env: %v", err)
+	}
+
+	eng, sink := newTestEngine(t, cfg, WithClock(clock.Now))
+	ctx := context.Background()
+
+	// Seed memories (1 active + 1 expired) and messages (1 old outside 24h + 2 recent).
+	expired := now.UTC().Add(-1 * time.Hour)
+	if _, err := eng.DB().InsertMemory(ctx, db.Memory{Category: "preference", Content: "朝はコーヒー派", CreatedAt: now.UTC()}); err != nil {
+		t.Fatalf("InsertMemory active: %v", err)
+	}
+	if _, err := eng.DB().InsertMemory(ctx, db.Memory{Category: "job_note", Content: "期限切れノート", ExpiresAt: &expired, CreatedAt: now.UTC()}); err != nil {
+		t.Fatalf("InsertMemory expired: %v", err)
+	}
+	if _, err := eng.DB().InsertMessage(ctx, db.Message{Role: "user", Source: "discord", Content: "2日前の古い会話", CreatedAt: now.UTC().Add(-48 * time.Hour)}); err != nil {
+		t.Fatalf("InsertMessage old: %v", err)
+	}
+	if _, err := eng.DB().InsertMessage(ctx, db.Message{Role: "job_notification", Source: "job", Content: "今朝は晴れでした", CreatedAt: now.UTC().Add(-2 * time.Hour)}); err != nil {
+		t.Fatalf("InsertMessage recent: %v", err)
+	}
+
+	draftScript := `# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+import json
+print(json.dumps({"notify": True, "mode": "direct", "message": "dry run ok"}))
+`
+
+	mock := &scriptedLLM{
+		responses: []llm.GenerateResponse{
+			{ToolCalls: []llm.ToolCall{{Name: "list_available_secrets", Args: map[string]any{}}}},
+			{ToolCalls: []llm.ToolCall{
+				{Name: "save_memory", Args: map[string]any{"category": "fact", "content": "東京在住"}},
+				{Name: "save_draft", Args: map[string]any{
+					"job_id": "morning_weather",
+					"meta": map[string]any{
+						"id":       "morning_weather",
+						"name":     "朝の天気",
+						"status":   "draft",
+						"triggers": []map[string]any{{"type": "schedule", "expr": "0 7 * * *"}},
+						"env_keys": []string{"WEATHER_API_KEY"},
+					},
+					"script": draftScript,
+				}},
+			}},
+			{ToolCalls: []llm.ToolCall{{Name: "dry_run", Args: map[string]any{"job_id": "morning_weather", "use_draft": true}}}},
+			{ToolCalls: []llm.ToolCall{{Name: "request_approval", Args: map[string]any{"job_id": "morning_weather", "summary": "朝の天気ジョブを作成"}}}},
+			{Text: `{"action":"reply","text":"下書きを作ってテストも通ったよ！承認ボタンを押してね。"}`},
+		},
+	}
+
+	agent, err := NewAgent(eng, mock)
+	if err != nil {
+		t.Fatalf("NewAgent: %v", err)
+	}
+	eng.SetAgent(agent)
+
+	reply, err := eng.HandleIncomingMessage(ctx, IncomingMessage{
+		Source:    "discord",
+		Content:   "相棒、毎朝の天気ジョブ作って",
+		Addressed: true,
+	})
+	if err != nil {
+		t.Fatalf("HandleIncomingMessage: %v", err)
+	}
+	if reply.Action != ReplyActionReply || !strings.Contains(reply.Text, "承認ボタン") {
+		t.Fatalf("unexpected reply: %+v", reply)
+	}
+
+	reqs := mock.Requests()
+	if len(reqs) != 5 {
+		t.Fatalf("LLM calls = %d, want 5", len(reqs))
+	}
+
+	// Verify system prompt contains active memory & recent message, NOT expired memory or >24h message.
+	sys := reqs[0].SystemPrompt
+	if !strings.Contains(sys, "朝はコーヒー派") || strings.Contains(sys, "期限切れノート") {
+		t.Errorf("memory filtering in system prompt failed: %s", sys)
+	}
+	if !strings.Contains(sys, "今朝は晴れでした") || strings.Contains(sys, "2日前の古い会話") {
+		t.Errorf("message history age filtering failed: %s", sys)
+	}
+
+	// Verify list_available_secrets tool result exposed key name ONLY and NEVER the value.
+	secResult := reqs[1].Messages[len(reqs[1].Messages)-1].ToolResults[0].Content
+	keys, _ := secResult["keys"].([]string)
+	if len(keys) != 1 || keys[0] != "WEATHER_API_KEY" {
+		t.Errorf("list_available_secrets keys = %#v, want [WEATHER_API_KEY]", secResult)
+	}
+	if strings.Contains(strings.ToLower(string(mustJSON(secResult))), "super-secret-value-xyz") {
+		t.Fatalf("SECRET VALUE LEAKED in list_available_secrets result!")
+	}
+
+	// Verify dry_run succeeded on the brand-new draft job before approval.
+	dryResult := reqs[3].Messages[len(reqs[3].Messages)-1].ToolResults[0].Content
+	if intArg(dryResult, "exit_code") != 0 || dryResult["error"] != nil {
+		t.Errorf("dry_run tool result failed: %+v", dryResult)
+	}
+
+	// Verify request_approval delivered prompt to mock FrontendSink.
+	if len(sink.Approvals()) != 1 || sink.Approvals()[0].JobID != "morning_weather" {
+		t.Errorf("expected approval prompt on sink, got %+v", sink.Approvals())
+	}
+
+	// Verify read_job and delete_memory tools work directly as well.
+	readOut, err := agent.Tools().Execute(ctx, "read_job", map[string]any{"job_id": "morning_weather"})
+	if err != nil || readOut["draft_script"] == nil {
+		t.Errorf("read_job failed: out=%+v err=%v", readOut, err)
+	}
+	mems, _ := eng.DB().ListActiveMemories(ctx, now.UTC())
+	if len(mems) != 2 {
+		t.Fatalf("expected 2 active memories after save_memory, got %d", len(mems))
+	}
+	if _, err := agent.Tools().Execute(ctx, "delete_memory", map[string]any{"id": float64(mems[1].ID)}); err != nil {
+		t.Errorf("delete_memory failed: %v", err)
+	}
+}
+
+func TestAgentAutoJobMaxStepsLimit(t *testing.T) {
+	cfg := setupTestEnv(t)
+	cfg.LLM.AgentMaxStepsAuto = 2
+	eng, _ := newTestEngine(t, cfg)
+	ctx := context.Background()
+
+	// Case 1: Model calls tools for 2 steps, then produces final answer on tool-less final turn.
+	mock1 := &scriptedLLM{
+		responses: []llm.GenerateResponse{
+			{ToolCalls: []llm.ToolCall{{Name: "list_jobs"}}},
+			{ToolCalls: []llm.ToolCall{{Name: "list_jobs"}}},
+			{Text: `{"action":"reply","text":"上限2ステップで完了したよ"}`},
+		},
+	}
+	agent1, err := NewAgent(eng, mock1)
+	if err != nil {
+		t.Fatalf("NewAgent: %v", err)
+	}
+	reply, err := agent1.RunAutoJob(ctx, JobMeta{ID: "auto_1", Name: "Auto1"}, &ScriptOutput{Mode: "agent"})
+	if err != nil {
+		t.Fatalf("RunAutoJob: %v", err)
+	}
+	if reply.Action != ReplyActionReply || reply.Text != "上限2ステップで完了したよ" {
+		t.Errorf("reply = %+v", reply)
+	}
+	reqs1 := mock1.Requests()
+	if len(reqs1) != 3 {
+		t.Fatalf("LLM calls = %d, want 3 (2 tool steps + 1 tool-less finalize)", len(reqs1))
+	}
+	if len(reqs1[2].Tools) != 0 {
+		t.Errorf("final synthesis call must pass no tools, got %d", len(reqs1[2].Tools))
+	}
+
+	// Case 2: Model stubbornly keeps emitting tool calls even on finalization -> ErrAgentMaxStepsExceeded.
+	mock2 := &scriptedLLM{
+		repeat: &llm.GenerateResponse{ToolCalls: []llm.ToolCall{{Name: "list_jobs"}}},
+	}
+	agent2, err := NewAgent(eng, mock2)
+	if err != nil {
+		t.Fatalf("NewAgent 2: %v", err)
+	}
+	if _, err := agent2.RunAutoJob(ctx, JobMeta{ID: "auto_2"}, &ScriptOutput{Mode: "agent"}); !errors.Is(err, ErrAgentMaxStepsExceeded) {
+		t.Fatalf("err = %v, want ErrAgentMaxStepsExceeded", err)
+	}
+	if len(mock2.Requests()) != 3 {
+		t.Errorf("LLM calls = %d, want 3 (2 steps + 1 finalization)", len(mock2.Requests()))
+	}
+}
+
+func TestEngineJobModesAgentAndLLMWrap(t *testing.T) {
+	cfg := setupTestEnv(t)
+	cfg.Dispatcher.QuietHours.Enabled = false
+	cfg.Dispatcher.CasualCooldownMinutes = 0
+	cfg.Dispatcher.CasualDailyLimit = 10
+
+	var nextOutput ScriptOutput
+	runner := func(_ context.Context, _ *config.Config, job JobMeta, input RunScriptInput) (RunScriptResult, error) {
+		outCopy := nextOutput
+		return RunScriptResult{Output: &outCopy}, nil
+	}
+
+	eng, sink := newTestEngine(t, cfg, WithScriptRunner(runner))
+	hc := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/html"}},
+				Body:       io.NopCloser(bytes.NewBufferString("<html><body><p>重要ニュース本文</p></body></html>")),
+			}, nil
+		}),
+	}
+	mock := &scriptedLLM{
+		responses: []llm.GenerateResponse{
+			// 1. mode: "agent" -> silent (no notification)
+			{Text: `{"action":"silent"}`},
+			// 2. mode: "agent" -> fetch_url -> reply
+			{ToolCalls: []llm.ToolCall{{Name: "fetch_url", Args: map[string]any{"url": "https://example.com/item"}}}},
+			{Text: `{"action":"reply","text":"面白い記事を見つけたよ！"}`},
+			// 3. mode: "llm_wrap" -> companion message
+			{Text: "今日は夕方から雨が降りそうだから傘を持っていこうね！"},
+		},
+	}
+	agent, err := NewAgent(eng, mock, WithAgentHTTPClient(hc))
+	if err != nil {
+		t.Fatalf("NewAgent: %v", err)
+	}
+	eng.SetAgent(agent)
+
+	if _, err := eng.Jobs().SaveJob(JobMeta{ID: "news_job", Name: "ニュース", Status: JobStatusActive}); err != nil {
+		t.Fatalf("SaveJob: %v", err)
+	}
+	ctx := context.Background()
+
+	// 1. mode: "agent" silent -> 0 notifications.
+	nextOutput = ScriptOutput{Notify: true, Mode: "agent", Priority: PriorityCasual, Data: map[string]any{"title": "minor"}}
+	if _, err := eng.RunJobNow(ctx, "news_job"); err != nil {
+		t.Fatalf("RunJobNow 1: %v", err)
+	}
+	if len(sink.Notifications()) != 0 {
+		t.Fatalf("expected 0 notifications for silent agent, got %+v", sink.Notifications())
+	}
+
+	// 2. mode: "agent" with fetch_url -> delivered.
+	nextOutput = ScriptOutput{Notify: true, Mode: "agent", Priority: PriorityUrgent, Data: map[string]any{"url": "https://example.com/item"}}
+	if _, err := eng.RunJobNow(ctx, "news_job"); err != nil {
+		t.Fatalf("RunJobNow 2: %v", err)
+	}
+
+	// 3. mode: "llm_wrap" -> wrapped text delivered.
+	nextOutput = ScriptOutput{Notify: true, Mode: "llm_wrap", Priority: PriorityCasual, Data: map[string]any{"rain_prob": 70}}
+	if _, err := eng.RunJobNow(ctx, "news_job"); err != nil {
+		t.Fatalf("RunJobNow 3: %v", err)
+	}
+
+	notifs := sink.Notifications()
+	if len(notifs) != 2 {
+		t.Fatalf("notifications = %+v, want 2", notifs)
+	}
+	if notifs[0].Message != "面白い記事を見つけたよ！" {
+		t.Errorf("notifs[0] = %+v", notifs[0])
+	}
+	if notifs[1].Message != "今日は夕方から雨が降りそうだから傘を持っていこうね！" {
+		t.Errorf("notifs[1] = %+v", notifs[1])
+	}
+}
+
+func TestAgentDailyCallLimitCircuitBreaker(t *testing.T) {
+	cfg := setupTestEnv(t)
+	cfg.LLM.DailyCallLimit = 1
+	jst, _ := time.LoadLocation("Asia/Tokyo")
+	clock := newFakeClock(time.Date(2026, 12, 4, 10, 0, 0, 0, jst))
+	eng, _ := newTestEngine(t, cfg, WithClock(clock.Now))
+
+	mock := &scriptedLLM{
+		repeat: &llm.GenerateResponse{Text: `{"action":"reply","text":"やあ"}`},
+	}
+	rl := llm.NewRateLimitedClient(mock, cfg.LLM.DailyCallLimit, jst, clock.Now)
+	agent, err := NewAgent(eng, rl)
+	if err != nil {
+		t.Fatalf("NewAgent: %v", err)
+	}
+	eng.SetAgent(agent)
+
+	ctx := context.Background()
+	if _, err := eng.HandleIncomingMessage(ctx, IncomingMessage{Source: "discord", Content: "相棒 おはよう", Addressed: true}); err != nil {
+		t.Fatalf("1st chat failed: %v", err)
+	}
+	if _, err := eng.HandleIncomingMessage(ctx, IncomingMessage{Source: "discord", Content: "相棒 もう一回", Addressed: true}); !errors.Is(err, llm.ErrDailyCallLimitExceeded) {
+		t.Fatalf("2nd chat err = %v, want ErrDailyCallLimitExceeded", err)
+	}
+}
+
+func mustJSON(v any) []byte {
+	b, _ := json.Marshal(v)
+	return b
+}
