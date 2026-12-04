@@ -998,3 +998,107 @@ func TestApprovalMessageIncludesScriptPreviewWithinDiscordLimit(t *testing.T) {
 		t.Fatalf("expected clean truncation note and closing fence, got tail: %q", longMsg[len(longMsg)-40:])
 	}
 }
+
+func TestDiscordApprovalInNotificationOnlyChannel(t *testing.T) {
+	mock := &mockLLM{
+		responses: []llm.GenerateResponse{
+			{Text: `{"action":"reply","text":"should not be called"}`},
+		},
+	}
+	adapter, sess, eng := setupDiscordTest(t, mock)
+	adapter.cfg.Discord.AllowedUserIDs = []string{"owner-1"}
+	adapter.cfg.Discord.AllowedChannelIDs = []string{"ch-chat-A"}
+	adapter.cfg.Discord.AlwaysRespondChannelIDs = []string{"ch-auto-B"}
+	adapter.cfg.Discord.NotificationChannels = map[string]string{
+		"default": "ch-notify-C",
+		"urgent":  "ch-notify-C",
+	}
+	ctx := context.Background()
+
+	script := "print('{\"notify\": false}')\n"
+	if err := eng.Jobs().SaveDraft("notify_ch_job", &core.JobMeta{
+		ID:     "notify_ch_job",
+		Name:   "通知チャンネル承認テスト",
+		Status: core.JobStatusDraft,
+	}, &script); err != nil {
+		t.Fatalf("SaveDraft: %v", err)
+	}
+	req, err := eng.RequestApproval(ctx, "notify_ch_job", "通知チャンネルでの承認確認", "{}")
+	if err != nil {
+		t.Fatalf("RequestApproval: %v", err)
+	}
+	if len(sess.sent) != 1 || sess.sent[0].channelID != "ch-notify-C" {
+		t.Fatalf("expected approval prompt in ch-notify-C, got %+v", sess.sent)
+	}
+	sess.sent = nil
+
+	// 1. Unauthorized user in notification channel is still rejected.
+	adapter.handleInteractionCreate(&discordgo.Interaction{
+		Type:      discordgo.InteractionMessageComponent,
+		ChannelID: "ch-notify-C",
+		User:      &discordgo.User{ID: "stranger-2"},
+		Data: discordgo.MessageComponentInteractionData{
+			CustomID: approvalApprovePrefix + req.RequestID,
+		},
+	})
+	// 2. Authorized user in an unrelated channel (not allowed/always_respond/notification) is rejected.
+	adapter.handleInteractionCreate(&discordgo.Interaction{
+		Type:      discordgo.InteractionMessageComponent,
+		ChannelID: "ch-other-999",
+		User:      &discordgo.User{ID: "owner-1"},
+		Data: discordgo.MessageComponentInteractionData{
+			CustomID: approvalApprovePrefix + req.RequestID,
+		},
+	})
+	if len(sess.interactions) != 0 || len(sess.interactionEdits) != 0 {
+		t.Fatalf("expected no interaction responses for unauthorized user/unrelated channel, got acks=%d edits=%d",
+			len(sess.interactions), len(sess.interactionEdits))
+	}
+
+	// 3. Regular messages and commands in notification-only channel remain ignored (not monitored for chat).
+	adapter.handleMessageCreate(&discordgo.Message{
+		ID:        "m-notify-chat",
+		ChannelID: "ch-notify-C",
+		Author:    &discordgo.User{ID: "owner-1"},
+		Mentions:  []*discordgo.User{{ID: "bot-999"}},
+		Content:   "<@bot-999> こんにちは",
+	})
+	adapter.handleMessageCreate(&discordgo.Message{
+		ID:        "m-notify-cmd",
+		ChannelID: "ch-notify-C",
+		Author:    &discordgo.User{ID: "owner-1"},
+		Content:   "/jobs",
+	})
+	if mock.calls.Load() != 0 || len(sess.sent) != 0 {
+		t.Fatalf("notification-only channel must not process chat/commands: llmCalls=%d sent=%+v", mock.calls.Load(), sess.sent)
+	}
+	msgs, err := eng.DB().ListRecentMessages(ctx, db.DefaultSessionID, 20, nil)
+	if err != nil {
+		t.Fatalf("ListRecentMessages: %v", err)
+	}
+	if len(msgs) != 0 {
+		t.Fatalf("notification-only channel messages must not be recorded in DB, got %+v", msgs)
+	}
+
+	// 4. Authorized user clicking Approve in notification-only channel succeeds.
+	adapter.handleInteractionCreate(&discordgo.Interaction{
+		Type:      discordgo.InteractionMessageComponent,
+		ChannelID: "ch-notify-C",
+		Member: &discordgo.Member{
+			User: &discordgo.User{ID: "owner-1"},
+		},
+		Data: discordgo.MessageComponentInteractionData{
+			CustomID: approvalApprovePrefix + req.RequestID,
+		},
+	})
+	if len(sess.interactions) != 1 || sess.interactions[0].Type != discordgo.InteractionResponseDeferredMessageUpdate {
+		t.Fatalf("expected deferred ack in ch-notify-C, got %+v", sess.interactions)
+	}
+	if len(sess.interactionEdits) != 1 || sess.interactionEdits[0].Content == nil || !strings.Contains(*sess.interactionEdits[0].Content, "承認完了") {
+		t.Fatalf("expected approval completion edit, got %+v", sess.interactionEdits)
+	}
+	meta, err := eng.Jobs().GetJob("notify_ch_job")
+	if err != nil || meta.Status != core.JobStatusActive {
+		t.Fatalf("promoted job = (%+v, %v), want active", meta, err)
+	}
+}

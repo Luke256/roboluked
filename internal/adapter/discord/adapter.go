@@ -388,7 +388,7 @@ func (a *Adapter) handleInteractionCreate(i *discordgo.Interaction) {
 		return
 	}
 	userID := interactionUserID(i)
-	if !a.isAllowedUser(userID) || (i.ChannelID != "" && !a.isAllowedChannel(i.ChannelID)) {
+	if !a.isAllowedUser(userID) || (i.ChannelID != "" && !a.isAllowedApprovalChannel(i.ChannelID)) {
 		return
 	}
 
@@ -498,6 +498,22 @@ func (a *Adapter) isAllowedChannel(channelID string) bool {
 		return true
 	}
 	for _, id := range a.cfg.Discord.AllowedChannelIDs {
+		if strings.TrimSpace(id) == channelID {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *Adapter) isAllowedApprovalChannel(channelID string) bool {
+	return a.isAllowedChannel(channelID) || a.isNotificationChannel(channelID)
+}
+
+func (a *Adapter) isNotificationChannel(channelID string) bool {
+	if channelID == "" {
+		return false
+	}
+	for _, id := range a.cfg.Discord.NotificationChannels {
 		if strings.TrimSpace(id) == channelID {
 			return true
 		}
