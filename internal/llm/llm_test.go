@@ -252,6 +252,66 @@ func TestRateLimitedClientDailyCircuitBreaker(t *testing.T) {
 	}
 }
 
+func TestSharedDailyLimiterAndRouter(t *testing.T) {
+	jst, err := time.LoadLocation("Asia/Tokyo")
+	if err != nil {
+		t.Fatalf("LoadLocation: %v", err)
+	}
+	now := func() time.Time { return time.Date(2026, 12, 5, 11, 0, 0, 0, jst) }
+
+	limiter := NewDailyLimiter(2, jst, now)
+	fastInner := &stubClient{}
+	strongInner := &stubClient{}
+
+	router, err := NewRouter(
+		map[string]ModelTarget{
+			"fast":   {Provider: "gemini", Model: "gemini-3.5-flash-lite", Client: limiter.Wrap(fastInner)},
+			"strong": {Provider: "gemini", Model: "gemini-3.8-flash", Client: limiter.Wrap(strongInner)},
+		},
+		map[string]string{
+			"chat":         "fast",
+			"ambient_chat": "fast",
+			"auto_job":     "fast",
+			"llm_wrap":     "fast",
+		},
+		"strong",
+	)
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+
+	chatTarget, err := router.ForMode("chat")
+	if err != nil || chatTarget.Profile != "fast" || chatTarget.Model != "gemini-3.5-flash-lite" {
+		t.Fatalf("ForMode(chat) = (%+v, %v)", chatTarget, err)
+	}
+	escTarget, ok := router.EscalateTarget("fast")
+	if !ok || escTarget.Profile != "strong" || escTarget.Model != "gemini-3.8-flash" {
+		t.Fatalf("EscalateTarget(fast) = (%+v, %t)", escTarget, ok)
+	}
+	if _, ok := router.EscalateTarget("strong"); ok {
+		t.Fatalf("EscalateTarget(strong) should be false when already on escalate profile")
+	}
+
+	// Shared daily limit across fast and strong (limit = 2).
+	ctx := context.Background()
+	if _, err := chatTarget.Client.Generate(ctx, GenerateRequest{}); err != nil {
+		t.Fatalf("fast call 1: %v", err)
+	}
+	if _, err := escTarget.Client.Generate(ctx, GenerateRequest{}); err != nil {
+		t.Fatalf("strong call 2: %v", err)
+	}
+	if _, err := chatTarget.Client.Generate(ctx, GenerateRequest{}); !errors.Is(err, ErrDailyCallLimitExceeded) {
+		t.Fatalf("call 3 err = %v, want ErrDailyCallLimitExceeded", err)
+	}
+	if limiter.DailyCount() != 2 || fastInner.calls.Load() != 1 || strongInner.calls.Load() != 1 {
+		t.Fatalf("unexpected shared limiter counts: daily=%d fast=%d strong=%d", limiter.DailyCount(), fastInner.calls.Load(), strongInner.calls.Load())
+	}
+
+	if summary := router.Summary(); !strings.Contains(summary, "fast=gemini/gemini-3.5-flash-lite") || !strings.Contains(summary, "escalate->strong") {
+		t.Errorf("unexpected Summary(): %s", summary)
+	}
+}
+
 func TestGeminiClientRetriesTransientErrors(t *testing.T) {
 	t.Run("retries 503 and succeeds", func(t *testing.T) {
 		var attempts atomic.Int32

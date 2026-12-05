@@ -17,6 +17,8 @@ const defaultTraceMaxFieldChars = 16000
 // TraceStep captures a single LLM Generate call and any tool executions that followed it.
 type TraceStep struct {
 	Step        int               `json:"step"`
+	Profile     string            `json:"profile,omitempty"`
+	Model       string            `json:"model,omitempty"`
 	FinalSynth  bool              `json:"final_synth,omitempty"`
 	DurationMS  int64             `json:"duration_ms"`
 	Usage       *llm.Usage        `json:"usage,omitempty"`
@@ -55,6 +57,7 @@ type traceRecorder struct {
 	maxFieldChars    int
 
 	steps         []TraceStep
+	modelsUsed    []string
 	llmCalls      int
 	toolCalls     int
 	promptTokens  int
@@ -64,14 +67,18 @@ type traceRecorder struct {
 	totalTokens   int
 }
 
-func (a *Agent) newTraceRecorder(mode string, triggerMessageID int64, jobID, systemPrompt, userInput string) *traceRecorder {
+func (a *Agent) newTraceRecorder(mode string, triggerMessageID int64, jobID, initialModel, systemPrompt, userInput string) *traceRecorder {
 	maxChars := defaultTraceMaxFieldChars
-	model := ""
+	model := strings.TrimSpace(initialModel)
 	if a.cfg != nil {
 		if a.cfg.AgentTrace.MaxFieldChars > 0 {
 			maxChars = a.cfg.AgentTrace.MaxFieldChars
 		}
-		model = a.cfg.LLM.Model
+		if model == "" {
+			if _, mc, ok := a.cfg.LLM.ModelForRoute(mode); ok {
+				model = mc.Model
+			}
+		}
 	}
 	r := &traceRecorder{
 		agent:         a,
@@ -99,6 +106,11 @@ func (r *traceRecorder) recordStep(step TraceStep) {
 		return
 	}
 	r.llmCalls++
+	if m := strings.TrimSpace(step.Model); m != "" {
+		if len(r.modelsUsed) == 0 || r.modelsUsed[len(r.modelsUsed)-1] != m {
+			r.modelsUsed = append(r.modelsUsed, m)
+		}
+	}
 	if step.Usage != nil {
 		r.promptTokens += step.Usage.PromptTokens
 		r.outputTokens += step.Usage.OutputTokens
@@ -148,11 +160,16 @@ func (r *traceRecorder) finish(ctx context.Context, reply Reply, runErr error) {
 		durationMS = 0
 	}
 
+	traceModel := r.model
+	if len(r.modelsUsed) > 0 {
+		traceModel = strings.Join(r.modelsUsed, " -> ")
+	}
+
 	trace := db.AgentTrace{
 		Mode:             r.mode,
 		TriggerMessageID: r.triggerMessageID,
 		JobID:            r.jobID,
-		Model:            r.model,
+		Model:            traceModel,
 		SystemPrompt:     r.systemPrompt,
 		UserInput:        truncateTraceText(r.userInput, r.maxFieldChars),
 		StepsJSON:        stepsJSON,

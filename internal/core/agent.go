@@ -19,8 +19,9 @@ const (
 	ReplyActionReact  = "react"
 	ReplyActionSilent = "silent"
 
-	ToolNameReactMessage = "react_message"
-	ToolNameStaySilent   = "stay_silent"
+	ToolNameReactMessage  = "react_message"
+	ToolNameStaySilent    = "stay_silent"
+	ToolNameEscalateModel = "escalate_model"
 
 	defaultChatMaxSteps = 10
 )
@@ -71,6 +72,7 @@ type Agent struct {
 	db            *db.DB
 	jobs          *JobManager
 	client        llm.Client
+	router        *llm.Router
 	tools         *ToolRegistry
 	loc           *time.Location
 	now           func() time.Time
@@ -79,7 +81,7 @@ type Agent struct {
 	chatMaxSteps  int
 }
 
-// NewAgent constructs a unified Agent wired to engine, llmClient, and the standard ToolRegistry.
+// NewAgent constructs a unified Agent wired to engine, a single llm.Client, and the standard ToolRegistry.
 func NewAgent(eng *Engine, client llm.Client, opts ...AgentOption) (*Agent, error) {
 	if eng == nil {
 		return nil, errors.New("engine must not be nil")
@@ -87,11 +89,27 @@ func NewAgent(eng *Engine, client llm.Client, opts ...AgentOption) (*Agent, erro
 	if client == nil {
 		return nil, errors.New("llm client must not be nil")
 	}
+	return newAgentInternal(eng, client, nil, opts...), nil
+}
+
+// NewAgentWithRouter constructs a unified Agent backed by a multi-model llm.Router.
+func NewAgentWithRouter(eng *Engine, router *llm.Router, opts ...AgentOption) (*Agent, error) {
+	if eng == nil {
+		return nil, errors.New("engine must not be nil")
+	}
+	if router == nil {
+		return nil, errors.New("llm router must not be nil")
+	}
+	return newAgentInternal(eng, nil, router, opts...), nil
+}
+
+func newAgentInternal(eng *Engine, client llm.Client, router *llm.Router, opts ...AgentOption) *Agent {
 	a := &Agent{
 		cfg:           eng.Config(),
 		db:            eng.DB(),
 		jobs:          eng.Jobs(),
 		client:        client,
+		router:        router,
 		loc:           eng.loc,
 		now:           eng.now,
 		fetchMaxChars: DefaultFetchMaxChars,
@@ -101,7 +119,42 @@ func NewAgent(eng *Engine, client llm.Client, opts ...AgentOption) (*Agent, erro
 		opt(a)
 	}
 	a.tools = NewStandardToolRegistry(eng, a.httpClient, a.fetchMaxChars)
-	return a, nil
+	return a
+}
+
+func (a *Agent) resolveTarget(mode string) (llm.ModelTarget, error) {
+	if a.router != nil {
+		return a.router.ForMode(mode)
+	}
+	if a.client == nil {
+		return llm.ModelTarget{}, errors.New("llm client is not configured")
+	}
+	profile := config.DefaultLLMModelProfile
+	model := ""
+	if a.cfg != nil {
+		if p, mc, ok := a.cfg.LLM.ModelForRoute(mode); ok {
+			profile = p
+			model = mc.Model
+		} else {
+			profile = a.cfg.LLM.RouteProfile(mode)
+		}
+	}
+	return llm.ModelTarget{
+		Profile: profile,
+		Model:   model,
+		Client:  a.client,
+	}, nil
+}
+
+func (a *Agent) escalationTarget(mode, currentProfile string) *llm.ModelTarget {
+	if a.router == nil || mode == "llm_wrap" {
+		return nil
+	}
+	t, ok := a.router.EscalateTarget(currentProfile)
+	if !ok {
+		return nil
+	}
+	return &t
 }
 
 // Tools returns the Agent's ToolRegistry.
@@ -113,32 +166,33 @@ func (a *Agent) Tools() *ToolRegistry {
 // excludeMessageID optionally omits a just-inserted message ID from history lookup so it is not duplicated.
 // Optional channelContext supplies ephemeral in-memory channel messages (such as third-party interruptions).
 func (a *Agent) RunChat(ctx context.Context, userMessage string, excludeMessageID int64, channelContext ...ChannelContextMessage) (Reply, error) {
-	sysPrompt, err := a.buildSystemPrompt(ctx, "chat", excludeMessageID, channelContext)
-	if err != nil {
-		return Reply{}, err
-	}
-	rec := a.newTraceRecorder("chat", excludeMessageID, "", sysPrompt, userMessage)
-	msgs := []llm.Message{
-		{Role: llm.RoleUser, Text: userMessage},
-	}
-	reply, err := a.runToolLoop(ctx, "chat", sysPrompt, msgs, a.chatMaxSteps, rec)
-	rec.finish(ctx, reply, err)
-	return reply, err
+	return a.runInteractive(ctx, "chat", userMessage, excludeMessageID, channelContext)
 }
 
 // RunAmbientChat executes the unified Agent for an unaddressed user message in an always-respond channel,
 // letting the model naturally choose between reply, emoji reaction, or silence.
 // Optional channelContext supplies ephemeral in-memory channel messages (such as third-party interruptions).
 func (a *Agent) RunAmbientChat(ctx context.Context, userMessage string, excludeMessageID int64, channelContext ...ChannelContextMessage) (Reply, error) {
-	sysPrompt, err := a.buildSystemPrompt(ctx, "ambient_chat", excludeMessageID, channelContext)
+	return a.runInteractive(ctx, "ambient_chat", userMessage, excludeMessageID, channelContext)
+}
+
+func (a *Agent) runInteractive(ctx context.Context, mode, userMessage string, excludeMessageID int64, channelContext []ChannelContextMessage) (Reply, error) {
+	target, err := a.resolveTarget(mode)
 	if err != nil {
 		return Reply{}, err
 	}
-	rec := a.newTraceRecorder("ambient_chat", excludeMessageID, "", sysPrompt, userMessage)
-	msgs := []llm.Message{
-		{Role: llm.RoleUser, Text: userMessage},
+	escTarget := a.escalationTarget(mode, target.Profile)
+	snap, err := a.loadPromptSnapshot(ctx, mode)
+	if err != nil {
+		return Reply{}, err
 	}
-	reply, err := a.runToolLoop(ctx, "ambient_chat", sysPrompt, msgs, a.chatMaxSteps, rec)
+	sysPrompt := a.formatSystemPrompt(mode, snap, escTarget != nil)
+	turnMsg, err := a.buildTurnUserMessage(ctx, mode, excludeMessageID, channelContext, userMessage)
+	if err != nil {
+		return Reply{}, err
+	}
+	rec := a.newTraceRecorder(mode, excludeMessageID, "", target.Model, sysPrompt, userMessage)
+	reply, err := a.runToolLoop(ctx, mode, target, escTarget, snap, sysPrompt, turnMsg, a.chatMaxSteps, rec)
 	rec.finish(ctx, reply, err)
 	return reply, err
 }
@@ -146,10 +200,16 @@ func (a *Agent) RunAmbientChat(ctx context.Context, userMessage string, excludeM
 // RunAutoJob executes the unified Agent autonomously for a job with mode: "agent",
 // strictly bounding tool-calling rounds by config llm.agent_max_steps_auto.
 func (a *Agent) RunAutoJob(ctx context.Context, job JobMeta, out *ScriptOutput) (Reply, error) {
-	sysPrompt, err := a.buildSystemPrompt(ctx, "auto_job", 0, nil)
+	target, err := a.resolveTarget("auto_job")
 	if err != nil {
 		return Reply{}, err
 	}
+	escTarget := a.escalationTarget("auto_job", target.Profile)
+	snap, err := a.loadPromptSnapshot(ctx, "auto_job")
+	if err != nil {
+		return Reply{}, err
+	}
+	sysPrompt := a.formatSystemPrompt("auto_job", snap, escTarget != nil)
 
 	var dataJSON string
 	if out != nil && out.Data != nil {
@@ -175,11 +235,12 @@ func (a *Agent) RunAutoJob(ctx context.Context, job JobMeta, out *ScriptOutput) 
 		maxSteps = 5
 	}
 	userPrompt := prompt.String()
-	rec := a.newTraceRecorder("auto_job", 0, job.ID, sysPrompt, userPrompt)
-	msgs := []llm.Message{
-		{Role: llm.RoleUser, Text: userPrompt},
+	turnMsg, err := a.buildTurnUserMessage(ctx, "auto_job", 0, nil, userPrompt)
+	if err != nil {
+		return Reply{}, err
 	}
-	reply, err := a.runToolLoop(ctx, "auto_job", sysPrompt, msgs, maxSteps, rec)
+	rec := a.newTraceRecorder("auto_job", 0, job.ID, target.Model, sysPrompt, userPrompt)
+	reply, err := a.runToolLoop(ctx, "auto_job", target, escTarget, snap, sysPrompt, turnMsg, maxSteps, rec)
 	rec.finish(ctx, reply, err)
 	return reply, err
 }
@@ -187,10 +248,15 @@ func (a *Agent) RunAutoJob(ctx context.Context, job JobMeta, out *ScriptOutput) 
 // WrapJobData formats structured job output into a natural companion-style message (mode: "llm_wrap")
 // using a single tool-free LLM call.
 func (a *Agent) WrapJobData(ctx context.Context, job JobMeta, out *ScriptOutput) (string, error) {
-	sysPrompt, err := a.buildSystemPrompt(ctx, "llm_wrap", 0, nil)
+	target, err := a.resolveTarget("llm_wrap")
 	if err != nil {
 		return "", err
 	}
+	snap, err := a.loadPromptSnapshot(ctx, "llm_wrap")
+	if err != nil {
+		return "", err
+	}
+	sysPrompt := a.formatSystemPrompt("llm_wrap", snap, false)
 
 	var dataJSON string
 	if out != nil && out.Data != nil {
@@ -208,15 +274,21 @@ func (a *Agent) WrapJobData(ctx context.Context, job JobMeta, out *ScriptOutput)
 	}
 
 	userPrompt := prompt.String()
-	rec := a.newTraceRecorder("llm_wrap", 0, job.ID, sysPrompt, userPrompt)
+	turnMsg, err := a.buildTurnUserMessage(ctx, "llm_wrap", 0, nil, userPrompt)
+	if err != nil {
+		return "", err
+	}
+	rec := a.newTraceRecorder("llm_wrap", 0, job.ID, target.Model, sysPrompt, userPrompt)
 	stepStart := time.Now()
-	resp, err := a.client.Generate(ctx, llm.GenerateRequest{
+	resp, err := target.Client.Generate(ctx, llm.GenerateRequest{
 		SystemPrompt: sysPrompt,
-		Messages:     []llm.Message{{Role: llm.RoleUser, Text: userPrompt}},
+		Messages:     []llm.Message{{Role: llm.RoleUser, Text: turnMsg}},
 		Tools:        nil,
 	})
 	step := TraceStep{
 		Step:       1,
+		Profile:    target.Profile,
+		Model:      target.Model,
 		DurationMS: time.Since(stepStart).Milliseconds(),
 		Usage:      resp.Usage,
 		Thoughts:   truncateTraceText(resp.Thoughts, rec.maxFieldChars),
@@ -273,6 +345,37 @@ func responseActionToolsForMode(mode string) []llm.ToolDef {
 	return []llm.ToolDef{reactTool, staySilentTool}
 }
 
+func escalateToolDef() llm.ToolDef {
+	return llm.ToolDef{
+		Name:        ToolNameEscalateModel,
+		Description: "Hand off the current turn to the stronger model when the request requires complex reasoning, job/custom tool creation or code editing, or deep analysis. Can only be called once per turn.",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"reason": map[string]any{
+					"type":        "string",
+					"description": "Brief reason why the stronger model is needed.",
+				},
+			},
+			"required": []string{"reason"},
+		},
+	}
+}
+
+func buildToolDefs(base, action []llm.ToolDef, includeEscalate bool) []llm.ToolDef {
+	extra := 0
+	if includeEscalate {
+		extra = 1
+	}
+	defs := make([]llm.ToolDef, 0, len(base)+len(action)+extra)
+	defs = append(defs, base...)
+	defs = append(defs, action...)
+	if includeEscalate {
+		defs = append(defs, escalateToolDef())
+	}
+	return defs
+}
+
 func isAllowedResponseActionTool(mode, name string) bool {
 	if name == ToolNameStaySilent {
 		return true
@@ -301,25 +404,74 @@ func resolveTerminalToolCall(tc llm.ToolCall) Reply {
 	}
 }
 
-func (a *Agent) runToolLoop(ctx context.Context, mode, sysPrompt string, messages []llm.Message, maxToolSteps int, rec *traceRecorder) (Reply, error) {
+type handoffToolRecord struct {
+	Name   string         `json:"name"`
+	Args   map[string]any `json:"args,omitempty"`
+	Result map[string]any `json:"result,omitempty"`
+	Error  string         `json:"error,omitempty"`
+}
+
+func buildHandoffUserMessage(initialUserText, reason string, history []handoffToolRecord) string {
+	var b strings.Builder
+	b.WriteString(initialUserText)
+	b.WriteString("\n\n## 前段モデルによる事前ツール実行結果（引き継ぎ）\n")
+	if reason != "" {
+		fmt.Fprintf(&b, "引き継ぎ理由: %s\n", reason)
+	}
+	b.WriteString("以下は前段モデルがすでに実行済みのツール結果です。重複実行を避け、この結果を引き継いで対応してください。\n")
+	for i, rec := range history {
+		fmt.Fprintf(&b, "\n### %d. %s\n", i+1, rec.Name)
+		if len(rec.Args) > 0 {
+			if raw, err := json.Marshal(rec.Args); err == nil {
+				fmt.Fprintf(&b, "- args: %s\n", string(raw))
+			}
+		}
+		if rec.Error != "" {
+			fmt.Fprintf(&b, "- error: %s\n", rec.Error)
+		} else if rec.Result != nil {
+			if raw, err := json.Marshal(rec.Result); err == nil {
+				fmt.Fprintf(&b, "- result: %s\n", string(raw))
+			}
+		}
+	}
+	return b.String()
+}
+
+func (a *Agent) runToolLoop(
+	ctx context.Context,
+	mode string,
+	initialTarget llm.ModelTarget,
+	escalateTarget *llm.ModelTarget,
+	snap promptSnapshot,
+	sysPrompt string,
+	initialUserText string,
+	maxToolSteps int,
+	rec *traceRecorder,
+) (Reply, error) {
 	baseToolDefs := a.tools.Definitions()
 	actionToolDefs := responseActionToolsForMode(mode)
-	toolDefs := make([]llm.ToolDef, 0, len(baseToolDefs)+len(actionToolDefs))
-	toolDefs = append(toolDefs, baseToolDefs...)
-	toolDefs = append(toolDefs, actionToolDefs...)
+	activeTarget := initialTarget
+	escalated := false
+	toolDefs := buildToolDefs(baseToolDefs, actionToolDefs, escalateTarget != nil)
+	messages := []llm.Message{
+		{Role: llm.RoleUser, Text: initialUserText},
+	}
+	var executedHistory []handoffToolRecord
 	executedTools := 0
 	stepNum := 0
 
 	for executedTools < maxToolSteps {
 		stepNum++
 		stepStart := time.Now()
-		resp, err := a.client.Generate(ctx, llm.GenerateRequest{
+		resp, err := activeTarget.Client.Generate(ctx, llm.GenerateRequest{
 			SystemPrompt: sysPrompt,
 			Messages:     messages,
 			Tools:        toolDefs,
 		})
 		step := TraceStep{
 			Step:       stepNum,
+			Profile:    activeTarget.Profile,
+			Model:      activeTarget.Model,
 			DurationMS: time.Since(stepStart).Milliseconds(),
 			Usage:      resp.Usage,
 			Thoughts:   truncateTraceText(resp.Thoughts, rec.maxFieldChars),
@@ -343,6 +495,135 @@ func (a *Agent) runToolLoop(ctx context.Context, mode, sysPrompt string, message
 			})
 		}
 
+		// Check if the model requested dynamic escalation to the stronger profile.
+		var escalateCall *llm.ToolCall
+		hasRegularInTurn := false
+		for i := range resp.ToolCalls {
+			tc := resp.ToolCalls[i]
+			if tc.Name == ToolNameEscalateModel {
+				if escalateCall == nil {
+					tcCopy := tc
+					escalateCall = &tcCopy
+				}
+				continue
+			}
+			if !isAllowedResponseActionTool(mode, tc.Name) {
+				hasRegularInTurn = true
+			}
+		}
+
+		if escalateCall != nil && !escalated && escalateTarget != nil {
+			reason := strings.TrimSpace(stringArg(escalateCall.Args, "reason"))
+			// Case 1: Clean restart on step 1 when no regular tools have executed yet.
+			if len(executedHistory) == 0 && !hasRegularInTurn {
+				for _, tc := range resp.ToolCalls {
+					if tc.Name == ToolNameEscalateModel {
+						step.ToolResults = append(step.ToolResults, TraceToolResult{
+							Name: tc.Name,
+							Result: map[string]any{
+								"escalated":  true,
+								"to_profile": escalateTarget.Profile,
+								"to_model":   escalateTarget.Model,
+								"reason":     reason,
+								"handoff":    "clean_restart",
+							},
+						})
+					} else if isAllowedResponseActionTool(mode, tc.Name) {
+						step.ToolResults = append(step.ToolResults, TraceToolResult{
+							Name: tc.Name,
+							Result: map[string]any{
+								"deferred": true,
+								"reason":   "escalated to stronger model",
+							},
+						})
+					}
+				}
+				rec.recordStep(step)
+				activeTarget = *escalateTarget
+				escalated = true
+				sysPrompt = a.formatSystemPrompt(mode, snap, false)
+				toolDefs = buildToolDefs(baseToolDefs, actionToolDefs, false)
+				messages = []llm.Message{{Role: llm.RoleUser, Text: initialUserText}}
+				continue
+			}
+
+			// Case 2: Mid-turn escalation (prior or same-turn regular tools exist).
+			// Execute any regular tools in this turn, then hand off a clean provider-agnostic
+			// summary of all executed tool results to the stronger model.
+			for _, tc := range resp.ToolCalls {
+				if tc.Name == ToolNameEscalateModel {
+					step.ToolResults = append(step.ToolResults, TraceToolResult{
+						Name: tc.Name,
+						Result: map[string]any{
+							"escalated":  true,
+							"to_profile": escalateTarget.Profile,
+							"to_model":   escalateTarget.Model,
+							"reason":     reason,
+							"handoff":    "summary",
+						},
+					})
+					continue
+				}
+				if isAllowedResponseActionTool(mode, tc.Name) {
+					step.ToolResults = append(step.ToolResults, TraceToolResult{
+						Name: tc.Name,
+						Result: map[string]any{
+							"deferred": true,
+							"reason":   "escalated to stronger model",
+						},
+					})
+					continue
+				}
+				if executedTools >= maxToolSteps {
+					step.ToolResults = append(step.ToolResults, TraceToolResult{
+						Name:     tc.Name,
+						Rejected: true,
+						Error:    "tool call limit reached",
+					})
+					executedHistory = append(executedHistory, handoffToolRecord{
+						Name:  tc.Name,
+						Args:  tc.Args,
+						Error: "tool call limit reached",
+					})
+					continue
+				}
+				executedTools++
+				toolStart := time.Now()
+				out, execErr := a.tools.Execute(ctx, tc.Name, tc.Args)
+				toolDurationMS := time.Since(toolStart).Milliseconds()
+				traceRes := TraceToolResult{
+					Name:       tc.Name,
+					DurationMS: toolDurationMS,
+				}
+				if execErr != nil {
+					traceRes.Error = execErr.Error()
+					executedHistory = append(executedHistory, handoffToolRecord{
+						Name:  tc.Name,
+						Args:  tc.Args,
+						Error: execErr.Error(),
+					})
+				} else {
+					traceRes.Result = truncateTraceValue(out, rec.maxFieldChars)
+					executedHistory = append(executedHistory, handoffToolRecord{
+						Name:   tc.Name,
+						Args:   tc.Args,
+						Result: out,
+					})
+				}
+				step.ToolResults = append(step.ToolResults, traceRes)
+			}
+			rec.recordStep(step)
+			activeTarget = *escalateTarget
+			escalated = true
+			sysPrompt = a.formatSystemPrompt(mode, snap, false)
+			toolDefs = buildToolDefs(baseToolDefs, actionToolDefs, false)
+			messages = []llm.Message{{
+				Role: llm.RoleUser,
+				Text: buildHandoffUserMessage(initialUserText, reason, executedHistory),
+			}}
+			continue
+		}
+
 		// Record assistant's tool call turn, preserving provider-native parts (e.g., thoughtSignature).
 		messages = append(messages, llm.Message{
 			Role:          llm.RoleModel,
@@ -363,6 +644,22 @@ func (a *Agent) runToolLoop(ctx context.Context, mode, sysPrompt string, message
 		var terminals []pendingTerminal
 		regularToolErr := false
 		for idx, tc := range resp.ToolCalls {
+			if tc.Name == ToolNameEscalateModel {
+				// Defensive: escalate_model called when unavailable or already escalated.
+				regularToolErr = true
+				errMsg := "model escalation is not available or already performed in this turn"
+				results = append(results, llm.ToolResult{
+					CallID:  tc.ID,
+					Name:    tc.Name,
+					Content: map[string]any{"error": errMsg},
+				})
+				step.ToolResults = append(step.ToolResults, TraceToolResult{
+					Name:     tc.Name,
+					Rejected: true,
+					Error:    errMsg,
+				})
+				continue
+			}
 			if isAllowedResponseActionTool(mode, tc.Name) {
 				terminals = append(terminals, pendingTerminal{idx: idx, tc: tc})
 				results = append(results, llm.ToolResult{
@@ -397,8 +694,22 @@ func (a *Agent) runToolLoop(ctx context.Context, mode, sysPrompt string, message
 				regularToolErr = true
 				traceRes.Error = execErr.Error()
 				out = map[string]any{"error": execErr.Error()}
+				if !escalated && escalateTarget != nil {
+					executedHistory = append(executedHistory, handoffToolRecord{
+						Name:  tc.Name,
+						Args:  tc.Args,
+						Error: execErr.Error(),
+					})
+				}
 			} else {
 				traceRes.Result = truncateTraceValue(out, rec.maxFieldChars)
+				if !escalated && escalateTarget != nil {
+					executedHistory = append(executedHistory, handoffToolRecord{
+						Name:   tc.Name,
+						Args:   tc.Args,
+						Result: out,
+					})
+				}
 			}
 			step.ToolResults = append(step.ToolResults, traceRes)
 			results = append(results, llm.ToolResult{
@@ -454,13 +765,15 @@ func (a *Agent) runToolLoop(ctx context.Context, mode, sysPrompt string, message
 		Text: "ツール呼び出しの上限に達しました。追加のツールは呼ばず、これまでの情報だけでユーザーへの最終返信メッセージを通常のテキストで返してください。",
 	})
 	finalStart := time.Now()
-	finalResp, err := a.client.Generate(ctx, llm.GenerateRequest{
+	finalResp, err := activeTarget.Client.Generate(ctx, llm.GenerateRequest{
 		SystemPrompt: sysPrompt,
 		Messages:     finalMsgs,
 		Tools:        nil,
 	})
 	finalStep := TraceStep{
 		Step:       stepNum,
+		Profile:    activeTarget.Profile,
+		Model:      activeTarget.Model,
 		FinalSynth: true,
 		DurationMS: time.Since(finalStart).Milliseconds(),
 		Usage:      finalResp.Usage,
@@ -485,12 +798,36 @@ func (a *Agent) runToolLoop(ctx context.Context, mode, sysPrompt string, message
 	return parseReply(finalResp.Text), nil
 }
 
-func (a *Agent) buildSystemPrompt(ctx context.Context, mode string, excludeMessageID int64, channelContext []ChannelContextMessage) (string, error) {
-	now := a.now()
+type promptSnapshot struct {
+	jobs     []JobMeta
+	memories []db.Memory
+}
+
+func (a *Agent) loadPromptSnapshot(ctx context.Context, mode string) (promptSnapshot, error) {
+	var snap promptSnapshot
+	if mode != "llm_wrap" && a.jobs != nil {
+		if jobs, err := a.jobs.ListJobs(); err == nil {
+			snap.jobs = jobs
+		}
+	}
+	if a.db != nil {
+		mems, err := a.db.ListActiveMemories(ctx, a.now().UTC())
+		if err != nil {
+			return promptSnapshot{}, fmt.Errorf("load active memories: %w", err)
+		}
+		snap.memories = mems
+	}
+	return snap, nil
+}
+
+// formatSystemPrompt builds the cache-friendly systemInstruction ordered strictly from
+// fully static rules to semi-static state (registered jobs and memories).
+// Volatile per-turn context (current timestamp, recent timeline, channel log) is placed
+// in buildTurnUserMessage so Gemini Implicit Context Caching hits across turns.
+func (a *Agent) formatSystemPrompt(mode string, snap promptSnapshot, hasEscalation bool) string {
 	var b strings.Builder
 
-	fmt.Fprintf(&b, "あなたは個人用の自律型常駐アシスタント（相棒）です。現在時刻: %s (%s)\n",
-		now.In(a.loc).Format(time.RFC3339), a.cfg.Timezone)
+	b.WriteString("あなたは個人用の自律型常駐アシスタント（相棒）です。\n")
 	b.WriteString("丁寧すぎず親しみやすい日本語の相棒口調で簡潔に応答してください。\n")
 
 	if mode != "llm_wrap" {
@@ -501,15 +838,24 @@ func (a *Agent) buildSystemPrompt(ctx context.Context, mode string, excludeMessa
 			b.WriteString("- リアクションだけ返す場合: `react_message` ツールを呼んでください（Discord で使える標準の Unicode 絵文字を1つ指定）\n")
 		}
 		b.WriteString("- 黙って終了する場合: `stay_silent` ツールを呼んでください\n")
-		if mode == "ambient_chat" {
+		if mode != "auto_job" {
 			b.WriteString("\n## 常時反応チャンネルでの振る舞い\n")
-			b.WriteString("- この投稿にはあなたへの明示的なメンションや呼びかけがありません。ユーザーの独り言・メモ・つぶやき、または他の人との会話の場合もあります。\n")
+			b.WriteString("- ユーザー入力に `[常時反応チャンネル / メンション無し]` と付いている場合、その投稿にはあなたへの明示的なメンションや呼びかけがありません。ユーザーの独り言・メモ・つぶやき、または他の人との会話の場合もあります。\n")
 			b.WriteString("- 必ずしも返信する必要はありません。文脈を見て以下の3つを自然に使い分けてください:\n")
 			b.WriteString("  - あなたに向けられた会話・相談・質問・依頼や、オーナーの独り言に一言声をかけると良さそうなとき: 通常のテキストでそのまま返信する\n")
 			b.WriteString("  - 共感・応援・了解・ちょっとしたリアクションだけで十分なとき: `react_message` ツールを呼ぶ（例: 👍, 👀, 😂, 🎉, 🙏, ☕）\n")
 			b.WriteString("  - 単なるメモ・URL貼り付け・発言の途中・そっとしておくべき独り言のとき: `stay_silent` ツールを呼ぶ\n")
 			b.WriteString("- `react_message` には Discord でそのまま使える標準の Unicode 絵文字を1つだけ指定してください（例: 👍, 👀, 😂, 🎉, 🙏, ☕）。\n")
 			b.WriteString("- このチャンネルにオーナー以外の第三者（`third_party:...`）の直近発言がある場合、第三者への返答・説明や第三者との会話のやり取りに見える投稿にはテキスト返信で割り込まないでください。そのような場面では `stay_silent` ツールを呼ぶか、軽く反応するとしても `react_message` ツールでの絵文字リアクションにとどめてください。\n")
+		}
+		if hasEscalation {
+			b.WriteString("\n## 上位モデルへの引き継ぎ (escalate_model)\n")
+			b.WriteString("- 普段の雑談・相槌・リアクション/沈黙判断・簡単な質問・記憶の保存/削除・既存ジョブや既存ツールの単純な確認/実行は、そのまま自分で完結させてください。\n")
+			b.WriteString("- 以下のいずれかに該当する場合は、自分で無理に完結させず `escalate_model` ツールを呼んで上位モデルへ引き継いでください:\n")
+			b.WriteString("  - ジョブやカスタムツールの新規作成・スクリプト修正（`save_draft` / `save_tool_draft` が必要な作業）\n")
+			b.WriteString("  - 複雑な設計相談・深い調査・多段階の推論や比較検討が必要な依頼\n")
+			b.WriteString("  - 添付ファイルや Web ページの内容を確認した結果、高度な分析やコード生成が必要と判断した場合\n")
+			b.WriteString("- 引き継ぎは1ターン1回限りです。最初のステップで上位モデル向きだと分かったら、余計な説明を出さず直ちに `escalate_model` を呼んでください。\n")
 		}
 		b.WriteString("\n## ジョブ作成・編集ルール\n")
 		b.WriteString("- 新規作成・既存編集ともに、必ず save_draft -> dry_run -> request_approval の手順を踏んでください（直接の本番変更は不可）。\n")
@@ -544,36 +890,44 @@ func (a *Agent) buildSystemPrompt(ctx context.Context, mode string, excludeMessa
 		b.WriteString("  - dry_run 中はセキュリティのため実ファイルが渡されない（`ctx[\"dry_run\"] == True` かつ `available == False`）ので、`if ctx.get(\"dry_run\"): print(json.dumps({\"notify\": False, \"message\": \"dry_run ok\"})); return`（カスタムツールなら `{\"ok\": True, \"dry_run\": True}` 等）で早期 return して構文チェックを通すこと。\n")
 		b.WriteString("  - 一度限りのジョブで承認後の本番実行結果を相棒として回答するため、stdout JSON は {\"notify\":true,\"mode\":\"agent\",\"priority\":\"urgent\",\"message\":\"解析結果の概要\",\"data\":{...}} を出力すること。\n")
 
-		if a.jobs != nil {
-			if jobs, err := a.jobs.ListJobs(); err == nil && len(jobs) > 0 {
-				b.WriteString("\n## 登録済みジョブ (jobs)\n")
-				for _, j := range jobs {
-					fmt.Fprintf(&b, "- %s (%s) [%s]", j.ID, jobDisplayName(j), j.Status)
-					if tr := FormatTriggersSummary(j.Triggers); tr != "" {
-						fmt.Fprintf(&b, " triggers=%s", tr)
-					}
-					if desc := strings.TrimSpace(j.Description); desc != "" {
-						fmt.Fprintf(&b, " — %s", truncateRunes(desc, 80))
-					}
-					b.WriteByte('\n')
+		if len(snap.jobs) > 0 {
+			b.WriteString("\n## 登録済みジョブ (jobs)\n")
+			for _, j := range snap.jobs {
+				fmt.Fprintf(&b, "- %s (%s) [%s]", j.ID, jobDisplayName(j), j.Status)
+				if tr := FormatTriggersSummary(j.Triggers); tr != "" {
+					fmt.Fprintf(&b, " triggers=%s", tr)
 				}
+				if desc := strings.TrimSpace(j.Description); desc != "" {
+					fmt.Fprintf(&b, " — %s", truncateRunes(desc, 80))
+				}
+				b.WriteByte('\n')
 			}
 		}
 	}
 
-	if a.db != nil {
-		// Active memories (long-term + non-expired job_notes).
-		mems, err := a.db.ListActiveMemories(ctx, now.UTC())
-		if err != nil {
-			return "", fmt.Errorf("load active memories: %w", err)
+	if len(snap.memories) > 0 {
+		b.WriteString("\n## 記憶 (memories)\n")
+		for _, m := range snap.memories {
+			fmt.Fprintf(&b, "- [id=%d category=%s] %s\n", m.ID, m.Category, m.Content)
 		}
-		if len(mems) > 0 {
-			b.WriteString("\n## 記憶 (memories)\n")
-			for _, m := range mems {
-				fmt.Fprintf(&b, "- [id=%d category=%s] %s\n", m.ID, m.Category, m.Content)
-			}
-		}
+	}
 
+	return b.String()
+}
+
+// buildTurnUserMessage assembles volatile per-turn context (timestamp, ambient flag,
+// recent timeline, ephemeral third-party channel context) together with the user prompt
+// in the contents user turn so the systemInstruction prefix remains cache-stable.
+func (a *Agent) buildTurnUserMessage(ctx context.Context, mode string, excludeMessageID int64, channelContext []ChannelContextMessage, userPrompt string) (string, error) {
+	now := a.now()
+	var b strings.Builder
+
+	fmt.Fprintf(&b, "現在時刻: %s (%s)\n", now.In(a.loc).Format(time.RFC3339), a.cfg.Timezone)
+	if mode == "ambient_chat" {
+		b.WriteString("[常時反応チャンネル / メンション無し]\n")
+	}
+
+	if a.db != nil {
 		// Recent unified timeline within bot.history_limit and bot.history_max_age_hours.
 		limit := a.cfg.Bot.HistoryLimit
 		if limit <= 0 {
@@ -637,6 +991,8 @@ func (a *Agent) buildSystemPrompt(ctx context.Context, mode string, excludeMessa
 		}
 	}
 
+	b.WriteString("\n## 今回の入力\n")
+	b.WriteString(userPrompt)
 	return b.String(), nil
 }
 

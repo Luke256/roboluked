@@ -34,11 +34,99 @@ type PathsConfig struct {
 	JobSecretsFile string `yaml:"job_secrets_file"`
 }
 
+const DefaultLLMModelProfile = "fast"
+
+type LLMModelConfig struct {
+	Provider string `yaml:"provider"`
+	Model    string `yaml:"model"`
+}
+
+type LLMRoutesConfig struct {
+	Chat        string `yaml:"chat"`
+	AmbientChat string `yaml:"ambient_chat"`
+	AutoJob     string `yaml:"auto_job"`
+	LLMWrap     string `yaml:"llm_wrap"`
+	Escalate    string `yaml:"escalate"`
+}
+
 type LLMConfig struct {
-	Provider          string `yaml:"provider"`
-	Model             string `yaml:"model"`
-	DailyCallLimit    int    `yaml:"daily_call_limit"`
-	AgentMaxStepsAuto int    `yaml:"agent_max_steps_auto"`
+	Models            map[string]LLMModelConfig `yaml:"models"`
+	Routes            LLMRoutesConfig           `yaml:"routes"`
+	DailyCallLimit    int                       `yaml:"daily_call_limit"`
+	AgentMaxStepsAuto int                       `yaml:"agent_max_steps_auto"`
+}
+
+// UnmarshalYAML loads LLMConfig. When "models" is explicitly specified in YAML,
+// it replaces the default map rather than merging stale default entries.
+func (l *LLMConfig) UnmarshalYAML(value *yaml.Node) error {
+	type rawLLMConfig struct {
+		Models            map[string]LLMModelConfig `yaml:"models"`
+		Routes            *LLMRoutesConfig          `yaml:"routes"`
+		DailyCallLimit    *int                      `yaml:"daily_call_limit"`
+		AgentMaxStepsAuto *int                      `yaml:"agent_max_steps_auto"`
+	}
+	var raw rawLLMConfig
+	if err := value.Decode(&raw); err != nil {
+		return err
+	}
+	if raw.Models != nil {
+		l.Models = raw.Models
+	}
+	if raw.Routes != nil {
+		if strings.TrimSpace(raw.Routes.Chat) != "" {
+			l.Routes.Chat = strings.TrimSpace(raw.Routes.Chat)
+		}
+		if strings.TrimSpace(raw.Routes.AmbientChat) != "" {
+			l.Routes.AmbientChat = strings.TrimSpace(raw.Routes.AmbientChat)
+		}
+		if strings.TrimSpace(raw.Routes.AutoJob) != "" {
+			l.Routes.AutoJob = strings.TrimSpace(raw.Routes.AutoJob)
+		}
+		if strings.TrimSpace(raw.Routes.LLMWrap) != "" {
+			l.Routes.LLMWrap = strings.TrimSpace(raw.Routes.LLMWrap)
+		}
+		l.Routes.Escalate = strings.TrimSpace(raw.Routes.Escalate)
+	}
+	if raw.DailyCallLimit != nil {
+		l.DailyCallLimit = *raw.DailyCallLimit
+	}
+	if raw.AgentMaxStepsAuto != nil {
+		l.AgentMaxStepsAuto = *raw.AgentMaxStepsAuto
+	}
+	return nil
+}
+
+// RouteProfile returns the configured model profile name for a given Agent mode.
+// Standard modes ("chat", "ambient_chat", "auto_job", "llm_wrap") default to "fast".
+// "escalate" returns empty string when not configured (dynamic handoff disabled).
+func (l LLMConfig) RouteProfile(mode string) string {
+	var p string
+	switch mode {
+	case "chat":
+		p = strings.TrimSpace(l.Routes.Chat)
+	case "ambient_chat":
+		p = strings.TrimSpace(l.Routes.AmbientChat)
+	case "auto_job":
+		p = strings.TrimSpace(l.Routes.AutoJob)
+	case "llm_wrap":
+		p = strings.TrimSpace(l.Routes.LLMWrap)
+	case "escalate":
+		return strings.TrimSpace(l.Routes.Escalate)
+	}
+	if p == "" {
+		return DefaultLLMModelProfile
+	}
+	return p
+}
+
+// ModelForRoute returns the resolved profile name and LLMModelConfig for mode.
+func (l LLMConfig) ModelForRoute(mode string) (string, LLMModelConfig, bool) {
+	profile := l.RouteProfile(mode)
+	if profile == "" {
+		return "", LLMModelConfig{}, false
+	}
+	mc, ok := l.Models[profile]
+	return profile, mc, ok
 }
 
 type BotConfig struct {
@@ -145,8 +233,18 @@ func Default() *Config {
 			JobSecretsFile: "./data/job_secrets.env",
 		},
 		LLM: LLMConfig{
-			Provider:          "gemini",
-			Model:             "gemini-2.5-flash",
+			Models: map[string]LLMModelConfig{
+				DefaultLLMModelProfile: {
+					Provider: "gemini",
+					Model:    "gemini-2.5-flash",
+				},
+			},
+			Routes: LLMRoutesConfig{
+				Chat:        DefaultLLMModelProfile,
+				AmbientChat: DefaultLLMModelProfile,
+				AutoJob:     DefaultLLMModelProfile,
+				LLMWrap:     DefaultLLMModelProfile,
+			},
 			DailyCallLimit:    100,
 			AgentMaxStepsAuto: 5,
 		},
@@ -270,6 +368,31 @@ func (c *Config) Validate() error {
 	}
 	if c.Dispatcher.CasualDailyLimit < 0 {
 		return errors.New("dispatcher.casual_daily_limit must be non-negative")
+	}
+	if len(c.LLM.Models) == 0 {
+		return errors.New("llm.models must define at least one model profile")
+	}
+	for name, mc := range c.LLM.Models {
+		if strings.TrimSpace(name) == "" {
+			return errors.New("llm.models profile name must not be empty")
+		}
+		if strings.TrimSpace(mc.Provider) == "" {
+			return fmt.Errorf("llm.models.%s.provider must not be empty", name)
+		}
+		if strings.TrimSpace(mc.Model) == "" {
+			return fmt.Errorf("llm.models.%s.model must not be empty", name)
+		}
+	}
+	for _, route := range []string{"chat", "ambient_chat", "auto_job", "llm_wrap"} {
+		profile := c.LLM.RouteProfile(route)
+		if _, ok := c.LLM.Models[profile]; !ok {
+			return fmt.Errorf("llm.routes.%s references unknown model profile %q", route, profile)
+		}
+	}
+	if esc := c.LLM.RouteProfile("escalate"); esc != "" {
+		if _, ok := c.LLM.Models[esc]; !ok {
+			return fmt.Errorf("llm.routes.escalate references unknown model profile %q", esc)
+		}
 	}
 	if c.LLM.DailyCallLimit < 0 {
 		return errors.New("llm.daily_call_limit must be non-negative")

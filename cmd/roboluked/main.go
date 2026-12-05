@@ -56,19 +56,38 @@ func main() {
 		log.Fatalf("init engine: %v", err)
 	}
 
-	// Wire unified Agent (validated provider + daily call limit circuit breaker) when LLM_API_KEY is set.
+	// Wire unified Agent (multi-model router + shared daily call limit circuit breaker) when LLM_API_KEY is set.
 	if secrets.LLMAPIKey != "" {
-		llmClient, err := llm.NewClient(cfg.LLM.Provider, secrets.LLMAPIKey, cfg.LLM.Model)
-		if err != nil {
-			log.Fatalf("init llm client: %v", err)
+		limiter := llm.NewDailyLimiter(cfg.LLM.DailyCallLimit, loc, time.Now)
+		profiles := make(map[string]llm.ModelTarget, len(cfg.LLM.Models))
+		for name, mc := range cfg.LLM.Models {
+			client, err := llm.NewClient(mc.Provider, secrets.LLMAPIKey, mc.Model)
+			if err != nil {
+				log.Fatalf("init llm profile %q: %v", name, err)
+			}
+			profiles[name] = llm.ModelTarget{
+				Profile:  name,
+				Provider: mc.Provider,
+				Model:    mc.Model,
+				Client:   limiter.Wrap(client),
+			}
 		}
-		rateLimited := llm.NewRateLimitedClient(llmClient, cfg.LLM.DailyCallLimit, loc, time.Now)
-		agent, err := core.NewAgent(engine, rateLimited)
+		routes := map[string]string{
+			"chat":         cfg.LLM.RouteProfile("chat"),
+			"ambient_chat": cfg.LLM.RouteProfile("ambient_chat"),
+			"auto_job":     cfg.LLM.RouteProfile("auto_job"),
+			"llm_wrap":     cfg.LLM.RouteProfile("llm_wrap"),
+		}
+		router, err := llm.NewRouter(profiles, routes, cfg.LLM.RouteProfile("escalate"))
+		if err != nil {
+			log.Fatalf("init llm router: %v", err)
+		}
+		agent, err := core.NewAgentWithRouter(engine, router)
 		if err != nil {
 			log.Fatalf("init agent: %v", err)
 		}
 		engine.SetAgent(agent)
-		log.Printf("agent initialized (provider=%s, model=%s, daily_limit=%d)", cfg.LLM.Provider, cfg.LLM.Model, cfg.LLM.DailyCallLimit)
+		log.Printf("agent initialized (%s, daily_limit=%d)", router.Summary(), cfg.LLM.DailyCallLimit)
 	} else {
 		log.Printf("LLM_API_KEY is not set; Agent disabled (fixed commands and direct jobs remain active)")
 	}

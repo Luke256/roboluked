@@ -21,10 +21,18 @@ paths:
   job_secrets_file: "./custom-data/job_secrets.env"
 
 llm:
-  provider: "gemini"
-  model: "gemini-2.5-flash"
   daily_call_limit: 50
   agent_max_steps_auto: 3
+  models:
+    fast:
+      provider: "gemini"
+      model: "gemini-3.5-flash-lite"
+    strong:
+      provider: "gemini"
+      model: "gemini-3.8-flash"
+  routes:
+    auto_job: "strong"
+    escalate: "strong"
 
 bot:
   names: ["相棒", "ルーク"]
@@ -75,8 +83,20 @@ runner:
 	if cfg.Paths.DataDir != "./custom-data" {
 		t.Errorf("Paths.DataDir = %q", cfg.Paths.DataDir)
 	}
-	if cfg.LLM.Provider != "gemini" || cfg.LLM.DailyCallLimit != 50 {
-		t.Errorf("LLM = %+v", cfg.LLM)
+	if cfg.LLM.DailyCallLimit != 50 || cfg.LLM.AgentMaxStepsAuto != 3 {
+		t.Errorf("LLM limits = %+v", cfg.LLM)
+	}
+	if cfg.LLM.Models["fast"].Provider != "gemini" || cfg.LLM.Models["fast"].Model != "gemini-3.5-flash-lite" {
+		t.Errorf("LLM.Models[fast] = %+v", cfg.LLM.Models["fast"])
+	}
+	if cfg.LLM.Models["strong"].Model != "gemini-3.8-flash" {
+		t.Errorf("LLM.Models[strong] = %+v", cfg.LLM.Models["strong"])
+	}
+	if cfg.LLM.RouteProfile("chat") != "fast" || cfg.LLM.RouteProfile("ambient_chat") != "fast" || cfg.LLM.RouteProfile("llm_wrap") != "fast" {
+		t.Errorf("expected unspecified routes to default to fast, got %+v", cfg.LLM.Routes)
+	}
+	if cfg.LLM.RouteProfile("auto_job") != "strong" || cfg.LLM.RouteProfile("escalate") != "strong" {
+		t.Errorf("expected auto_job and escalate routes to be strong, got %+v", cfg.LLM.Routes)
 	}
 	if !reflect.DeepEqual(cfg.Bot.Names, []string{"相棒", "ルーク"}) {
 		t.Errorf("Bot.Names = %v", cfg.Bot.Names)
@@ -161,6 +181,10 @@ func TestLoadConfigValidationErrors(t *testing.T) {
 		{name: "non-positive timeout", yaml: "runner:\n  default_timeout_seconds: 0\n"},
 		{name: "non-positive attachment max size", yaml: "attachments:\n  max_file_size_bytes: 0\n"},
 		{name: "non-positive attachment ttl", yaml: "attachments:\n  ttl_hours: 0\n"},
+		{name: "missing fast default profile", yaml: "llm:\n  models:\n    strong:\n      provider: \"gemini\"\n      model: \"gemini-3.8-flash\"\n"},
+		{name: "unknown route profile", yaml: "llm:\n  models:\n    fast:\n      provider: \"gemini\"\n      model: \"gemini-3.5-flash-lite\"\n  routes:\n    auto_job: \"missing\"\n"},
+		{name: "unknown escalate profile", yaml: "llm:\n  models:\n    fast:\n      provider: \"gemini\"\n      model: \"gemini-3.5-flash-lite\"\n  routes:\n    escalate: \"missing\"\n"},
+		{name: "empty model name", yaml: "llm:\n  models:\n    fast:\n      provider: \"gemini\"\n      model: \"\"\n"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -12,10 +12,21 @@ paths:
   job_secrets_file: "./data/job_secrets.env"
 
 llm:
-  provider: "gemini"            # 現在対応しているプロバイダは "gemini" のみ
-  model: "gemini-2.5-flash"
-  daily_call_limit: 100         # 1日の最大呼び出し回数（サーキットブレーカー）
+  daily_call_limit: 100         # 1日の最大呼び出し回数（全モデル合算サーキットブレーカー）
   agent_max_steps_auto: 5       # 自律起動 (mode: "agent") 時の最大ツール呼び出し回数
+  models:                       # 名前付きモデルプロファイル（現在対応しているプロバイダは "gemini" のみ）
+    fast:
+      provider: "gemini"
+      model: "gemini-3.5-flash-lite"
+    strong:
+      provider: "gemini"
+      model: "gemini-4-hydrogen"
+  routes:                       # 用途別の割り当て（省略した用途はすべて "fast"、escalate は省略時無効）
+    chat: "fast"
+    ambient_chat: "fast"
+    auto_job: "fast"
+    llm_wrap: "fast"
+    escalate: "strong"          # 複雑な依頼・コード生成時などの動的ハンドオフ先
 
 bot:
   names: ["ろぼるーく", "るーく"] # メンション以外に反応する呼び名

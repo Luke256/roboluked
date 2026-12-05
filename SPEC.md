@@ -94,10 +94,21 @@ paths:
   job_secrets_file: "./data/job_secrets.env"
 
 llm:
-  provider: "openai_compatible" # または gemini / anthropic 等
-  model: "gpt-4o-mini"
-  daily_call_limit: 100         # APIコスト暴走防止のサーキットブレーカー
+  daily_call_limit: 100         # APIコスト暴走防止のサーキットブレーカー（全モデル合算）
   agent_max_steps_auto: 5       # 自律起動(mode: "agent")時の最大ツール呼び出し回数
+  models:                       # 名前付きモデルプロファイル
+    fast:
+      provider: "gemini"
+      model: "gemini-3.5-flash-lite"
+    strong:
+      provider: "gemini"
+      model: "gemini-3.8-flash"
+  routes:                       # 用途別割り当て（省略した用途はすべて "fast"、escalate は省略時無効）
+    chat: "fast"
+    ambient_chat: "fast"
+    auto_job: "fast"
+    llm_wrap: "fast"
+    escalate: "strong"          # 複雑な相談・コード生成時の動的ハンドオフ先
 
 bot:
   names: ["相棒", "アシスタント"] # メンション以外に反応する呼び名
@@ -259,6 +270,8 @@ type Reply struct {
 ```
 * 通常返信（`reply`）は JSON で包まず通常のプレーンテキストとして返す。
 * リアクションのみ（`react`）および沈黙終了（`silent`）はそれぞれ終端ツール `react_message` / `stay_silent` を呼び出して表現する（`auto_job` では `stay_silent` のみ提供）。
+* **マルチモデル・動的ハンドオフ（`escalate_model`）:** `llm.routes.escalate` が初期ルートと異なるプロファイルを指している場合、初期モデル（例: `fast`）には `escalate_model` ツールが付与される。ジョブ/カスタムツールの新規作成・修正や複雑な推論が必要な場面では初期モデルが1ターン1回限り上位モデルへ引き継ぐ（1ステップ目なら初期入力からクリーン再実行、ツール実行後なら結果要約を引き継いで続行）。
+* **Implicit Context Caching 最適化:** `systemInstruction` は完全固定ルール → 半固定情報（登録済みジョブ・記憶）の順で構成し、`chat` と `ambient_chat` で共通化する。現在時刻・直近タイムライン・チャンネル直近ログ・常時反応フラグなどの毎ターン変動する文脈は `contents`（ユーザーメッセージ側）に配置する。
 
 ### Agent に提供する標準ツール（ToolRegistry）
 * `list_jobs` / `read_job`: ジョブ一覧・コード・ログの参照

@@ -30,7 +30,10 @@ func newTestAgentEnv(t *testing.T, client llm.Client, mutateCfg func(*config.Con
 	cfg.Paths.JobsDir = filepath.Join(root, "jobs")
 	cfg.Paths.UVCacheDir = filepath.Join(root, "uv-cache")
 	cfg.Paths.JobSecretsFile = filepath.Join(root, "data", "job_secrets.env")
-	cfg.LLM.Model = "gemini-3.5-flash-lite"
+	cfg.LLM.Models[config.DefaultLLMModelProfile] = config.LLMModelConfig{
+		Provider: "gemini",
+		Model:    "gemini-3.5-flash-lite",
+	}
 	if mutateCfg != nil {
 		mutateCfg(cfg)
 	}
