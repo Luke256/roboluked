@@ -23,7 +23,7 @@ const (
 	ToolNameStaySilent    = "stay_silent"
 	ToolNameEscalateModel = "escalate_model"
 
-	defaultChatMaxSteps = 10
+	defaultChatMaxSteps = 20
 )
 
 // ErrAgentMaxStepsExceeded is returned when an Agent tool loop hits its configured step cap
@@ -104,6 +104,10 @@ func NewAgentWithRouter(eng *Engine, router *llm.Router, opts ...AgentOption) (*
 }
 
 func newAgentInternal(eng *Engine, client llm.Client, router *llm.Router, opts ...AgentOption) *Agent {
+	chatMaxSteps := defaultChatMaxSteps
+	if eng.Config() != nil && eng.Config().LLM.AgentMaxStepsChat > 0 {
+		chatMaxSteps = eng.Config().LLM.AgentMaxStepsChat
+	}
 	a := &Agent{
 		cfg:           eng.Config(),
 		db:            eng.DB(),
@@ -113,7 +117,7 @@ func newAgentInternal(eng *Engine, client llm.Client, router *llm.Router, opts .
 		loc:           eng.loc,
 		now:           eng.now,
 		fetchMaxChars: DefaultFetchMaxChars,
-		chatMaxSteps:  defaultChatMaxSteps,
+		chatMaxSteps:  chatMaxSteps,
 	}
 	for _, opt := range opts {
 		opt(a)
@@ -445,7 +449,7 @@ func (a *Agent) runToolLoop(
 	snap promptSnapshot,
 	sysPrompt string,
 	initialUserText string,
-	maxToolSteps int,
+	maxToolRounds int,
 	rec *traceRecorder,
 ) (Reply, error) {
 	baseToolDefs := a.tools.Definitions()
@@ -457,10 +461,10 @@ func (a *Agent) runToolLoop(
 		{Role: llm.RoleUser, Text: initialUserText},
 	}
 	var executedHistory []handoffToolRecord
-	executedTools := 0
+	toolRounds := 0
 	stepNum := 0
 
-	for executedTools < maxToolSteps {
+	for toolRounds < maxToolRounds {
 		stepNum++
 		stepStart := time.Now()
 		resp, err := activeTarget.Client.Generate(ctx, llm.GenerateRequest{
@@ -574,20 +578,6 @@ func (a *Agent) runToolLoop(
 					})
 					continue
 				}
-				if executedTools >= maxToolSteps {
-					step.ToolResults = append(step.ToolResults, TraceToolResult{
-						Name:     tc.Name,
-						Rejected: true,
-						Error:    "tool call limit reached",
-					})
-					executedHistory = append(executedHistory, handoffToolRecord{
-						Name:  tc.Name,
-						Args:  tc.Args,
-						Error: "tool call limit reached",
-					})
-					continue
-				}
-				executedTools++
 				toolStart := time.Now()
 				out, execErr := a.tools.Execute(ctx, tc.Name, tc.Args)
 				toolDurationMS := time.Since(toolStart).Milliseconds()
@@ -612,6 +602,9 @@ func (a *Agent) runToolLoop(
 				}
 				step.ToolResults = append(step.ToolResults, traceRes)
 			}
+			if hasRegularInTurn {
+				toolRounds++
+			}
 			rec.recordStep(step)
 			activeTarget = *escalateTarget
 			escalated = true
@@ -632,10 +625,9 @@ func (a *Agent) runToolLoop(
 			ProviderParts: resp.ProviderParts,
 		})
 
-		// Execute regular tool calls individually up to maxToolSteps; excess calls in the same turn
-		// are rejected without execution while preserving 1:1 functionResponse pairing.
-		// Terminal response action tools (react_message / stay_silent) do not consume tool steps
-		// and end the loop once all regular tool calls in the same turn succeed.
+		// Execute all regular tool calls requested in this round together (parallel calls count
+		// as one round rather than truncating mid-turn). Terminal response action tools
+		// (react_message / stay_silent) end the loop once all regular tool calls in the turn succeed.
 		type pendingTerminal struct {
 			idx int
 			tc  llm.ToolCall
@@ -643,10 +635,12 @@ func (a *Agent) runToolLoop(
 		results := make([]llm.ToolResult, 0, len(resp.ToolCalls))
 		var terminals []pendingTerminal
 		regularToolErr := false
+		executedRegularInTurn := false
 		for idx, tc := range resp.ToolCalls {
 			if tc.Name == ToolNameEscalateModel {
 				// Defensive: escalate_model called when unavailable or already escalated.
 				regularToolErr = true
+				executedRegularInTurn = true
 				errMsg := "model escalation is not available or already performed in this turn"
 				results = append(results, llm.ToolResult{
 					CallID:  tc.ID,
@@ -668,21 +662,7 @@ func (a *Agent) runToolLoop(
 				})
 				continue
 			}
-			if executedTools >= maxToolSteps {
-				regularToolErr = true
-				results = append(results, llm.ToolResult{
-					CallID:  tc.ID,
-					Name:    tc.Name,
-					Content: map[string]any{"error": "tool call limit reached"},
-				})
-				step.ToolResults = append(step.ToolResults, TraceToolResult{
-					Name:     tc.Name,
-					Rejected: true,
-					Error:    "tool call limit reached",
-				})
-				continue
-			}
-			executedTools++
+			executedRegularInTurn = true
 			toolStart := time.Now()
 			out, execErr := a.tools.Execute(ctx, tc.Name, tc.Args)
 			toolDurationMS := time.Since(toolStart).Milliseconds()
@@ -742,7 +722,7 @@ func (a *Agent) runToolLoop(
 			for _, pt := range terminals {
 				resMap := map[string]any{
 					"deferred": true,
-					"reason":   "another tool call in the same turn failed or reached the step limit",
+					"reason":   "another tool call in the same turn failed",
 				}
 				results[pt.idx].Content = resMap
 				step.ToolResults = append(step.ToolResults, TraceToolResult{
@@ -751,6 +731,9 @@ func (a *Agent) runToolLoop(
 				})
 			}
 		}
+		if executedRegularInTurn {
+			toolRounds++
+		}
 		rec.recordStep(step)
 		messages = append(messages, llm.Message{
 			Role:        llm.RoleTool,
@@ -758,7 +741,8 @@ func (a *Agent) runToolLoop(
 		})
 	}
 
-	// Maximum tool calls exhausted: make one final tool-less call to synthesize an answer.
+	// Maximum tool rounds exhausted: make one final call keeping the exact same Tools prefix
+	// so Gemini Implicit Context Caching remains warm, while instructing the model not to call tools.
 	stepNum++
 	finalMsgs := append(messages, llm.Message{
 		Role: llm.RoleUser,
@@ -768,7 +752,7 @@ func (a *Agent) runToolLoop(
 	finalResp, err := activeTarget.Client.Generate(ctx, llm.GenerateRequest{
 		SystemPrompt: sysPrompt,
 		Messages:     finalMsgs,
-		Tools:        nil,
+		Tools:        toolDefs,
 	})
 	finalStep := TraceStep{
 		Step:       stepNum,
@@ -793,7 +777,7 @@ func (a *Agent) runToolLoop(
 	}
 	rec.recordStep(finalStep)
 	if len(finalResp.ToolCalls) > 0 || strings.TrimSpace(finalResp.Text) == "" {
-		return Reply{}, fmt.Errorf("%w (max %d tool calls)", ErrAgentMaxStepsExceeded, maxToolSteps)
+		return Reply{}, fmt.Errorf("%w (max %d tool rounds)", ErrAgentMaxStepsExceeded, maxToolRounds)
 	}
 	return parseReply(finalResp.Text), nil
 }

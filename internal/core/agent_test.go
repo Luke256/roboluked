@@ -237,21 +237,22 @@ print(json.dumps({"notify": True, "message": "msg leak " + sec, "data": {"token"
 	}
 }
 
-func TestAgentAutoJobCountsIndividualToolCalls(t *testing.T) {
+func TestAgentParallelToolCallsCountAsSingleRound(t *testing.T) {
 	cfg := setupTestEnv(t)
-	cfg.LLM.AgentMaxStepsAuto = 2
+	cfg.LLM.AgentMaxStepsAuto = 1
 	eng, _ := newTestEngine(t, cfg)
 	ctx := context.Background()
 
-	// Single model response requests 3 save_memory tool calls at once, while cap is 2.
+	// Single model response requests 3 parallel save_memory tool calls in 1 round (cap is 1 round).
+	// All 3 parallel calls execute without mid-turn truncation, then finalization runs with Tools intact.
 	mock := &scriptedLLM{
 		responses: []llm.GenerateResponse{
 			{ToolCalls: []llm.ToolCall{
 				{Name: "save_memory", Args: map[string]any{"category": "fact", "content": "fact-1"}},
 				{Name: "save_memory", Args: map[string]any{"category": "fact", "content": "fact-2"}},
-				{Name: "save_memory", Args: map[string]any{"category": "fact", "content": "fact-3-must-not-run"}},
+				{Name: "save_memory", Args: map[string]any{"category": "fact", "content": "fact-3"}},
 			}},
-			{Text: `{"action":"reply","text":"2件だけ保存して終了"}`},
+			{Text: "3件すべて保存して終了したよ！"},
 		},
 	}
 
@@ -263,30 +264,30 @@ func TestAgentAutoJobCountsIndividualToolCalls(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunAutoJob: %v", err)
 	}
-	if reply.Action != ReplyActionReply || reply.Text != "2件だけ保存して終了" {
+	if reply.Action != ReplyActionReply || reply.Text != "3件すべて保存して終了したよ！" {
 		t.Fatalf("reply = %+v", reply)
 	}
 
-	// Verify strictly 2 tool calls executed (3rd was blocked without executing).
+	// All 3 parallel tool calls must have executed cleanly in that single round.
 	mems, err := eng.DB().ListActiveMemories(ctx, time.Now().UTC())
 	if err != nil {
 		t.Fatalf("ListActiveMemories: %v", err)
 	}
-	if len(mems) != 2 {
-		t.Fatalf("saved memories = %d, want 2 (got %+v)", len(mems), mems)
+	if len(mems) != 3 {
+		t.Fatalf("saved memories = %d, want 3 (got %+v)", len(mems), mems)
 	}
 
-	// Finalization call must have no tools and must include 3 matching ToolResults (3rd with limit error).
+	// Finalization call keeps the exact same Tools slice as round 1 to preserve Implicit Context Caching.
 	reqs := mock.Requests()
 	if len(reqs) != 2 {
 		t.Fatalf("LLM calls = %d, want 2", len(reqs))
 	}
-	if len(reqs[1].Tools) != 0 {
-		t.Errorf("finalization call must pass 0 tools, got %d", len(reqs[1].Tools))
+	if len(reqs[1].Tools) != len(reqs[0].Tools) {
+		t.Errorf("finalization call tools len = %d, want %d (must match prior round for cache hits)", len(reqs[1].Tools), len(reqs[0].Tools))
 	}
 	toolTurn := reqs[1].Messages[2]
-	if len(toolTurn.ToolResults) != 3 || toolTurn.ToolResults[2].Content["error"] != "tool call limit reached" {
-		t.Errorf("unexpected tool results on cap: %+v", toolTurn.ToolResults)
+	if len(toolTurn.ToolResults) != 3 || toolTurn.ToolResults[2].Content["error"] != nil {
+		t.Errorf("unexpected tool results on parallel round: %+v", toolTurn.ToolResults)
 	}
 }
 
@@ -447,10 +448,10 @@ func TestAgentAutoJobMaxStepsLimit(t *testing.T) {
 	}
 	reqs1 := mock1.Requests()
 	if len(reqs1) != 3 {
-		t.Fatalf("LLM calls = %d, want 3 (2 tool steps + 1 tool-less finalize)", len(reqs1))
+		t.Fatalf("LLM calls = %d, want 3 (2 tool rounds + 1 final synthesis)", len(reqs1))
 	}
-	if len(reqs1[2].Tools) != 0 {
-		t.Errorf("final synthesis call must pass no tools, got %d", len(reqs1[2].Tools))
+	if len(reqs1[2].Tools) != len(reqs1[0].Tools) {
+		t.Errorf("final synthesis call tools len = %d, want %d (must keep tools for cache hit)", len(reqs1[2].Tools), len(reqs1[0].Tools))
 	}
 
 	// Case 2: Model stubbornly keeps emitting tool calls even on finalization -> ErrAgentMaxStepsExceeded.
@@ -465,7 +466,30 @@ func TestAgentAutoJobMaxStepsLimit(t *testing.T) {
 		t.Fatalf("err = %v, want ErrAgentMaxStepsExceeded", err)
 	}
 	if len(mock2.Requests()) != 3 {
-		t.Errorf("LLM calls = %d, want 3 (2 steps + 1 finalization)", len(mock2.Requests()))
+		t.Errorf("LLM calls = %d, want 3 (2 rounds + 1 finalization)", len(mock2.Requests()))
+	}
+
+	// Case 3: Chat mode respects cfg.LLM.AgentMaxStepsChat.
+	cfgChat := setupTestEnv(t)
+	cfgChat.LLM.AgentMaxStepsChat = 2
+	engChat, _ := newTestEngine(t, cfgChat)
+	mockChat := &scriptedLLM{
+		responses: []llm.GenerateResponse{
+			{ToolCalls: []llm.ToolCall{{Name: "list_jobs"}}},
+			{ToolCalls: []llm.ToolCall{{Name: "list_jobs"}}},
+			{Text: "チャット上限2ラウンドでまとめたよ"},
+		},
+	}
+	agentChat, err := NewAgent(engChat, mockChat)
+	if err != nil {
+		t.Fatalf("NewAgent chat: %v", err)
+	}
+	chatReply, err := agentChat.RunChat(ctx, "確認して", 0)
+	if err != nil || chatReply.Text != "チャット上限2ラウンドでまとめたよ" {
+		t.Fatalf("RunChat = (%+v, %v)", chatReply, err)
+	}
+	if len(mockChat.Requests()) != 3 {
+		t.Errorf("chat LLM calls = %d, want 3 (2 rounds + 1 finalization)", len(mockChat.Requests()))
 	}
 }
 

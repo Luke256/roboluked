@@ -22,6 +22,7 @@ paths:
 
 llm:
   daily_call_limit: 50
+  agent_max_steps_chat: 15
   agent_max_steps_auto: 3
   models:
     fast:
@@ -83,7 +84,7 @@ runner:
 	if cfg.Paths.DataDir != "./custom-data" {
 		t.Errorf("Paths.DataDir = %q", cfg.Paths.DataDir)
 	}
-	if cfg.LLM.DailyCallLimit != 50 || cfg.LLM.AgentMaxStepsAuto != 3 {
+	if cfg.LLM.DailyCallLimit != 50 || cfg.LLM.AgentMaxStepsChat != 15 || cfg.LLM.AgentMaxStepsAuto != 3 {
 		t.Errorf("LLM limits = %+v", cfg.LLM)
 	}
 	if cfg.LLM.Models["fast"].Provider != "gemini" || cfg.LLM.Models["fast"].Model != "gemini-3.5-flash-lite" {
@@ -185,6 +186,7 @@ func TestLoadConfigValidationErrors(t *testing.T) {
 		{name: "unknown route profile", yaml: "llm:\n  models:\n    fast:\n      provider: \"gemini\"\n      model: \"gemini-3.5-flash-lite\"\n  routes:\n    auto_job: \"missing\"\n"},
 		{name: "unknown escalate profile", yaml: "llm:\n  models:\n    fast:\n      provider: \"gemini\"\n      model: \"gemini-3.5-flash-lite\"\n  routes:\n    escalate: \"missing\"\n"},
 		{name: "empty model name", yaml: "llm:\n  models:\n    fast:\n      provider: \"gemini\"\n      model: \"\"\n"},
+		{name: "non-positive chat max steps", yaml: "llm:\n  agent_max_steps_chat: 0\n"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

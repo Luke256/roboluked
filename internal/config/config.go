@@ -53,6 +53,7 @@ type LLMConfig struct {
 	Models            map[string]LLMModelConfig `yaml:"models"`
 	Routes            LLMRoutesConfig           `yaml:"routes"`
 	DailyCallLimit    int                       `yaml:"daily_call_limit"`
+	AgentMaxStepsChat int                       `yaml:"agent_max_steps_chat"`
 	AgentMaxStepsAuto int                       `yaml:"agent_max_steps_auto"`
 }
 
@@ -63,6 +64,7 @@ func (l *LLMConfig) UnmarshalYAML(value *yaml.Node) error {
 		Models            map[string]LLMModelConfig `yaml:"models"`
 		Routes            *LLMRoutesConfig          `yaml:"routes"`
 		DailyCallLimit    *int                      `yaml:"daily_call_limit"`
+		AgentMaxStepsChat *int                      `yaml:"agent_max_steps_chat"`
 		AgentMaxStepsAuto *int                      `yaml:"agent_max_steps_auto"`
 	}
 	var raw rawLLMConfig
@@ -89,6 +91,9 @@ func (l *LLMConfig) UnmarshalYAML(value *yaml.Node) error {
 	}
 	if raw.DailyCallLimit != nil {
 		l.DailyCallLimit = *raw.DailyCallLimit
+	}
+	if raw.AgentMaxStepsChat != nil {
+		l.AgentMaxStepsChat = *raw.AgentMaxStepsChat
 	}
 	if raw.AgentMaxStepsAuto != nil {
 		l.AgentMaxStepsAuto = *raw.AgentMaxStepsAuto
@@ -246,6 +251,7 @@ func Default() *Config {
 				LLMWrap:     DefaultLLMModelProfile,
 			},
 			DailyCallLimit:    100,
+			AgentMaxStepsChat: 20,
 			AgentMaxStepsAuto: 5,
 		},
 		Bot: BotConfig{
@@ -396,6 +402,9 @@ func (c *Config) Validate() error {
 	}
 	if c.LLM.DailyCallLimit < 0 {
 		return errors.New("llm.daily_call_limit must be non-negative")
+	}
+	if c.LLM.AgentMaxStepsChat <= 0 {
+		return errors.New("llm.agent_max_steps_chat must be positive")
 	}
 	if c.LLM.AgentMaxStepsAuto <= 0 {
 		return errors.New("llm.agent_max_steps_auto must be positive")
