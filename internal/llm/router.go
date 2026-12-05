@@ -70,12 +70,16 @@ func NewRouter(profiles map[string]ModelTarget, routes map[string]string, escala
 }
 
 // ForMode resolves the configured ModelTarget for an Agent execution mode
-// ("chat", "ambient_chat", "auto_job", "llm_wrap"). Unmapped modes fall back to "fast".
+// ("chat", "ambient_chat", "auto_job", "llm_wrap", "search").
+// Unmapped modes fall back to "fast" (except "search", which prefers escalate when configured).
 func (r *Router) ForMode(mode string) (ModelTarget, error) {
 	if r == nil {
 		return ModelTarget{}, errors.New("llm router is nil")
 	}
 	profile := r.routes[mode]
+	if profile == "" && mode == "search" && r.escalate != "" {
+		profile = r.escalate
+	}
 	if profile == "" {
 		profile = "fast"
 	}
@@ -117,8 +121,8 @@ func (r *Router) Summary() string {
 		}
 	}
 
-	routeParts := make([]string, 0, 5)
-	for _, mode := range []string{"chat", "ambient_chat", "auto_job", "llm_wrap"} {
+	routeParts := make([]string, 0, 6)
+	for _, mode := range []string{"chat", "ambient_chat", "auto_job", "llm_wrap", "search"} {
 		if p := r.routes[mode]; p != "" {
 			routeParts = append(routeParts, fmt.Sprintf("%s->%s", mode, p))
 		}

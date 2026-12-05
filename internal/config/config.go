@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 	_ "time/tzdata"
@@ -14,16 +15,58 @@ import (
 
 // Config holds non-secret Core configuration loaded from config.yaml.
 type Config struct {
-	Timezone    string            `yaml:"timezone"`
-	Paths       PathsConfig       `yaml:"paths"`
-	LLM         LLMConfig         `yaml:"llm"`
-	Bot         BotConfig         `yaml:"bot"`
-	Dispatcher  DispatcherConfig  `yaml:"dispatcher"`
-	Discord     DiscordConfig     `yaml:"discord"`
-	Webhook     WebhookConfig     `yaml:"webhook"`
-	Runner      RunnerConfig      `yaml:"runner"`
-	Attachments AttachmentsConfig `yaml:"attachments"`
-	AgentTrace  AgentTraceConfig  `yaml:"agent_trace"`
+	Timezone    string                   `yaml:"timezone"`
+	Paths       PathsConfig              `yaml:"paths"`
+	LLM         LLMConfig                `yaml:"llm"`
+	Bot         BotConfig                `yaml:"bot"`
+	Channels    map[string]ChannelConfig `yaml:"channels"`
+	Dispatcher  DispatcherConfig         `yaml:"dispatcher"`
+	Discord     DiscordConfig            `yaml:"discord"`
+	TraQ        TraQConfig               `yaml:"traq"`
+	Webhook     WebhookConfig            `yaml:"webhook"`
+	Runner      RunnerConfig             `yaml:"runner"`
+	Attachments AttachmentsConfig        `yaml:"attachments"`
+	AgentTrace  AgentTraceConfig         `yaml:"agent_trace"`
+}
+
+// ChannelTarget binds a logical channel to a concrete frontend adapter and channel ID.
+type ChannelTarget struct {
+	Frontend  string `yaml:"frontend"`
+	ChannelID string `yaml:"channel_id"`
+}
+
+// ChannelConfig defines a logical notification/conversation channel in config.yaml.
+// Either (Frontend, ChannelID) for a single target or Targets for multi-target fan-out may be used.
+// Listen and AlwaysRespond control inbound message handling (primarily for Discord; traQ controls
+// scope via joined channels). AlwaysRespond implies Listen.
+type ChannelConfig struct {
+	Description   string          `yaml:"description,omitempty"`
+	Frontend      string          `yaml:"frontend,omitempty"`
+	ChannelID     string          `yaml:"channel_id,omitempty"`
+	Targets       []ChannelTarget `yaml:"targets,omitempty"`
+	Listen        bool            `yaml:"listen,omitempty"`
+	AlwaysRespond bool            `yaml:"always_respond,omitempty"`
+}
+
+// ResolvedTargets returns the normalized concrete targets for this logical channel.
+func (c ChannelConfig) ResolvedTargets() []ChannelTarget {
+	if len(c.Targets) > 0 {
+		out := make([]ChannelTarget, 0, len(c.Targets))
+		for _, t := range c.Targets {
+			fe := strings.ToLower(strings.TrimSpace(t.Frontend))
+			id := strings.TrimSpace(t.ChannelID)
+			if fe != "" && id != "" {
+				out = append(out, ChannelTarget{Frontend: fe, ChannelID: id})
+			}
+		}
+		return out
+	}
+	fe := strings.ToLower(strings.TrimSpace(c.Frontend))
+	id := strings.TrimSpace(c.ChannelID)
+	if fe != "" && id != "" {
+		return []ChannelTarget{{Frontend: fe, ChannelID: id}}
+	}
+	return nil
 }
 
 type PathsConfig struct {
@@ -46,6 +89,7 @@ type LLMRoutesConfig struct {
 	AmbientChat string `yaml:"ambient_chat"`
 	AutoJob     string `yaml:"auto_job"`
 	LLMWrap     string `yaml:"llm_wrap"`
+	Search      string `yaml:"search"`
 	Escalate    string `yaml:"escalate"`
 }
 
@@ -87,6 +131,7 @@ func (l *LLMConfig) UnmarshalYAML(value *yaml.Node) error {
 		if strings.TrimSpace(raw.Routes.LLMWrap) != "" {
 			l.Routes.LLMWrap = strings.TrimSpace(raw.Routes.LLMWrap)
 		}
+		l.Routes.Search = strings.TrimSpace(raw.Routes.Search)
 		l.Routes.Escalate = strings.TrimSpace(raw.Routes.Escalate)
 	}
 	if raw.DailyCallLimit != nil {
@@ -115,6 +160,11 @@ func (l LLMConfig) RouteProfile(mode string) string {
 		p = strings.TrimSpace(l.Routes.AutoJob)
 	case "llm_wrap":
 		p = strings.TrimSpace(l.Routes.LLMWrap)
+	case "search":
+		p = strings.TrimSpace(l.Routes.Search)
+		if p == "" {
+			p = strings.TrimSpace(l.Routes.Escalate)
+		}
 	case "escalate":
 		return strings.TrimSpace(l.Routes.Escalate)
 	}
@@ -135,15 +185,20 @@ func (l LLMConfig) ModelForRoute(mode string) (string, LLMModelConfig, bool) {
 }
 
 type BotConfig struct {
-	Names              []string `yaml:"names"`
-	HistoryLimit       int      `yaml:"history_limit"`
-	HistoryMaxAgeHours int      `yaml:"history_max_age_hours"`
+	Names                     []string `yaml:"names"`
+	HistoryLimit              int      `yaml:"history_limit"`
+	CrossFrontendHistoryLimit int      `yaml:"cross_frontend_history_limit"`
+	HistoryMaxAgeHours        int      `yaml:"history_max_age_hours"`
 }
 
 type DispatcherConfig struct {
 	QuietHours            QuietHoursConfig `yaml:"quiet_hours"`
 	CasualCooldownMinutes int              `yaml:"casual_cooldown_minutes"`
 	CasualDailyLimit      int              `yaml:"casual_daily_limit"`
+	DefaultChannel        string           `yaml:"default_channel"`
+	ApprovalChannel       string           `yaml:"approval_channel"`
+	SystemLogChannel      string           `yaml:"system_log_channel"`
+	UrgentChannel         string           `yaml:"urgent_channel"`
 }
 
 type QuietHoursConfig struct {
@@ -153,40 +208,32 @@ type QuietHoursConfig struct {
 }
 
 type DiscordConfig struct {
-	Enabled                 bool              `yaml:"enabled"`
-	NotificationChannels    map[string]string `yaml:"notification_channels"`
-	AllowedUserIDs          []string          `yaml:"allowed_user_ids"`
-	AllowedChannelIDs       []string          `yaml:"allowed_channel_ids"`
-	AlwaysRespondChannelIDs []string          `yaml:"always_respond_channel_ids"`
+	Enabled        bool     `yaml:"enabled"`
+	AllowedUserIDs []string `yaml:"allowed_user_ids"`
 }
 
-// UnmarshalYAML loads DiscordConfig, falling back to the legacy "channels" key
-// when "notification_channels" is not specified.
-func (d *DiscordConfig) UnmarshalYAML(value *yaml.Node) error {
-	type rawDiscordConfig struct {
-		Enabled                 bool              `yaml:"enabled"`
-		NotificationChannels    map[string]string `yaml:"notification_channels"`
-		LegacyChannels          map[string]string `yaml:"channels"`
-		AllowedUserIDs          []string          `yaml:"allowed_user_ids"`
-		AllowedChannelIDs       []string          `yaml:"allowed_channel_ids"`
-		AlwaysRespondChannelIDs []string          `yaml:"always_respond_channel_ids"`
-	}
-	var raw rawDiscordConfig
-	if err := value.Decode(&raw); err != nil {
-		return err
-	}
-	d.Enabled = raw.Enabled
-	d.AllowedUserIDs = raw.AllowedUserIDs
-	d.AllowedChannelIDs = raw.AllowedChannelIDs
-	d.AlwaysRespondChannelIDs = raw.AlwaysRespondChannelIDs
-	if len(raw.NotificationChannels) > 0 {
-		d.NotificationChannels = raw.NotificationChannels
-	} else if len(raw.LegacyChannels) > 0 {
-		d.NotificationChannels = raw.LegacyChannels
-	} else {
-		d.NotificationChannels = map[string]string{}
-	}
-	return nil
+type TraQConfig struct {
+	Enabled             bool             `yaml:"enabled"`
+	Origin              string           `yaml:"origin"`
+	AllowedUserIDs      []string         `yaml:"allowed_user_ids"`
+	LLMTriggerWords     []string         `yaml:"llm_trigger_words"`
+	AllowDirectMessages bool             `yaml:"allow_direct_messages"`
+	StartupChannelID    string           `yaml:"startup_channel_id"`
+	StartupMessage      string           `yaml:"startup_message"`
+	ShutdownMessage     string           `yaml:"shutdown_message"`
+	Markov              TraQMarkovConfig `yaml:"markov"`
+}
+
+type TraQMarkovConfig struct {
+	Enabled              bool     `yaml:"enabled"`
+	MessagesDBPath       string   `yaml:"messages_db_path"`
+	UserDictPath         string   `yaml:"user_dict_path"`
+	OwnerUserID          string   `yaml:"owner_user_id"`
+	HealthCheckChannelID string   `yaml:"health_check_channel_id"`
+	CallingTriggers      []string `yaml:"calling_triggers"`
+	RandomReplyPercent   int      `yaml:"random_reply_percent"`
+	MaxTokens            int      `yaml:"max_tokens"`
+	MeowEnabled          bool     `yaml:"meow_enabled"`
 }
 
 type WebhookConfig struct {
@@ -222,9 +269,10 @@ type AgentTraceConfig struct {
 // CoreSecrets holds secrets exclusively for the Core process.
 // These are loaded from process environment variables and never passed to jobs.
 type CoreSecrets struct {
-	DiscordBotToken string
-	LLMAPIKey       string
-	WebhookToken    string
+	DiscordBotToken    string
+	TraQBotAccessToken string
+	LLMAPIKey          string
+	WebhookToken       string
 }
 
 // Default returns a Config populated with SPEC.md defaults.
@@ -255,10 +303,12 @@ func Default() *Config {
 			AgentMaxStepsAuto: 5,
 		},
 		Bot: BotConfig{
-			Names:              []string{"相棒", "アシスタント"},
-			HistoryLimit:       30,
-			HistoryMaxAgeHours: 24,
+			Names:                     []string{"相棒", "アシスタント"},
+			HistoryLimit:              30,
+			CrossFrontendHistoryLimit: 10,
+			HistoryMaxAgeHours:        24,
 		},
+		Channels: map[string]ChannelConfig{},
 		Dispatcher: DispatcherConfig{
 			QuietHours: QuietHoursConfig{
 				Enabled: true,
@@ -269,8 +319,23 @@ func Default() *Config {
 			CasualDailyLimit:      5,
 		},
 		Discord: DiscordConfig{
-			Enabled:              false,
-			NotificationChannels: map[string]string{},
+			Enabled: false,
+		},
+		TraQ: TraQConfig{
+			Enabled:             false,
+			Origin:              "wss://q.trap.jp",
+			AllowDirectMessages: true,
+			StartupMessage:      ":okita-nya:",
+			ShutdownMessage:     ":zzz:",
+			Markov: TraQMarkovConfig{
+				Enabled:            false,
+				MessagesDBPath:     "./data/traq_messages.db",
+				UserDictPath:       "./data/stamps.txt",
+				CallingTriggers:    []string{"ろぼるーく", "@BOT_roboluke"},
+				RandomReplyPercent: 10,
+				MaxTokens:          50,
+				MeowEnabled:        true,
+			},
 		},
 		Webhook: WebhookConfig{
 			Enabled:              false,
@@ -311,8 +376,8 @@ func Load(path string) (*Config, error) {
 	if err := yaml.Unmarshal(data, cfg); err != nil {
 		return nil, fmt.Errorf("parse config %q: %w", path, err)
 	}
-	if cfg.Discord.NotificationChannels == nil {
-		cfg.Discord.NotificationChannels = map[string]string{}
+	if cfg.Channels == nil {
+		cfg.Channels = map[string]ChannelConfig{}
 	}
 	if err := cfg.Validate(); err != nil {
 		return nil, fmt.Errorf("validate config %q: %w", path, err)
@@ -323,9 +388,10 @@ func Load(path string) (*Config, error) {
 // LoadCoreSecrets reads Core-only secrets from environment variables.
 func LoadCoreSecrets() CoreSecrets {
 	return CoreSecrets{
-		DiscordBotToken: os.Getenv("DISCORD_BOT_TOKEN"),
-		LLMAPIKey:       os.Getenv("LLM_API_KEY"),
-		WebhookToken:    os.Getenv("WEBHOOK_TOKEN"),
+		DiscordBotToken:    os.Getenv("DISCORD_BOT_TOKEN"),
+		TraQBotAccessToken: os.Getenv("TRAQ_BOT_ACCESS_TOKEN"),
+		LLMAPIKey:          os.Getenv("LLM_API_KEY"),
+		WebhookToken:       os.Getenv("WEBHOOK_TOKEN"),
 	}
 }
 
@@ -389,7 +455,7 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("llm.models.%s.model must not be empty", name)
 		}
 	}
-	for _, route := range []string{"chat", "ambient_chat", "auto_job", "llm_wrap"} {
+	for _, route := range []string{"chat", "ambient_chat", "auto_job", "llm_wrap", "search"} {
 		profile := c.LLM.RouteProfile(route)
 		if _, ok := c.LLM.Models[profile]; !ok {
 			return fmt.Errorf("llm.routes.%s references unknown model profile %q", route, profile)
@@ -412,8 +478,54 @@ func (c *Config) Validate() error {
 	if c.Bot.HistoryLimit <= 0 {
 		return errors.New("bot.history_limit must be positive")
 	}
+	if c.Bot.CrossFrontendHistoryLimit < 0 {
+		return errors.New("bot.cross_frontend_history_limit must be non-negative")
+	}
 	if c.Bot.HistoryMaxAgeHours <= 0 {
 		return errors.New("bot.history_max_age_hours must be positive")
+	}
+	for name, ch := range c.Channels {
+		if strings.TrimSpace(name) == "" {
+			return errors.New("channels key must not be empty")
+		}
+		if len(ch.Targets) > 0 && (strings.TrimSpace(ch.Frontend) != "" || strings.TrimSpace(ch.ChannelID) != "") {
+			return fmt.Errorf("channels.%s cannot set both targets and frontend/channel_id", name)
+		}
+		if len(ch.Targets) > 0 {
+			for i, t := range ch.Targets {
+				if strings.TrimSpace(t.Frontend) == "" || strings.TrimSpace(t.ChannelID) == "" {
+					return fmt.Errorf("channels.%s.targets[%d] requires both frontend and channel_id", name, i)
+				}
+			}
+		} else {
+			if strings.TrimSpace(ch.Frontend) == "" || strings.TrimSpace(ch.ChannelID) == "" {
+				return fmt.Errorf("channels.%s requires frontend and channel_id (or targets)", name)
+			}
+		}
+	}
+	if len(c.Channels) > 0 {
+		allCh := c.AllLogicalChannels()
+		for field, ref := range map[string]string{
+			"dispatcher.default_channel":    strings.TrimSpace(c.Dispatcher.DefaultChannel),
+			"dispatcher.approval_channel":   strings.TrimSpace(c.Dispatcher.ApprovalChannel),
+			"dispatcher.system_log_channel": strings.TrimSpace(c.Dispatcher.SystemLogChannel),
+			"dispatcher.urgent_channel":     strings.TrimSpace(c.Dispatcher.UrgentChannel),
+		} {
+			if ref != "" {
+				if _, ok := allCh[ref]; !ok {
+					return fmt.Errorf("%s references unknown logical channel %q", field, ref)
+				}
+			}
+		}
+	}
+	if c.TraQ.Enabled && strings.TrimSpace(c.TraQ.Origin) == "" {
+		return errors.New("traq.origin must not be empty when traq is enabled")
+	}
+	if c.TraQ.Markov.RandomReplyPercent < 0 || c.TraQ.Markov.RandomReplyPercent > 100 {
+		return errors.New("traq.markov.random_reply_percent must be between 0 and 100")
+	}
+	if c.TraQ.Markov.MaxTokens < 0 {
+		return errors.New("traq.markov.max_tokens must be non-negative")
 	}
 	if c.Attachments.MaxFileSizeBytes <= 0 {
 		return errors.New("attachments.max_file_size_bytes must be positive")
@@ -476,4 +588,207 @@ func (c *Config) EnsureDirs() error {
 		}
 	}
 	return nil
+}
+
+// HasConfiguredChannels reports whether top-level logical channels are defined.
+func (c *Config) HasConfiguredChannels() bool {
+	return c != nil && len(c.Channels) > 0
+}
+
+// AllLogicalChannels returns a copy of all configured top-level logical channels.
+func (c *Config) AllLogicalChannels() map[string]ChannelConfig {
+	out := make(map[string]ChannelConfig)
+	if c == nil {
+		return out
+	}
+	for name, ch := range c.Channels {
+		n := strings.TrimSpace(name)
+		if n == "" {
+			continue
+		}
+		out[n] = ch
+	}
+	return out
+}
+
+// DefaultNotificationChannel returns the logical channel name used when no channel is specified.
+func (c *Config) DefaultNotificationChannel() string {
+	if c != nil && strings.TrimSpace(c.Dispatcher.DefaultChannel) != "" {
+		return strings.TrimSpace(c.Dispatcher.DefaultChannel)
+	}
+	return "default"
+}
+
+// ApprovalNotificationChannel returns the logical channel name for approval requests.
+func (c *Config) ApprovalNotificationChannel() string {
+	if c != nil && strings.TrimSpace(c.Dispatcher.ApprovalChannel) != "" {
+		return strings.TrimSpace(c.Dispatcher.ApprovalChannel)
+	}
+	if c != nil {
+		if _, ok := c.Channels["approval"]; ok {
+			return "approval"
+		}
+	}
+	return c.DefaultNotificationChannel()
+}
+
+// SystemLogNotificationChannel returns the logical channel name for system/operational notices.
+func (c *Config) SystemLogNotificationChannel() string {
+	if c != nil && strings.TrimSpace(c.Dispatcher.SystemLogChannel) != "" {
+		return strings.TrimSpace(c.Dispatcher.SystemLogChannel)
+	}
+	return c.DefaultNotificationChannel()
+}
+
+// UrgentNotificationChannel returns the logical channel name for urgent notifications when unspecified.
+func (c *Config) UrgentNotificationChannel() string {
+	if c != nil && strings.TrimSpace(c.Dispatcher.UrgentChannel) != "" {
+		return strings.TrimSpace(c.Dispatcher.UrgentChannel)
+	}
+	if c != nil {
+		all := c.AllLogicalChannels()
+		if _, ok := all["urgent"]; ok {
+			return "urgent"
+		}
+	}
+	return c.DefaultNotificationChannel()
+}
+
+// ResolveChannelTargets resolves a logical channel name to concrete frontend targets when
+// top-level `channels` are configured. Built-in aliases "default" and "urgent" fall back to
+// dispatcher.default_channel / dispatcher.urgent_channel when not defined directly as keys.
+func (c *Config) ResolveChannelTargets(logicalChannel, priority string) ([]ChannelTarget, bool) {
+	if c == nil || len(c.Channels) == 0 {
+		return nil, false
+	}
+	all := c.AllLogicalChannels()
+	name := strings.TrimSpace(logicalChannel)
+	if name == "" {
+		if strings.EqualFold(strings.TrimSpace(priority), "urgent") {
+			name = c.UrgentNotificationChannel()
+		} else {
+			name = c.DefaultNotificationChannel()
+		}
+	}
+	if ch, ok := all[name]; ok {
+		if targets := ch.ResolvedTargets(); len(targets) > 0 {
+			return targets, true
+		}
+	}
+	// Built-in aliases for legacy jobs / reminders emitting "default" or "urgent".
+	switch strings.ToLower(name) {
+	case "default":
+		if alias := c.DefaultNotificationChannel(); alias != name {
+			if ch, ok := all[alias]; ok {
+				if targets := ch.ResolvedTargets(); len(targets) > 0 {
+					return targets, true
+				}
+			}
+		}
+	case "urgent":
+		if alias := c.UrgentNotificationChannel(); alias != name {
+			if ch, ok := all[alias]; ok {
+				if targets := ch.ResolvedTargets(); len(targets) > 0 {
+					return targets, true
+				}
+			}
+		}
+	}
+	return nil, false
+}
+
+// LookupLogicalChannel reverse-maps a (frontend, channelID) pair to its configured logical channel name.
+func (c *Config) LookupLogicalChannel(frontend, channelID string) string {
+	if c == nil {
+		return ""
+	}
+	fe := strings.ToLower(strings.TrimSpace(frontend))
+	cid := strings.TrimSpace(channelID)
+	if fe == "" || cid == "" {
+		return ""
+	}
+	if len(c.Channels) > 0 {
+		names := make([]string, 0, len(c.Channels))
+		for name := range c.Channels {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			for _, t := range c.Channels[name].ResolvedTargets() {
+				if t.Frontend == fe && t.ChannelID == cid {
+					return name
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// IsFrontendTargetChannel reports whether (frontend, channelID) is configured as any notification target.
+func (c *Config) IsFrontendTargetChannel(frontend, channelID string) bool {
+	return c.LookupLogicalChannel(frontend, channelID) != ""
+}
+
+// HasAnyFrontendChannel reports whether top-level `channels` defines at least one target for frontend.
+func (c *Config) HasAnyFrontendChannel(frontend string) bool {
+	if c == nil || len(c.Channels) == 0 {
+		return false
+	}
+	fe := strings.ToLower(strings.TrimSpace(frontend))
+	for _, ch := range c.Channels {
+		for _, t := range ch.ResolvedTargets() {
+			if t.Frontend == fe {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// IsFrontendListenChannel reports whether top-level `channels` marks (frontend, channelID)
+// with listen: true or always_respond: true.
+func (c *Config) IsFrontendListenChannel(frontend, channelID string) bool {
+	if c == nil || len(c.Channels) == 0 {
+		return false
+	}
+	fe := strings.ToLower(strings.TrimSpace(frontend))
+	cid := strings.TrimSpace(channelID)
+	if fe == "" || cid == "" {
+		return false
+	}
+	for _, ch := range c.Channels {
+		if !ch.Listen && !ch.AlwaysRespond {
+			continue
+		}
+		for _, t := range ch.ResolvedTargets() {
+			if t.Frontend == fe && t.ChannelID == cid {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// IsFrontendAlwaysRespondChannel reports whether top-level `channels` marks (frontend, channelID)
+// with always_respond: true.
+func (c *Config) IsFrontendAlwaysRespondChannel(frontend, channelID string) bool {
+	if c == nil || len(c.Channels) == 0 {
+		return false
+	}
+	fe := strings.ToLower(strings.TrimSpace(frontend))
+	cid := strings.TrimSpace(channelID)
+	if fe == "" || cid == "" {
+		return false
+	}
+	for _, ch := range c.Channels {
+		if !ch.AlwaysRespond {
+			continue
+		}
+		for _, t := range ch.ResolvedTargets() {
+			if t.Frontend == fe && t.ChannelID == cid {
+				return true
+			}
+		}
+	}
+	return false
 }

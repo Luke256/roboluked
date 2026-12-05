@@ -1,6 +1,6 @@
 # roboluked 設定テンプレート
 # ./data/config.yaml にコピーして編集してください。
-# シークレット（DISCORD_BOT_TOKEN, LLM_API_KEY, WEBHOOK_TOKEN）は .env / 環境変数で設定します。
+# シークレット（DISCORD_BOT_TOKEN, TRAQ_BOT_ACCESS_TOKEN, LLM_API_KEY, WEBHOOK_TOKEN）は .env / 環境変数で設定します。
 
 timezone: "Asia/Tokyo"
 
@@ -14,7 +14,7 @@ paths:
 llm:
   daily_call_limit: 100         # 1日の最大呼び出し回数（全モデル合算サーキットブレーカー）
   agent_max_steps_chat: 20      # チャット時の最大ツール実行ラウンド数（並列ツール呼び出しは1ラウンド）
-  agent_max_steps_auto: 5       # 自律起動 (mode: "agent") 時の最大ツール実行ラウンド数
+  agent_max_steps_auto: 10      # 自律起動 (mode: "agent") 時の最大ツール実行ラウンド数
   models:                       # 名前付きモデルプロファイル（現在対応しているプロバイダは "gemini" のみ）
     fast:
       provider: "gemini"
@@ -22,17 +22,44 @@ llm:
     strong:
       provider: "gemini"
       model: "gemini-4-hydrogen"
-  routes:                       # 用途別の割り当て（省略した用途はすべて "fast"、escalate は省略時無効）
+  routes:                       # 用途別の割り当て（省略した用途はすべて "fast"、search は省略時 escalate -> fast、escalate は省略時無効）
     chat: "fast"
     ambient_chat: "fast"
     auto_job: "fast"
     llm_wrap: "fast"
+    search: "strong"            # web_search ツールの Google 検索用モデル
     escalate: "strong"          # 複雑な依頼・コード生成時などの動的ハンドオフ先
 
 bot:
   names: ["ろぼるーく", "るーく"] # メンション以外に反応する呼び名
-  history_limit: 30             # プロンプトに含める直近メッセージ件数
+  history_limit: 30             # 現在のフロントエンドからプロンプトに含める直近メッセージ件数
+  cross_frontend_history_limit: 10 # 他フロントエンドから参考枠として含める直近メッセージ件数（0 で無効）
   history_max_age_hours: 24     # プロンプトに含めるメッセージの最大経過時間
+
+# 論理チャンネル定義（マルチフロントエンド時の入出力チャンネル一元管理）
+# Dispatcher はここで定義した論理チャンネルに従って該当フロントエンドにのみ配信します。
+# Discord の会話受付・常時反応も listen / always_respond で一元管理します（traQ は参加チャンネルでスコープ制御）。
+channels:
+  discord_main:
+    description: "Discord のメイン会話チャンネル"
+    frontend: discord
+    channel_id: "123456789012345678"
+    listen: true              # 会話を受け付ける（always_respond: true の場合は自動有効）
+    always_respond: false     # true にするとメンション無しでも Agent が reply/react/silent を判断
+  traq_times:
+    description: "traQ の分報チャンネル"
+    frontend: traq
+    channel_id: "00000000-0000-0000-0000-000000000000"
+  approval:
+    description: "承認リクエスト専用チャンネル"
+    frontend: discord
+    channel_id: "123456789012345678"
+    listen: false             # 承認ボタン専用（会話は受け付けない）
+  ops_log:
+    description: "定期ログ・システム異常通知チャンネル"
+    frontend: discord
+    channel_id: "123456789012345678"
+    listen: false
 
 dispatcher:
   quiet_hours:
@@ -41,18 +68,38 @@ dispatcher:
     end: "07:00"
   casual_cooldown_minutes: 120  # casual 通知間の最小間隔（分）
   casual_daily_limit: 5         # casual 通知の1日上限
+  default_channel: "discord_main"    # 未指定時の既定論理チャンネル
+  approval_channel: "approval"       # 承認リクエストの固定送信先
+  system_log_channel: "ops_log"      # broken・期限切れ once 等のシステム通知先
+  urgent_channel: "ops_log"          # urgent 通知の既定先
 
 discord:
   enabled: true
   allowed_user_ids:             # 操作・会話・承認を許可する Discord ユーザー ID
     - "123456789012345678"
-  allowed_channel_ids:          # 監視・応答を許可する Discord チャンネル ID
-    - "123456789012345678"
-  always_respond_channel_ids:   # メンション無しでも Agent が reply/react/silent を判断するチャンネル ID
-    # - "123456789012345678"
-  notification_channels:        # ジョブ通知・承認リクエストの送信先チャンネル ID（論理名 -> チャンネル ID）
-    default: "123456789012345678"
-    urgent: "123456789012345678"
+
+traq:
+  enabled: false                # true にする場合は TRAQ_BOT_ACCESS_TOKEN の設定が必須
+  origin: "wss://q.trap.jp"     # traQ WebSocket オリジン（参加済みチャンネルがそのままスコープになります）
+  allowed_user_ids:             # 本人（LLM 起動・コマンド・記憶対象）の traQ ユーザー UUID
+    # - "00000000-0000-0000-0000-000000000000"
+  llm_trigger_words:            # 本人が traQ で LLM を起動するための特定ワード（一致時のみ LLM 呼び出し）
+    # - "@BOT_roboluke"
+    # - "るーく"
+  allow_direct_messages: true
+  startup_channel_id: ""        # 起動/終了挨拶・ヘルスチェック送信先チャンネル UUID（任意）
+  startup_message: ":okita-nya:"
+  shutdown_message: ":zzz:"
+  markov:
+    enabled: false              # 旧 traQRoboLuke 互換のマルコフ学習・気まぐれ投稿・にゃーん応答
+    messages_db_path: "./data/traq_messages.db" # core.db とは別の SQLite（既存の messages.db をそのまま利用可）
+    user_dict_path: "./data/stamps.txt"         # kagome ユーザー辞書（任意・未存在時はスキップ）
+    owner_user_id: ""           # 省略時は allowed_user_ids[0]
+    health_check_channel_id: "" # 省略時は startup_channel_id（未設定時は発言元チャンネル）
+    calling_triggers: ["ろぼるーく", "@BOT_roboluke"]
+    random_reply_percent: 10    # 気まぐれマルコフ投稿の確率（0 で無効）
+    max_tokens: 50
+    meow_enabled: true          # 「にゃ」で「にゃーん」応答＋本人なら自動ヘルスチェック
 
 webhook:
   enabled: false                # true にする場合は WEBHOOK_TOKEN の設定が必須

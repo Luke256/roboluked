@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"roboluked/internal/config"
 )
 
 type JobStatus string
@@ -48,6 +50,7 @@ type JobMeta struct {
 	UseDB                  bool           `json:"use_db"`
 	EnvKeys                []string       `json:"env_keys"`
 	AttachmentIDs          []string       `json:"attachment_ids,omitempty"`
+	AllowedChannels        []string       `json:"allowed_channels,omitempty"`
 	TimeoutSeconds         int            `json:"timeout_seconds"`
 	MaxConsecutiveFailures int            `json:"max_consecutive_failures"`
 	State                  JobState       `json:"state"`
@@ -107,6 +110,40 @@ func ValidateEnvKeys(envKeys []string) ([]string, error) {
 		}
 		seen[key] = struct{}{}
 		out = append(out, key)
+	}
+	return out, nil
+}
+
+// ValidateAllowedChannels normalizes and validates a job's allowed logical channels.
+// When cfg defines top-level channels, every listed name must exist in cfg.AllLogicalChannels().
+func ValidateAllowedChannels(channels []string, cfg *config.Config) ([]string, error) {
+	if len(channels) == 0 {
+		return nil, nil
+	}
+	var known map[string]config.ChannelConfig
+	if cfg != nil && cfg.HasConfiguredChannels() {
+		known = cfg.AllLogicalChannels()
+	}
+	seen := make(map[string]struct{}, len(channels))
+	out := make([]string, 0, len(channels))
+	for _, raw := range channels {
+		ch := strings.TrimSpace(raw)
+		if ch == "" {
+			return nil, errors.New("allowed_channels must not contain empty channel names")
+		}
+		if strings.ContainsAny(ch, "\r\n") {
+			return nil, fmt.Errorf("allowed_channels contains invalid channel name %q", ch)
+		}
+		if known != nil {
+			if _, ok := known[ch]; !ok {
+				return nil, fmt.Errorf("allowed_channels references unknown logical channel %q", ch)
+			}
+		}
+		if _, dup := seen[ch]; dup {
+			continue
+		}
+		seen[ch] = struct{}{}
+		out = append(out, ch)
 	}
 	return out, nil
 }

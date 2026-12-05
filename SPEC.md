@@ -104,17 +104,36 @@ llm:
     strong:
       provider: "gemini"
       model: "gemini-3.8-flash"
-  routes:                       # 用途別割り当て（省略した用途はすべて "fast"、escalate は省略時無効）
+  routes:                       # 用途別割り当て（省略した用途はすべて "fast"、search は省略時 escalate -> fast、escalate は省略時無効）
     chat: "fast"
     ambient_chat: "fast"
     auto_job: "fast"
     llm_wrap: "fast"
+    search: "strong"            # web_search ツールの Google 検索用モデル
     escalate: "strong"          # 複雑な相談・コード生成時の動的ハンドオフ先
 
 bot:
   names: ["相棒", "アシスタント"] # メンション以外に反応する呼び名
-  history_limit: 30             # プロンプトに含める直近メッセージ件数
+  history_limit: 30             # 現在のフロントエンドからプロンプトに含める直近メッセージ件数
+  cross_frontend_history_limit: 10 # 他フロントエンドから参考枠として含める直近メッセージ件数
   history_max_age_hours: 24     # プロンプトに含めるメッセージの最大経過時間
+
+channels:                       # 論理チャンネル定義（フロントエンド＋実チャンネルID＋Discord用受信設定）
+  discord_main:
+    description: "Discord メイン"
+    frontend: discord
+    channel_id: "123456789012345678"
+    listen: true
+    always_respond: false
+  traq_times:
+    description: "traQ 分報"
+    frontend: traq
+    channel_id: "00000000-0000-0000-0000-000000000000"
+  approval:
+    description: "承認リクエスト専用"
+    frontend: discord
+    channel_id: "123456789012345678"
+    listen: false
 
 dispatcher:
   quiet_hours:
@@ -123,12 +142,22 @@ dispatcher:
     end: "07:00"
   casual_cooldown_minutes: 120  # casual通知間の最小間隔
   casual_daily_limit: 5         # casual通知の1日上限
+  default_channel: "discord_main"
+  approval_channel: "approval"
+  system_log_channel: "discord_main"
 
 discord:
   enabled: true
-  notification_channels:
-    default: "123456789012345678"
-    urgent: "123456789012345678"
+  allowed_user_ids: []
+
+traq:
+  enabled: false
+  origin: "wss://q.trap.jp"
+  allowed_user_ids: []
+  llm_trigger_words: []
+  markov:
+    enabled: false
+    messages_db_path: "./data/traq_messages.db"
 
 webhook:
   enabled: true
@@ -171,6 +200,7 @@ attachments:
   },
   "use_db": false,
   "env_keys": ["WEATHER_API_KEY"],
+  "allowed_channels": ["discord_main", "traq_times"],
   "timeout_seconds": 30,
   "max_consecutive_failures": 3,
   "state": {
@@ -257,7 +287,7 @@ attachments:
 ## 8. 統一 Agent・チャット・通知の振る舞い
 
 ### チャットの振り分け
-1. **定型コマンド（`/jobs`, `/pause <id>`, `/resume <id>`, `/archive <id>`, `/delete <id>`, `/rollback <id>`, `/run <id>`, `/tools`, `/tool <disable|enable|rollback|delete> <id>`, 承認ボタン）:** Core が直接処理（LLM 障害時の緊急停止弁）。
+1. **定型コマンド（`/jobs`, `/pause <id>`, `/resume <id>`, `/archive <id>`, `/delete <id>`, `/rollback <id>`, `/run <id>`, `/tools`, `/tool <disable|enable|rollback|delete> <id>`, `/reminders`, `/reminder cancel <id>`, 承認ボタン）:** Core が直接処理（LLM 障害時の緊急停止弁）。
 2. **メンション または `bot.names` を含む発言:** `messages` に保存後、`Agent` を起動して応答。
 3. **それ以外の通常発言:** LLM は呼ばず、`messages` テーブルに静かに記録してスルー。
 
@@ -283,6 +313,8 @@ type Reply struct {
 * `request_approval`: 人間へ承認リクエストを送信（`approvals` 登録＋フロント通知）
 * `save_memory` / `delete_memory`: `memories` テーブルへの長期記憶（`preference` / `fact`）の読み書き
 * `fetch_url`: 読み取り専用の Web ページ取得（ニュース深掘り用）
+* `web_search`: Gemini の Google Search Grounding を独立サブ呼び出しで実行し、最新情報の要約と出典 URL を返す（`llm.routes.search` を使用、モデル移譲状態に関係なく複数回呼び出し可）
+* `create_reminder` / `list_reminders` / `cancel_reminder`: コード実行を伴わない単発通知リマインダーの登録・確認・取消（承認不要、Core タイマーから直接配信）
 * `list_attachments`: 短期キャッシュ中の有効な添付ファイル一覧（メタ情報のみ）を取得
 * `read_attachment`: テキスト系添付ファイルの読み取り専用・部分取得（`offset` / `max_chars` 上限あり、バイナリは自動判定して拒否）
 * `list_tools` / `read_tool` / `save_tool_draft` / `discard_tool_draft` / `dry_run_tool` / `request_tool_approval`: 再利用可能なカスタムツール（`tools/<tool_id>/`）の作成・更新・検証・承認依頼
@@ -316,12 +348,14 @@ CREATE TABLE IF NOT EXISTS messages (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id  TEXT NOT NULL DEFAULT 'global',
     role        TEXT NOT NULL,                  -- 'user', 'assistant', 'job_notification'
-    source      TEXT NOT NULL,                  -- 'discord', 'web', 'job'
+    source      TEXT NOT NULL,                  -- 'discord', 'traq', 'web', 'job', 'reminder'
+    channel     TEXT NOT NULL DEFAULT '',       -- 論理チャンネル名（任意）
     job_id      TEXT,
     content     TEXT NOT NULL,
     created_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_messages_session_time ON messages(session_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_session_source_time ON messages(session_id, source, created_at DESC);
 
 -- 2. 相棒の記憶（長期記憶＋有効期限付きの静かな記録）
 CREATE TABLE IF NOT EXISTS memories (

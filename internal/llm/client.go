@@ -58,6 +58,15 @@ type GenerateRequest struct {
 	SystemPrompt string
 	Messages     []Message
 	Tools        []ToolDef
+	// GoogleSearch enables built-in Google Search grounding as a standalone call
+	// (mutually exclusive with custom function declarations in Tools).
+	GoogleSearch bool
+}
+
+// GroundingSource represents a web citation returned by grounded search generation.
+type GroundingSource struct {
+	Title string `json:"title,omitempty"`
+	URL   string `json:"url"`
 }
 
 // Usage holds token counts reported by the LLM provider for a single Generate call.
@@ -75,6 +84,7 @@ type GenerateResponse struct {
 	Thoughts      string
 	ToolCalls     []ToolCall
 	ProviderParts []json.RawMessage
+	Sources       []GroundingSource
 	Usage         *Usage
 }
 

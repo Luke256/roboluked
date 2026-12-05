@@ -114,6 +114,31 @@ func TestMessagesRepository(t *testing.T) {
 	if len(recent) != 1 || recent[0].Content != "傘を持っていこうね" {
 		t.Fatalf("unexpected recent messages: %+v", recent)
 	}
+
+	// Insert traQ message with channel and test source filtering.
+	if _, err := d.InsertMessage(ctx, Message{
+		Role:      "user",
+		Source:    "traq",
+		Channel:   "traq_times",
+		Content:   "traQからつぶやき",
+		CreatedAt: base.Add(3 * time.Hour),
+	}); err != nil {
+		t.Fatalf("InsertMessage traq: %v", err)
+	}
+	traqMsgs, err := d.ListRecentMessagesForSources(ctx, "", []string{"traq"}, 10, nil)
+	if err != nil {
+		t.Fatalf("ListRecentMessagesForSources: %v", err)
+	}
+	if len(traqMsgs) != 1 || traqMsgs[0].Channel != "traq_times" || traqMsgs[0].Content != "traQからつぶやき" {
+		t.Fatalf("unexpected traqMsgs: %+v", traqMsgs)
+	}
+	nonTraqMsgs, err := d.ListRecentMessagesExcludingSources(ctx, "", []string{"traq", "job"}, 10, nil)
+	if err != nil {
+		t.Fatalf("ListRecentMessagesExcludingSources: %v", err)
+	}
+	if len(nonTraqMsgs) != 2 || nonTraqMsgs[0].Source != "discord" || nonTraqMsgs[1].Source != "discord" {
+		t.Fatalf("unexpected nonTraqMsgs: %+v", nonTraqMsgs)
+	}
 }
 
 func TestMemoriesRepository(t *testing.T) {

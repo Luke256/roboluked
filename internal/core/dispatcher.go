@@ -19,18 +19,21 @@ const (
 
 // Notification represents a message dispatched from Core to registered frontends.
 type Notification struct {
-	JobID    string
-	Channel  string // Abstract channel name ("default", "urgent", etc.)
-	Priority string // "urgent" or "casual"
-	Message  string
+	JobID           string
+	Channel         string // Abstract logical channel name ("default", "urgent", "traq_times", etc.)
+	TargetChannelID string // Concrete frontend channel ID resolved by Dispatcher when channels config is active
+	Priority        string // "urgent" or "casual"
+	Message         string
 }
 
 // ApprovalPrompt represents an approval request sent to registered frontends.
 type ApprovalPrompt struct {
-	RequestID string
-	JobID     string
-	Summary   string
-	Payload   string
+	RequestID       string
+	JobID           string
+	Channel         string // Abstract logical channel name (e.g. "approval", "default")
+	TargetChannelID string // Concrete frontend channel ID resolved by Dispatcher when channels config is active
+	Summary         string
+	Payload         string
 }
 
 // FrontendSink is the output port implemented by Discord, Web UI, or test mocks.
@@ -96,19 +99,17 @@ func (d *Dispatcher) snapshotSinks() []FrontendSink {
 }
 
 // DispatchNotification evaluates quiet hours / cooldown / daily limit for casual
-// notifications and sends urgent (or permitted casual) notifications to all sinks.
+// notifications and sends urgent (or permitted casual) notifications to the resolved sinks.
 func (d *Dispatcher) DispatchNotification(ctx context.Context, n Notification) (DispatchResult, error) {
+	return d.DispatchNotificationChannels(ctx, n, nil)
+}
+
+// DispatchNotificationChannels evaluates casual suppression once and dispatches n to one or more
+// logical channels. When channels is empty, n.Channel is used.
+func (d *Dispatcher) DispatchNotificationChannels(ctx context.Context, n Notification, channels []string) (DispatchResult, error) {
 	n.Priority = strings.TrimSpace(strings.ToLower(n.Priority))
 	if n.Priority == "" {
 		n.Priority = PriorityCasual
-	}
-	n.Channel = strings.TrimSpace(n.Channel)
-	if n.Channel == "" {
-		if n.Priority == PriorityUrgent {
-			n.Channel = "urgent"
-		} else {
-			n.Channel = "default"
-		}
 	}
 
 	if n.Priority != PriorityUrgent {
@@ -126,24 +127,127 @@ func (d *Dispatcher) DispatchNotification(ctx context.Context, n Notification) (
 		return DispatchResult{Delivered: false, SuppressedReason: "no_sinks"}, nil
 	}
 
+	logicalChannels := make([]string, 0, max(1, len(channels)))
+	if len(channels) > 0 {
+		seen := make(map[string]struct{}, len(channels))
+		for _, ch := range channels {
+			ch = strings.TrimSpace(ch)
+			if ch == "" {
+				continue
+			}
+			if _, ok := seen[ch]; ok {
+				continue
+			}
+			seen[ch] = struct{}{}
+			logicalChannels = append(logicalChannels, ch)
+		}
+	}
+	if len(logicalChannels) == 0 {
+		ch := strings.TrimSpace(n.Channel)
+		if ch == "" {
+			if n.Priority == PriorityUrgent {
+				ch = d.cfg.UrgentNotificationChannel()
+			} else {
+				ch = d.cfg.DefaultNotificationChannel()
+			}
+		}
+		logicalChannels = []string{ch}
+	}
+
+	sinksByName := make(map[string][]FrontendSink, len(sinks))
+	for _, s := range sinks {
+		key := strings.ToLower(strings.TrimSpace(s.Name()))
+		sinksByName[key] = append(sinksByName[key], s)
+	}
+
 	var errs []error
 	delivered := false
-	for _, s := range sinks {
-		if err := s.SendNotification(ctx, n); err != nil {
-			errs = append(errs, fmt.Errorf("sink %s: %w", s.Name(), err))
+
+	for _, ch := range logicalChannels {
+		msg := n
+		msg.Channel = ch
+		msg.TargetChannelID = ""
+
+		if d.cfg.HasConfiguredChannels() {
+			targets, ok := d.cfg.ResolveChannelTargets(ch, msg.Priority)
+			if !ok || len(targets) == 0 {
+				errs = append(errs, fmt.Errorf("logical channel %q is not configured", ch))
+				continue
+			}
+			for _, t := range targets {
+				matched := sinksByName[t.Frontend]
+				if len(matched) == 0 {
+					errs = append(errs, fmt.Errorf("no registered sink for frontend %q (channel %q)", t.Frontend, ch))
+					continue
+				}
+				for _, s := range matched {
+					perTarget := msg
+					perTarget.TargetChannelID = t.ChannelID
+					if err := s.SendNotification(ctx, perTarget); err != nil {
+						errs = append(errs, fmt.Errorf("sink %s (%s): %w", s.Name(), ch, err))
+						continue
+					}
+					delivered = true
+				}
+			}
 			continue
 		}
-		delivered = true
+
+		// Legacy mode (no top-level `channels:` defined): broadcast to all sinks.
+		for _, s := range sinks {
+			if err := s.SendNotification(ctx, msg); err != nil {
+				errs = append(errs, fmt.Errorf("sink %s: %w", s.Name(), err))
+				continue
+			}
+			delivered = true
+		}
 	}
+
 	return DispatchResult{Delivered: delivered}, errors.Join(errs...)
 }
 
-// DispatchApprovalRequest broadcasts an approval prompt to all registered sinks.
+// DispatchApprovalRequest sends an approval prompt to the configured approval channel's sink(s),
+// or broadcasts to all registered sinks in legacy mode (when top-level channels are not configured).
 func (d *Dispatcher) DispatchApprovalRequest(ctx context.Context, req ApprovalPrompt) error {
 	sinks := d.snapshotSinks()
 	if len(sinks) == 0 {
 		return nil
 	}
+	ch := strings.TrimSpace(req.Channel)
+	if ch == "" {
+		ch = d.cfg.ApprovalNotificationChannel()
+	}
+	req.Channel = ch
+	req.TargetChannelID = ""
+
+	if d.cfg.HasConfiguredChannels() {
+		targets, ok := d.cfg.ResolveChannelTargets(ch, PriorityUrgent)
+		if !ok || len(targets) == 0 {
+			return fmt.Errorf("approval logical channel %q is not configured", ch)
+		}
+		sinksByName := make(map[string][]FrontendSink, len(sinks))
+		for _, s := range sinks {
+			key := strings.ToLower(strings.TrimSpace(s.Name()))
+			sinksByName[key] = append(sinksByName[key], s)
+		}
+		var errs []error
+		for _, t := range targets {
+			matched := sinksByName[t.Frontend]
+			if len(matched) == 0 {
+				errs = append(errs, fmt.Errorf("no registered sink for frontend %q (approval channel %q)", t.Frontend, ch))
+				continue
+			}
+			for _, s := range matched {
+				perTarget := req
+				perTarget.TargetChannelID = t.ChannelID
+				if err := s.SendApprovalRequest(ctx, perTarget); err != nil {
+					errs = append(errs, fmt.Errorf("sink %s (%s): %w", s.Name(), ch, err))
+				}
+			}
+		}
+		return errors.Join(errs...)
+	}
+
 	var errs []error
 	for _, s := range sinks {
 		if err := s.SendApprovalRequest(ctx, req); err != nil {

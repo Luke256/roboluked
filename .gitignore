@@ -4,6 +4,12 @@
 /data/core.db
 /data/core.db-wal
 /data/core.db-shm
+/data/core.db.bak
+/data/traq_messages.db
+/data/traq_messages.db-wal
+/data/traq_messages.db-shm
+/data/traq_stamps.txt
+/data/stamps.txt
 /data/job_secrets.env
 /data/attachments/
 /uv-cache/

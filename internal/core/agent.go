@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -124,6 +125,7 @@ func newAgentInternal(eng *Engine, client llm.Client, router *llm.Router, opts .
 		opt(a)
 	}
 	a.tools = NewStandardToolRegistry(eng, a.httpClient, a.fetchMaxChars)
+	bindWebSearchTool(a.tools, eng, a)
 	return a
 }
 
@@ -319,6 +321,56 @@ func (a *Agent) WrapJobData(ctx context.Context, job JobMeta, out *ScriptOutput)
 	}
 	rec.finish(ctx, Reply{Action: ReplyActionReply, Text: text}, nil)
 	return text, nil
+}
+
+// SearchWebResult holds a grounded web search summary and its source citations.
+type SearchWebResult struct {
+	Query   string                `json:"query"`
+	Profile string                `json:"profile,omitempty"`
+	Model   string                `json:"model,omitempty"`
+	Answer  string                `json:"answer"`
+	Sources []llm.GroundingSource `json:"sources,omitempty"`
+}
+
+// SearchWeb executes a standalone Google Search grounded generation call via the
+// configured "search" route (falling back to escalate -> fast), isolated from custom
+// Function Calling tools so it can be called repeatedly regardless of escalation state.
+func (a *Agent) SearchWeb(ctx context.Context, query string) (SearchWebResult, error) {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return SearchWebResult{}, errors.New("query must not be empty")
+	}
+	target, err := a.resolveTarget("search")
+	if err != nil {
+		return SearchWebResult{}, err
+	}
+	now := a.now()
+	tz := "Asia/Tokyo"
+	if a.cfg != nil && strings.TrimSpace(a.cfg.Timezone) != "" {
+		tz = a.cfg.Timezone
+	}
+	sysPrompt := "あなたはWeb検索リサーチャーです。Google検索の結果に基づき、最新の事実と要点を簡潔にまとめてください。確認できなかったことは推測しないでください。"
+	userPrompt := fmt.Sprintf("現在時刻: %s (%s)\n検索内容: %s", now.In(a.loc).Format(time.RFC3339), tz, q)
+
+	resp, err := target.Client.Generate(ctx, llm.GenerateRequest{
+		SystemPrompt: sysPrompt,
+		Messages:     []llm.Message{{Role: llm.RoleUser, Text: userPrompt}},
+		GoogleSearch: true,
+	})
+	if err != nil {
+		return SearchWebResult{}, err
+	}
+	sources := resp.Sources
+	if len(sources) > 10 {
+		sources = sources[:10]
+	}
+	return SearchWebResult{
+		Query:   q,
+		Profile: target.Profile,
+		Model:   target.Model,
+		Answer:  truncateRunes(strings.TrimSpace(resp.Text), 6000),
+		Sources: sources,
+	}, nil
 }
 
 func responseActionToolsForMode(mode string) []llm.ToolDef {
@@ -921,8 +973,9 @@ func (a *Agent) runToolLoop(
 }
 
 type promptSnapshot struct {
-	jobs     []JobMeta
-	memories []db.Memory
+	jobs      []JobMeta
+	memories  []db.Memory
+	reminders []db.Reminder
 }
 
 func (a *Agent) loadPromptSnapshot(ctx context.Context, mode string) (promptSnapshot, error) {
@@ -938,6 +991,14 @@ func (a *Agent) loadPromptSnapshot(ctx context.Context, mode string) (promptSnap
 			return promptSnapshot{}, fmt.Errorf("load active memories: %w", err)
 		}
 		snap.memories = mems
+		if mode != "llm_wrap" {
+			if rems, err := a.db.ListPendingReminders(ctx); err == nil {
+				if len(rems) > 10 {
+					rems = rems[:10]
+				}
+				snap.reminders = rems
+			}
+		}
 	}
 	return snap, nil
 }
@@ -975,7 +1036,7 @@ func (a *Agent) formatSystemPrompt(mode string, snap promptSnapshot, hasEscalati
 		}
 		if hasEscalation {
 			b.WriteString("\n## 上位モデルへの引き継ぎ (escalate_model)\n")
-			b.WriteString("- 普段の雑談・相槌・リアクション/沈黙判断・簡単な質問・記憶の保存/削除・既存ジョブや既存ツールの単純な確認/実行は、そのまま自分で完結させてください。\n")
+			b.WriteString("- 普段の雑談・相槌・リアクション/沈黙判断・簡単な質問・`web_search` による検索・`create_reminder`・記憶の保存/削除・既存ジョブや既存ツールの単純な確認/実行は、そのまま自分で完結させてください。\n")
 			b.WriteString("- 以下のいずれかに該当する場合は、自分で無理に完結させず `escalate_model` ツールを呼んで上位モデルへ引き継いでください:\n")
 			b.WriteString("  - ジョブやカスタムツールの新規作成・スクリプト修正（`save_draft` / `save_tool_draft` が必要な作業）\n")
 			b.WriteString("  - 複雑な設計相談・深い調査・多段階の推論や比較検討が必要な依頼\n")
@@ -986,6 +1047,9 @@ func (a *Agent) formatSystemPrompt(mode string, snap promptSnapshot, hasEscalati
 				b.WriteString("- 引き継ぎは1ターン1回限りです。最初のステップで上位モデル向きだと分かったら、余計な説明を出さず直ちに `escalate_model` を呼んでください。\n")
 			}
 		}
+		b.WriteString("\n## 検索・単発リマインダーの使い分け\n")
+		b.WriteString("- URL が分からない最新情報の調査は `web_search`（Google 検索）を使い、特定ページを詳しく読む場合のみ `fetch_url` を使ってください。\n")
+		b.WriteString("- Python 実行や外部データ取得が不要な「指定時刻に通知するだけの単発リマインド」は、ジョブを作らず `create_reminder` を使ってください（承認不要で即予約されます。確認は `list_reminders`、取消は `cancel_reminder`）。\n")
 		b.WriteString("\n## ジョブ作成・編集ルール\n")
 		b.WriteString("- 新規作成・既存編集ともに、必ず save_draft -> dry_run -> request_approval の手順を踏んでください（直接の本番変更は不可）。\n")
 		b.WriteString("- 新規ジョブを作る前に、必ず登録済みジョブ一覧（または list_jobs）で既存ジョブを確認してください。同じ目的・類似機能・前回のやり直しや修正にあたる場合は、新しい job_id を乱立させず既存ジョブを read_job で確認して同じ job_id を上書き編集（save_draft）してください。\n")
@@ -1000,9 +1064,10 @@ func (a *Agent) formatSystemPrompt(mode string, snap promptSnapshot, hasEscalati
 		b.WriteString("- script.py は PEP 723 形式で書き、標準ライブラリ（sqlite3, json, csv, os, sys 等）だけで済む場合は dependencies = [] にしてください。デバッグ出力は stderr、stdout には必ず単一の JSON オブジェクトのみを出力してください。\n")
 		b.WriteString("- script.py への入力（args, context）は環境変数ではなく必ず標準入力（stdin）の JSON で渡されます: `payload = json.load(sys.stdin); args = payload.get(\"args\", {}); ctx = payload.get(\"context\", {})`。\n")
 		b.WriteString("- ユーザーへ通知するジョブは、stdout JSON に必ず \"notify\": true を含めてください（省略すると false 扱いとなり自動実行時に通知されません）。\n")
-		b.WriteString("- stdout JSON 例: {\"notify\":true,\"mode\":\"direct\",\"priority\":\"casual\",\"channel\":\"default\",\"message\":\"本文\"}\n")
+		b.WriteString("- stdout JSON 例: {\"notify\":true,\"mode\":\"direct\",\"priority\":\"casual\",\"channel\":\"default\",\"message\":\"本文\"}（複数送信は \"channels\":[\"ch1\",\"ch2\"] も可）\n")
 		b.WriteString("  - mode: \"direct\"（そのまま送信）/ \"llm_wrap\"（相棒口調で整形）/ \"agent\"（自律深掘り）\n")
 		b.WriteString("  - priority: \"casual\"（通常通知：おやすみ時間・クールダウン・日次上限の対象）/ \"urgent\"（即時送信：緊急通知やユーザー指定の時刻リマインドなど確実に届ける必要がある場合のみ使用）\n")
+		b.WriteString("- ジョブの送信先制御: meta.allowed_channels に送信を許可する論理チャンネル名のリストを指定できます（先頭が省略時の既定送信先になり、リスト外のチャンネルへの送信は Core がブロックします）。送信先を追加・変更したい場合は meta.allowed_channels を更新して承認を依頼してください。\n")
 		b.WriteString("\n## カスタムツール (tools) の作成・活用ルール\n")
 		b.WriteString("- 使い分け: 時間・イベントで自動起動するものや単発リマインドは「ジョブ」、会話中に繰り返し使える汎用的な道具（SQLite読み取り、PDF/CSV解析、集計・変換など）は「カスタムツール」として作成してください。\n")
 		b.WriteString("- 承認済みのカスタムツールは `tool_<tool_id>` としてすでにあなたのツール一覧に並んでいます。同じ機能を作り直さず、既存の `tool_<tool_id>` をそのまま呼び出して活用してください。\n")
@@ -1019,6 +1084,31 @@ func (a *Agent) formatSystemPrompt(mode string, snap promptSnapshot, hasEscalati
 		b.WriteString("  - dry_run 中はセキュリティのため実ファイルが渡されない（`ctx[\"dry_run\"] == True` かつ `available == False`）ので、`if ctx.get(\"dry_run\"): print(json.dumps({\"notify\": False, \"message\": \"dry_run ok\"})); return`（カスタムツールなら `{\"ok\": True, \"dry_run\": True}` 等）で早期 return して構文チェックを通すこと。\n")
 		b.WriteString("  - 一度限りのジョブで承認後の本番実行結果を相棒として回答するため、stdout JSON は {\"notify\":true,\"mode\":\"agent\",\"priority\":\"urgent\",\"message\":\"解析結果の概要\",\"data\":{...}} を出力すること。\n")
 
+		if chs := a.cfg.AllLogicalChannels(); len(chs) > 0 {
+			names := make([]string, 0, len(chs))
+			for name := range chs {
+				names = append(names, name)
+			}
+			sort.Strings(names)
+			b.WriteString("\n## 利用可能な論理チャンネル (channels)\n")
+			for _, name := range names {
+				c := chs[name]
+				targets := c.ResolvedTargets()
+				feList := make([]string, 0, len(targets))
+				for _, t := range targets {
+					feList = append(feList, t.Frontend)
+				}
+				fmt.Fprintf(&b, "- %s", name)
+				if len(feList) > 0 {
+					fmt.Fprintf(&b, " [%s]", strings.Join(feList, ", "))
+				}
+				if desc := strings.TrimSpace(c.Description); desc != "" {
+					fmt.Fprintf(&b, " — %s", desc)
+				}
+				b.WriteByte('\n')
+			}
+		}
+
 		if len(snap.jobs) > 0 {
 			b.WriteString("\n## 登録済みジョブ (jobs)\n")
 			for _, j := range snap.jobs {
@@ -1026,10 +1116,19 @@ func (a *Agent) formatSystemPrompt(mode string, snap promptSnapshot, hasEscalati
 				if tr := FormatTriggersSummary(j.Triggers); tr != "" {
 					fmt.Fprintf(&b, " triggers=%s", tr)
 				}
+				if len(j.AllowedChannels) > 0 {
+					fmt.Fprintf(&b, " allowed_channels=[%s]", strings.Join(j.AllowedChannels, ","))
+				}
 				if desc := strings.TrimSpace(j.Description); desc != "" {
 					fmt.Fprintf(&b, " — %s", truncateRunes(desc, 80))
 				}
 				b.WriteByte('\n')
+			}
+		}
+		if len(snap.reminders) > 0 {
+			b.WriteString("\n## 予約中リマインダー (reminders)\n")
+			for _, r := range snap.reminders {
+				fmt.Fprintf(&b, "- [#%d %s] %s\n", r.ID, r.RemindAt.In(a.loc).Format("01/02 15:04"), truncateRunes(r.Message, 80))
 			}
 		}
 	}
@@ -1052,12 +1151,24 @@ func (a *Agent) buildTurnUserMessage(ctx context.Context, mode string, excludeMe
 	var b strings.Builder
 
 	fmt.Fprintf(&b, "現在時刻: %s (%s)\n", now.In(a.loc).Format(time.RFC3339), a.cfg.Timezone)
+	origin := TurnOriginFromContext(ctx)
+	if origin.Source != "" {
+		if origin.Channel != "" {
+			fmt.Fprintf(&b, "入力元: %s (論理チャンネル: %s)\n", origin.Source, origin.Channel)
+		} else {
+			fmt.Fprintf(&b, "入力元: %s\n", origin.Source)
+		}
+	}
 	if mode == "ambient_chat" {
 		b.WriteString("[常時反応チャンネル / メンション無し]\n")
 	}
 
 	if a.db != nil {
-		// Recent unified timeline within bot.history_limit and bot.history_max_age_hours.
+		// Recent timeline within bot.history_limit and bot.history_max_age_hours.
+		// When running a chat turn from a specific frontend, keep the primary timeline
+		// scoped to that frontend (+ job/reminder notices) and attach other frontends'
+		// recent messages in a separate reference block so high-volume chats do not evict
+		// or confuse the active frontend's conversation context.
 		limit := a.cfg.Bot.HistoryLimit
 		if limit <= 0 {
 			limit = 30
@@ -1071,29 +1182,45 @@ func (a *Agent) buildTurnUserMessage(ctx context.Context, mode string, excludeMe
 			since := now.UTC().Add(-time.Duration(a.cfg.Bot.HistoryMaxAgeHours) * time.Hour)
 			sincePtr = &since
 		}
-		msgs, err := a.db.ListRecentMessages(ctx, db.DefaultSessionID, queryLimit, sincePtr)
-		if err != nil {
-			return "", fmt.Errorf("load recent messages: %w", err)
-		}
-		filtered := make([]db.Message, 0, len(msgs))
-		for _, m := range msgs {
-			if excludeMessageID > 0 && m.ID == excludeMessageID {
-				continue
+
+		var (
+			msgs      []db.Message
+			otherMsgs []db.Message
+			err       error
+		)
+		if origin.Source != "" {
+			primarySources := []string{origin.Source, "job", "reminder"}
+			msgs, err = a.db.ListRecentMessagesForSources(ctx, db.DefaultSessionID, primarySources, queryLimit, sincePtr)
+			if err != nil {
+				return "", fmt.Errorf("load recent messages: %w", err)
 			}
-			filtered = append(filtered, m)
+			crossLimit := a.cfg.Bot.CrossFrontendHistoryLimit
+			if crossLimit > 0 {
+				otherMsgs, err = a.db.ListRecentMessagesExcludingSources(ctx, db.DefaultSessionID, primarySources, crossLimit, sincePtr)
+				if err != nil {
+					return "", fmt.Errorf("load cross-frontend messages: %w", err)
+				}
+			}
+		} else {
+			msgs, err = a.db.ListRecentMessages(ctx, db.DefaultSessionID, queryLimit, sincePtr)
+			if err != nil {
+				return "", fmt.Errorf("load recent messages: %w", err)
+			}
 		}
-		if len(filtered) > limit {
-			filtered = filtered[len(filtered)-limit:]
-		}
+
+		filtered := filterTimelineMessages(msgs, excludeMessageID, limit)
 		if len(filtered) > 0 {
 			b.WriteString("\n## 直近のタイムライン (messages)\n")
 			for _, m := range filtered {
-				ts := m.CreatedAt.In(a.loc).Format("01/02 15:04")
-				label := m.Role
-				if m.JobID != nil && *m.JobID != "" {
-					label = fmt.Sprintf("%s:%s", m.Role, *m.JobID)
-				}
-				fmt.Fprintf(&b, "- [%s %s] %s\n", ts, label, m.Content)
+				writeTimelineEntry(&b, m, a.loc, false)
+			}
+		}
+
+		otherFiltered := filterTimelineMessages(otherMsgs, excludeMessageID, a.cfg.Bot.CrossFrontendHistoryLimit)
+		if len(otherFiltered) > 0 {
+			b.WriteString("\n## 他フロントエンドの直近ログ（参考）\n")
+			for _, m := range otherFiltered {
+				writeTimelineEntry(&b, m, a.loc, true)
 			}
 		}
 	}
@@ -1130,6 +1257,44 @@ func sanitizeChannelContextText(s string) string {
 	s = strings.ReplaceAll(s, "\n", " ")
 	s = strings.ReplaceAll(s, "\r", " ")
 	return truncateRunes(strings.TrimSpace(s), 300)
+}
+
+func filterTimelineMessages(msgs []db.Message, excludeMessageID int64, limit int) []db.Message {
+	if len(msgs) == 0 || limit <= 0 {
+		return nil
+	}
+	filtered := make([]db.Message, 0, len(msgs))
+	for _, m := range msgs {
+		if excludeMessageID > 0 && m.ID == excludeMessageID {
+			continue
+		}
+		filtered = append(filtered, m)
+	}
+	if len(filtered) > limit {
+		filtered = filtered[len(filtered)-limit:]
+	}
+	return filtered
+}
+
+func writeTimelineEntry(b *strings.Builder, m db.Message, loc *time.Location, includeSource bool) {
+	ts := m.CreatedAt.In(loc).Format("01/02 15:04")
+	label := m.Role
+	if m.JobID != nil && *m.JobID != "" {
+		label = fmt.Sprintf("%s:%s", m.Role, *m.JobID)
+	}
+	if includeSource && m.Source != "" {
+		if m.Channel != "" {
+			fmt.Fprintf(b, "- [%s %s/%s %s] %s\n", ts, m.Source, m.Channel, label, m.Content)
+		} else {
+			fmt.Fprintf(b, "- [%s %s %s] %s\n", ts, m.Source, label, m.Content)
+		}
+		return
+	}
+	if m.Channel != "" {
+		fmt.Fprintf(b, "- [%s #%s %s] %s\n", ts, m.Channel, label, m.Content)
+		return
+	}
+	fmt.Fprintf(b, "- [%s %s] %s\n", ts, label, m.Content)
 }
 
 func parseReply(raw string) Reply {

@@ -134,9 +134,9 @@ func TestSplitDiscordMessagePreservesCodeFencesAndLengthLimit(t *testing.T) {
 func TestAdapterSplitsLongChatReplyAndNotification(t *testing.T) {
 	cfg := config.Default()
 	cfg.Discord.Enabled = true
-	cfg.Discord.NotificationChannels = map[string]string{
-		"default": "ch-default",
-		"urgent":  "ch-default",
+	cfg.Channels = map[string]config.ChannelConfig{
+		"default": {Frontend: "discord", ChannelID: "ch-default", Listen: true},
+		"urgent":  {Frontend: "discord", ChannelID: "ch-default", Listen: true},
 	}
 	sess := &fakeDiscordSession{}
 	adapter := newAdapterWithSession(cfg, nil, sess, "bot-1")

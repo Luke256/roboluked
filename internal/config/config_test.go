@@ -48,14 +48,23 @@ dispatcher:
   casual_cooldown_minutes: 90
   casual_daily_limit: 4
 
+channels:
+  default:
+    frontend: discord
+    channel_id: "111111"
+    listen: true
+  urgent:
+    frontend: discord
+    channel_id: "222222"
+    listen: false
+  auto:
+    frontend: discord
+    channel_id: "333333"
+    always_respond: true
+
 discord:
   enabled: true
   allowed_user_ids: ["user-1", "user-2"]
-  allowed_channel_ids: ["111111"]
-  always_respond_channel_ids: ["333333"]
-  notification_channels:
-    default: "111111"
-    urgent: "222222"
 
 webhook:
   enabled: true
@@ -102,17 +111,14 @@ runner:
 	if !reflect.DeepEqual(cfg.Bot.Names, []string{"相棒", "ルーク"}) {
 		t.Errorf("Bot.Names = %v", cfg.Bot.Names)
 	}
-	if cfg.Discord.NotificationChannels["urgent"] != "222222" {
-		t.Errorf("Discord.NotificationChannels = %v", cfg.Discord.NotificationChannels)
-	}
 	if !reflect.DeepEqual(cfg.Discord.AllowedUserIDs, []string{"user-1", "user-2"}) {
 		t.Errorf("Discord.AllowedUserIDs = %v", cfg.Discord.AllowedUserIDs)
 	}
-	if !reflect.DeepEqual(cfg.Discord.AllowedChannelIDs, []string{"111111"}) {
-		t.Errorf("Discord.AllowedChannelIDs = %v", cfg.Discord.AllowedChannelIDs)
+	if !cfg.IsFrontendListenChannel("discord", "111111") || !cfg.IsFrontendAlwaysRespondChannel("discord", "333333") {
+		t.Errorf("unexpected logical channel listen/always_respond flags: %+v", cfg.Channels)
 	}
-	if !reflect.DeepEqual(cfg.Discord.AlwaysRespondChannelIDs, []string{"333333"}) {
-		t.Errorf("Discord.AlwaysRespondChannelIDs = %v", cfg.Discord.AlwaysRespondChannelIDs)
+	if targets, ok := cfg.ResolveChannelTargets("urgent", "urgent"); !ok || len(targets) != 1 || targets[0].ChannelID != "222222" {
+		t.Errorf("ResolveChannelTargets(urgent) = %+v, ok=%v", targets, ok)
 	}
 	if cfg.Runner.MaxOutputBytes != 524288 || cfg.Runner.MaxEventDepth != 5 {
 		t.Errorf("Runner = %+v", cfg.Runner)
@@ -147,28 +153,6 @@ func TestLoadConfigPartialUsesDefaults(t *testing.T) {
 	}
 }
 
-func TestLoadConfigLegacyDiscordChannelsFallback(t *testing.T) {
-	dir := t.TempDir()
-	cfgPath := filepath.Join(dir, "legacy.yaml")
-	yamlContent := `
-discord:
-  enabled: true
-  channels:
-    default: "legacy-111"
-    urgent: "legacy-222"
-`
-	if err := os.WriteFile(cfgPath, []byte(yamlContent), 0o600); err != nil {
-		t.Fatalf("write config: %v", err)
-	}
-	cfg, err := Load(cfgPath)
-	if err != nil {
-		t.Fatalf("Load() error = %v", err)
-	}
-	if cfg.Discord.NotificationChannels["default"] != "legacy-111" || cfg.Discord.NotificationChannels["urgent"] != "legacy-222" {
-		t.Fatalf("legacy channels fallback failed: %+v", cfg.Discord.NotificationChannels)
-	}
-}
-
 func TestLoadConfigValidationErrors(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "bad.yaml")
@@ -185,6 +169,7 @@ func TestLoadConfigValidationErrors(t *testing.T) {
 		{name: "missing fast default profile", yaml: "llm:\n  models:\n    strong:\n      provider: \"gemini\"\n      model: \"gemini-3.8-flash\"\n"},
 		{name: "unknown route profile", yaml: "llm:\n  models:\n    fast:\n      provider: \"gemini\"\n      model: \"gemini-3.5-flash-lite\"\n  routes:\n    auto_job: \"missing\"\n"},
 		{name: "unknown escalate profile", yaml: "llm:\n  models:\n    fast:\n      provider: \"gemini\"\n      model: \"gemini-3.5-flash-lite\"\n  routes:\n    escalate: \"missing\"\n"},
+		{name: "unknown search profile", yaml: "llm:\n  models:\n    fast:\n      provider: \"gemini\"\n      model: \"gemini-3.5-flash-lite\"\n  routes:\n    search: \"missing\"\n"},
 		{name: "empty model name", yaml: "llm:\n  models:\n    fast:\n      provider: \"gemini\"\n      model: \"\"\n"},
 		{name: "non-positive chat max steps", yaml: "llm:\n  agent_max_steps_chat: 0\n"},
 	}
@@ -202,12 +187,144 @@ func TestLoadConfigValidationErrors(t *testing.T) {
 
 func TestLoadCoreSecrets(t *testing.T) {
 	t.Setenv("DISCORD_BOT_TOKEN", "disc-token")
+	t.Setenv("TRAQ_BOT_ACCESS_TOKEN", "traq-token")
 	t.Setenv("LLM_API_KEY", "llm-key")
 	t.Setenv("WEBHOOK_TOKEN", "wh-token")
 
 	s := LoadCoreSecrets()
-	if s.DiscordBotToken != "disc-token" || s.LLMAPIKey != "llm-key" || s.WebhookToken != "wh-token" {
+	if s.DiscordBotToken != "disc-token" || s.TraQBotAccessToken != "traq-token" || s.LLMAPIKey != "llm-key" || s.WebhookToken != "wh-token" {
 		t.Fatalf("unexpected CoreSecrets: %+v", s)
+	}
+}
+
+func TestLogicalChannelsAndTraQConfig(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "multi.yaml")
+	yamlContent := `
+channels:
+  discord_main:
+    description: "Discord メイン"
+    frontend: discord
+    channel_id: "111"
+    listen: true
+    always_respond: true
+  traq_times:
+    description: "traQ 分報"
+    frontend: traq
+    channel_id: "uuid-traq-1"
+  approval:
+    description: "承認用"
+    frontend: discord
+    channel_id: "222"
+    listen: false
+  urgent:
+    description: "緊急マルチ配信"
+    targets:
+      - frontend: discord
+        channel_id: "333"
+      - frontend: traq
+        channel_id: "uuid-traq-1"
+
+dispatcher:
+  default_channel: "discord_main"
+  approval_channel: "approval"
+  system_log_channel: "discord_main"
+  urgent_channel: "urgent"
+
+bot:
+  cross_frontend_history_limit: 7
+
+traq:
+  enabled: true
+  origin: "wss://q.trap.jp"
+  allowed_user_ids: ["owner-uuid"]
+  llm_trigger_words: ["るーく", "@BOT_roboluke"]
+  startup_channel_id: "uuid-traq-1"
+  markov:
+    enabled: true
+    messages_db_path: "./messages/messages.db"
+    random_reply_percent: 15
+`
+	if err := os.WriteFile(cfgPath, []byte(yamlContent), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+
+	if cfg.Bot.CrossFrontendHistoryLimit != 7 {
+		t.Errorf("CrossFrontendHistoryLimit = %d, want 7", cfg.Bot.CrossFrontendHistoryLimit)
+	}
+	if cfg.DefaultNotificationChannel() != "discord_main" || cfg.ApprovalNotificationChannel() != "approval" {
+		t.Errorf("unexpected default/approval channels: %q / %q", cfg.DefaultNotificationChannel(), cfg.ApprovalNotificationChannel())
+	}
+
+	targets, ok := cfg.ResolveChannelTargets("traq_times", "casual")
+	if !ok || len(targets) != 1 || targets[0].Frontend != "traq" || targets[0].ChannelID != "uuid-traq-1" {
+		t.Fatalf("ResolveChannelTargets(traq_times) = %+v, ok=%v", targets, ok)
+	}
+	urgentTargets, ok := cfg.ResolveChannelTargets("", "urgent")
+	if !ok || len(urgentTargets) != 2 {
+		t.Fatalf("ResolveChannelTargets(urgent) = %+v, ok=%v", urgentTargets, ok)
+	}
+	if targets, ok := cfg.ResolveChannelTargets("default", "casual"); !ok || len(targets) != 1 || targets[0].ChannelID != "111" {
+		t.Fatalf("ResolveChannelTargets(default alias) = %+v, ok=%v", targets, ok)
+	}
+	if _, ok := cfg.ResolveChannelTargets("unknown_ch", "casual"); ok {
+		t.Fatalf("expected unknown_ch to not resolve")
+	}
+
+	if got := cfg.LookupLogicalChannel("discord", "222"); got != "approval" {
+		t.Errorf("LookupLogicalChannel(discord, 222) = %q, want approval", got)
+	}
+	if got := cfg.LookupLogicalChannel("traq", "uuid-traq-1"); got != "traq_times" {
+		t.Errorf("LookupLogicalChannel(traq, uuid-traq-1) = %q, want traq_times", got)
+	}
+	if !cfg.IsFrontendListenChannel("discord", "111") || !cfg.IsFrontendAlwaysRespondChannel("discord", "111") {
+		t.Errorf("expected discord 111 to have listen & always_respond enabled")
+	}
+	if cfg.IsFrontendListenChannel("discord", "222") {
+		t.Errorf("expected discord 222 (listen: false) to not be a listen channel")
+	}
+	if !cfg.TraQ.Enabled || !cfg.TraQ.Markov.Enabled || cfg.TraQ.Markov.RandomReplyPercent != 15 {
+		t.Errorf("unexpected TraQ config: %+v", cfg.TraQ)
+	}
+}
+
+func TestLogicalChannelValidationErrors(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "bad_channels.yaml")
+	cases := []struct {
+		name string
+		yaml string
+	}{
+		{
+			name: "missing channel_id",
+			yaml: "channels:\n  bad:\n    frontend: discord\n",
+		},
+		{
+			name: "both targets and frontend",
+			yaml: "channels:\n  bad:\n    frontend: discord\n    channel_id: \"1\"\n    targets:\n      - frontend: traq\n        channel_id: \"2\"\n",
+		},
+		{
+			name: "unknown dispatcher approval_channel",
+			yaml: "channels:\n  main:\n    frontend: discord\n    channel_id: \"1\"\ndispatcher:\n  approval_channel: \"missing\"\n",
+		},
+		{
+			name: "invalid random_reply_percent",
+			yaml: "traq:\n  markov:\n    random_reply_percent: 120\n",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(cfgPath, []byte(tc.yaml), 0o600); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+			if _, err := Load(cfgPath); err == nil {
+				t.Fatalf("expected validation error for %s, got nil", tc.name)
+			}
+		})
 	}
 }
 

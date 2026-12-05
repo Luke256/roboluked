@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -31,6 +32,38 @@ type TurnCallbacks struct {
 }
 
 type turnCallbacksKey struct{}
+
+// TurnOrigin identifies which frontend and logical channel originated the current chat turn.
+type TurnOrigin struct {
+	Source  string // e.g. "discord", "traq"
+	Channel string // logical channel name if known (e.g. "discord_main", "traq_times")
+}
+
+type turnOriginKey struct{}
+
+// WithTurnOrigin annotates ctx with the originating frontend and logical channel.
+func WithTurnOrigin(ctx context.Context, origin TurnOrigin) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	origin.Source = strings.TrimSpace(origin.Source)
+	origin.Channel = strings.TrimSpace(origin.Channel)
+	if origin.Source == "" && origin.Channel == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, turnOriginKey{}, origin)
+}
+
+// TurnOriginFromContext extracts TurnOrigin from ctx.
+func TurnOriginFromContext(ctx context.Context) TurnOrigin {
+	if ctx == nil {
+		return TurnOrigin{}
+	}
+	if o, ok := ctx.Value(turnOriginKey{}).(TurnOrigin); ok {
+		return o
+	}
+	return TurnOrigin{}
+}
 
 // WithTurnCallbacks annotates ctx with per-turn frontend callbacks.
 func WithTurnCallbacks(ctx context.Context, cb TurnCallbacks) context.Context {
@@ -68,9 +101,10 @@ func (c TurnCallbacks) sendInterim(text string) bool {
 	return true
 }
 
-// IncomingMessage represents a chat message sent from a frontend (e.g., Discord or Web UI).
+// IncomingMessage represents a chat message sent from a frontend (e.g., Discord, traQ, or Web UI).
 type IncomingMessage struct {
-	Source           string // "discord", "web", etc.
+	Source           string // "discord", "traq", "web", etc.
+	Channel          string // optional logical channel name (e.g. "discord_main", "traq_times")
 	Content          string
 	Attachments      []IncomingAttachment
 	Addressed        bool // true if explicitly mentioned or matched bot.names
@@ -120,6 +154,8 @@ func MatchesBotName(content string, names []string) bool {
 //   - /run <id>
 //   - /tools
 //   - /tool <disable|enable|rollback|delete> <id>
+//   - /reminders
+//   - /reminder cancel <id>
 func (e *Engine) HandleCommand(ctx context.Context, text string) (bool, string, error) {
 	trimmed := strings.TrimSpace(text)
 	if !strings.HasPrefix(trimmed, "/") {
@@ -145,6 +181,9 @@ func (e *Engine) HandleCommand(ctx context.Context, text string) (bool, string, 
 			fmt.Fprintf(&b, "- `%s` (%s) [%s]", j.ID, jobDisplayName(j), j.Status)
 			if tr := FormatTriggersSummary(j.Triggers); tr != "" {
 				fmt.Fprintf(&b, " triggers=%s", tr)
+			}
+			if len(j.AllowedChannels) > 0 {
+				fmt.Fprintf(&b, " channels=[%s]", strings.Join(j.AllowedChannels, ","))
 			}
 			if j.State.ConsecutiveFailures > 0 {
 				fmt.Fprintf(&b, " failures=%d", j.State.ConsecutiveFailures)
@@ -283,9 +322,67 @@ func (e *Engine) HandleCommand(ctx context.Context, text string) (bool, string, 
 			return true, "使い方: `/tool <disable|enable|rollback|delete> <tool_id>`", nil
 		}
 
+	case "/reminders":
+		items, err := e.ListPendingReminders(ctx)
+		if err != nil {
+			return true, "", err
+		}
+		if len(items) == 0 {
+			return true, "予約されているリマインダーはありません。", nil
+		}
+		var b strings.Builder
+		b.WriteString("予約中のリマインダー一覧:\n")
+		for _, r := range items {
+			fmt.Fprintf(&b, "- `#%d` [%s] %s (%s)\n",
+				r.ID,
+				r.RemindAt.In(e.loc).Format("01/02 15:04"),
+				truncateRunes(r.Message, 80),
+				r.Priority,
+			)
+		}
+		return true, strings.TrimSpace(b.String()), nil
+
+	case "/reminder":
+		if len(fields) < 3 || strings.ToLower(fields[1]) != "cancel" {
+			return true, "使い方: `/reminder cancel <id>`", nil
+		}
+		id, err := strconv.ParseInt(fields[2], 10, 64)
+		if err != nil || id <= 0 {
+			return true, fmt.Sprintf("不正なリマインダー ID です: `%s`", fields[2]), nil
+		}
+		if err := e.CancelReminder(ctx, id); err != nil {
+			return true, fmt.Sprintf("リマインダー `#%d` のキャンセルに失敗しました: %v", id, err), nil
+		}
+		return true, fmt.Sprintf("リマインダー `#%d` をキャンセルしました。", id), nil
+
 	default:
 		return false, "", nil
 	}
+}
+
+// RecordUserMessage silently persists a user message from a frontend into the messages
+// timeline without invoking commands or LLM. Used by frontends (e.g. traQ) that gate LLM
+// calls on frontend-specific trigger words while still memorizing owner messages.
+func (e *Engine) RecordUserMessage(ctx context.Context, source, channel, content string) (int64, error) {
+	if e.db == nil {
+		return 0, nil
+	}
+	content = strings.TrimSpace(content)
+	if content == "" {
+		return 0, nil
+	}
+	source = strings.TrimSpace(source)
+	if source == "" {
+		source = "discord"
+	}
+	return e.db.InsertMessage(ctx, db.Message{
+		SessionID: db.DefaultSessionID,
+		Role:      "user",
+		Source:    source,
+		Channel:   strings.TrimSpace(channel),
+		Content:   content,
+		CreatedAt: e.now().UTC(),
+	})
 }
 
 // HandleIncomingMessage implements the chat routing rules from SPEC.md Section 8:
@@ -305,6 +402,8 @@ func (e *Engine) HandleIncomingMessage(ctx context.Context, msg IncomingMessage)
 	if source == "" {
 		source = "discord"
 	}
+	logicalChannel := strings.TrimSpace(msg.Channel)
+	ctx = WithTurnOrigin(ctx, TurnOrigin{Source: source, Channel: logicalChannel})
 
 	if handled, cmdReply, err := e.HandleCommand(ctx, msg.Content); handled {
 		if err != nil {
@@ -336,6 +435,7 @@ func (e *Engine) HandleIncomingMessage(ctx context.Context, msg IncomingMessage)
 			SessionID: db.DefaultSessionID,
 			Role:      "user",
 			Source:    source,
+			Channel:   logicalChannel,
 			Content:   fullContent,
 			CreatedAt: e.now().UTC(),
 		})
@@ -373,6 +473,7 @@ func (e *Engine) HandleIncomingMessage(ctx context.Context, msg IncomingMessage)
 			SessionID: db.DefaultSessionID,
 			Role:      "assistant",
 			Source:    source,
+			Channel:   logicalChannel,
 			Content:   reply.Text,
 			CreatedAt: e.now().UTC().Add(time.Microsecond),
 		}); err != nil {

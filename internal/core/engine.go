@@ -129,6 +129,11 @@ type Engine struct {
 	eventMu     sync.Mutex
 	lastEventAt map[string]time.Time
 
+	// Code-free one-shot reminder timers keyed by reminder ID.
+	reminderMu      sync.Mutex
+	reminderCancels map[int64]context.CancelFunc
+	reminderWG      sync.WaitGroup
+
 	// Tracks all in-flight asynchronous executions (scheduled triggers + emitted events).
 	tasksMu     sync.Mutex
 	activeTasks int
@@ -156,9 +161,10 @@ func NewEngine(cfg *config.Config, coreDB *db.DB, opts ...EngineOption) (*Engine
 		runner:         RunScript,
 		toolRunner:     RunToolScript,
 		busyRetryDelay: 1 * time.Second,
-		running:        make(map[string]bool),
-		lastEventAt:    make(map[string]time.Time),
-		idleCh:         idleCh,
+		running:         make(map[string]bool),
+		lastEventAt:     make(map[string]time.Time),
+		reminderCancels: make(map[int64]context.CancelFunc),
+		idleCh:          idleCh,
 	}
 	for _, opt := range opts {
 		opt(e)
@@ -235,12 +241,20 @@ func (e *Engine) Start(ctx context.Context) error {
 		log.Printf("engine: cleaned up archived once jobs on startup: %v", removed)
 	}
 
-	return e.scheduler.Start(runCtx)
+	if err := e.scheduler.Start(runCtx); err != nil {
+		return err
+	}
+	if err := e.startReminders(runCtx); err != nil {
+		e.scheduler.Stop()
+		return err
+	}
+	return nil
 }
 
 // Stop halts the scheduler, cancels in-flight background jobs, and waits for completion.
 func (e *Engine) Stop() {
 	e.scheduler.Stop()
+	e.stopReminders()
 
 	e.lifecycleMu.Lock()
 	cancel := e.runCancel
@@ -378,9 +392,10 @@ func (e *Engine) onExpiredOnce(job JobMeta, scheduledAt time.Time) {
 		msg := fmt.Sprintf("単発ジョブ「%s」(%s)は予定時刻(%s)から1時間以上経過していたため、実行せず自動削除しました。",
 			jobDisplayName(updated), updated.ID, scheduledAt.In(e.loc).Format(time.RFC3339))
 
+		sysCh := e.cfg.SystemLogNotificationChannel()
 		res, err := e.dispatcher.DispatchNotification(ctx, Notification{
 			JobID:    updated.ID,
-			Channel:  "default",
+			Channel:  sysCh,
 			Priority: PriorityUrgent,
 			Message:  msg,
 		})
@@ -393,6 +408,7 @@ func (e *Engine) onExpiredOnce(job JobMeta, scheduledAt time.Time) {
 				SessionID: db.DefaultSessionID,
 				Role:      "job_notification",
 				Source:    "job",
+				Channel:   sysCh,
 				JobID:     &jobID,
 				Content:   msg,
 				CreatedAt: e.now().UTC(),
@@ -419,6 +435,7 @@ func (e *Engine) RequestApproval(ctx context.Context, jobID, summary, payloadJSO
 	if err := e.dispatcher.DispatchApprovalRequest(ctx, ApprovalPrompt{
 		RequestID: approval.RequestID,
 		JobID:     approval.JobID,
+		Channel:   e.cfg.ApprovalNotificationChannel(),
 		Summary:   approval.Summary,
 		Payload:   approval.PayloadJSON,
 	}); err != nil {
@@ -485,6 +502,7 @@ func (e *Engine) RequestToolApproval(ctx context.Context, toolID, summary, paylo
 	if err := e.dispatcher.DispatchApprovalRequest(ctx, ApprovalPrompt{
 		RequestID: approval.RequestID,
 		JobID:     approval.JobID,
+		Channel:   e.cfg.ApprovalNotificationChannel(),
 		Summary:   approval.Summary,
 		Payload:   approval.PayloadJSON,
 	}); err != nil {
@@ -870,9 +888,13 @@ func (e *Engine) handleJobFailure(ctx context.Context, job JobMeta, triggerType 
 			jobDisplayName(job), job.ID, updated.MaxConsecutiveFailures, errSummary)
 
 		// Urgent alerts bypass casualDispatchMu so slow casual sinks never block them.
+		alertCh := e.cfg.UrgentNotificationChannel()
+		if strings.TrimSpace(e.cfg.Dispatcher.SystemLogChannel) != "" && strings.TrimSpace(e.cfg.Dispatcher.UrgentChannel) == "" {
+			alertCh = e.cfg.SystemLogNotificationChannel()
+		}
 		dRes, dErr := e.dispatcher.DispatchNotification(ctx, Notification{
 			JobID:    job.ID,
-			Channel:  "urgent",
+			Channel:  alertCh,
 			Priority: PriorityUrgent,
 			Message:  msg,
 		})
@@ -887,6 +909,7 @@ func (e *Engine) handleJobFailure(ctx context.Context, job JobMeta, triggerType 
 					SessionID: db.DefaultSessionID,
 					Role:      "job_notification",
 					Source:    "job",
+					Channel:   alertCh,
 					JobID:     &jobID,
 					Content:   msg,
 					CreatedAt: ranAt,
@@ -1036,27 +1059,45 @@ func (e *Engine) handleJobSuccess(ctx context.Context, job JobMeta, triggerType 
 	}
 
 	if shouldNotify {
-		dRes, dErr := e.dispatcher.DispatchNotification(ctx, Notification{
-			JobID:    job.ID,
-			Channel:  out.Channel,
-			Priority: priority,
-			Message:  msgText,
-		})
-		if dErr != nil {
-			log.Printf("engine: dispatch notification for %q: %v", job.ID, dErr)
+		targetChannels, rejectedChannels := resolveJobNotificationChannels(job, out, priority, e.cfg)
+		if len(rejectedChannels) > 0 {
+			warnMsg := fmt.Sprintf("ジョブ「%s」(%s)が許可されていないチャンネル [%s] への送信を要求したためブロックしました（許可リスト: [%s]）。",
+				jobDisplayName(job), job.ID, strings.Join(rejectedChannels, ", "), strings.Join(job.AllowedChannels, ", "))
+			log.Printf("engine: %s", warnMsg)
+			if _, wErr := e.dispatcher.DispatchNotification(ctx, Notification{
+				JobID:    job.ID,
+				Channel:  e.cfg.SystemLogNotificationChannel(),
+				Priority: PriorityUrgent,
+				Message:  warnMsg,
+			}); wErr != nil {
+				log.Printf("engine: dispatch channel-rejection alert for %q: %v", job.ID, wErr)
+			}
 		}
-		notified = dRes.Delivered
-		suppressedReason = dRes.SuppressedReason
-		if notified && e.db != nil {
-			jobID := job.ID
-			_, _ = e.db.InsertMessage(ctx, db.Message{
-				SessionID: db.DefaultSessionID,
-				Role:      "job_notification",
-				Source:    "job",
-				JobID:     &jobID,
-				Content:   msgText,
-				CreatedAt: ranAt,
-			})
+
+		if len(targetChannels) > 0 {
+			dRes, dErr := e.dispatcher.DispatchNotificationChannels(ctx, Notification{
+				JobID:    job.ID,
+				Channel:  targetChannels[0],
+				Priority: priority,
+				Message:  msgText,
+			}, targetChannels)
+			if dErr != nil {
+				log.Printf("engine: dispatch notification for %q: %v", job.ID, dErr)
+			}
+			notified = dRes.Delivered
+			suppressedReason = dRes.SuppressedReason
+			if notified && e.db != nil {
+				jobID := job.ID
+				_, _ = e.db.InsertMessage(ctx, db.Message{
+					SessionID: db.DefaultSessionID,
+					Role:      "job_notification",
+					Source:    "job",
+					Channel:   strings.Join(targetChannels, ","),
+					JobID:     &jobID,
+					Content:   msgText,
+					CreatedAt: ranAt,
+				})
+			}
 		}
 	}
 
@@ -1077,7 +1118,7 @@ func (e *Engine) handleJobSuccess(ctx context.Context, job JobMeta, triggerType 
 	}
 
 	switch {
-	case !shouldNotify && strings.TrimSpace(out.Message) != "":
+	case mode != "agent" && !shouldNotify && strings.TrimSpace(out.Message) != "":
 		log.Printf("engine: job %q (%s) succeeded in %dms (notify=false despite non-empty message; notification skipped)",
 			job.ID, triggerType, durationMS)
 	case shouldNotify && !notified && suppressedReason != "":
@@ -1197,4 +1238,58 @@ func fallbackOutputMessage(out *ScriptOutput) string {
 		}
 	}
 	return ""
+}
+
+// resolveJobNotificationChannels resolves target logical channels for a job notification,
+// enforcing job.AllowedChannels when configured. Returns (allowedChannels, rejectedChannels).
+func resolveJobNotificationChannels(job JobMeta, out *ScriptOutput, priority string, cfg *config.Config) ([]string, []string) {
+	var requested []string
+	seen := make(map[string]struct{})
+	addReq := func(raw string) {
+		ch := strings.TrimSpace(raw)
+		if ch == "" {
+			return
+		}
+		if _, dup := seen[ch]; dup {
+			return
+		}
+		seen[ch] = struct{}{}
+		requested = append(requested, ch)
+	}
+	if out != nil {
+		for _, ch := range out.Channels {
+			addReq(ch)
+		}
+		addReq(out.Channel)
+	}
+
+	if len(requested) == 0 {
+		if len(job.AllowedChannels) > 0 {
+			return []string{strings.TrimSpace(job.AllowedChannels[0])}, nil
+		}
+		if priority == PriorityUrgent {
+			return []string{cfg.UrgentNotificationChannel()}, nil
+		}
+		return []string{cfg.DefaultNotificationChannel()}, nil
+	}
+
+	if len(job.AllowedChannels) == 0 {
+		return requested, nil
+	}
+
+	allowSet := make(map[string]struct{}, len(job.AllowedChannels))
+	for _, ch := range job.AllowedChannels {
+		if c := strings.TrimSpace(ch); c != "" {
+			allowSet[c] = struct{}{}
+		}
+	}
+	var allowed, rejected []string
+	for _, ch := range requested {
+		if _, ok := allowSet[ch]; ok {
+			allowed = append(allowed, ch)
+		} else {
+			rejected = append(rejected, ch)
+		}
+	}
+	return allowed, rejected
 }

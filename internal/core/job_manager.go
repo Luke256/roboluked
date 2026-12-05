@@ -165,6 +165,11 @@ func (jm *JobManager) SaveJob(meta JobMeta) (JobMeta, error) {
 		return JobMeta{}, err
 	}
 	meta.AttachmentIDs = attIDs
+	allowedChs, err := ValidateAllowedChannels(meta.AllowedChannels, jm.cfg)
+	if err != nil {
+		return JobMeta{}, err
+	}
+	meta.AllowedChannels = allowedChs
 	now := jm.now().In(jm.loc)
 	normalized, err := NormalizeTriggers(meta.Triggers, now, jm.loc)
 	if err != nil {
@@ -231,6 +236,11 @@ func (jm *JobManager) SaveDraft(jobID string, meta *JobMeta, script *string) err
 			return err
 		}
 		m.AttachmentIDs = attIDs
+		allowedChs, err := ValidateAllowedChannels(m.AllowedChannels, jm.cfg)
+		if err != nil {
+			return err
+		}
+		m.AllowedChannels = allowedChs
 		now := jm.now().In(jm.loc)
 		normalized, err := NormalizeTriggers(m.Triggers, now, jm.loc)
 		if err != nil {
@@ -399,6 +409,13 @@ func (jm *JobManager) SaveDraftPatch(jobID string, metaPatch map[string]any, scr
 				}
 				base.AttachmentIDs = v
 				changedFields = append(changedFields, key)
+			case "allowed_channels":
+				var v []string
+				if err := decodePatchField(key, rawVal, &v); err != nil {
+					return JobMeta{}, nil, err
+				}
+				base.AllowedChannels = v
+				changedFields = append(changedFields, key)
 			case "timeout_seconds":
 				var v int
 				if err := decodePatchField(key, rawVal, &v); err != nil {
@@ -440,6 +457,11 @@ func (jm *JobManager) SaveDraftPatch(jobID string, metaPatch map[string]any, scr
 			return JobMeta{}, nil, err
 		}
 		base.AttachmentIDs = attIDs
+		allowedChs, err := ValidateAllowedChannels(base.AllowedChannels, jm.cfg)
+		if err != nil {
+			return JobMeta{}, nil, err
+		}
+		base.AllowedChannels = allowedChs
 
 		normalized, err := NormalizeTriggers(base.Triggers, now, jm.loc)
 		if err != nil {
@@ -636,6 +658,11 @@ func (jm *JobManager) PromoteDraft(ctx context.Context, requestID, resolvedBy st
 			return JobMeta{}, fmt.Errorf("validate draft attachment_ids: %w", err)
 		}
 		draftMeta.AttachmentIDs = attIDs
+		allowedChs, err := ValidateAllowedChannels(draftMeta.AllowedChannels, jm.cfg)
+		if err != nil {
+			return JobMeta{}, fmt.Errorf("validate draft allowed_channels: %w", err)
+		}
+		draftMeta.AllowedChannels = allowedChs
 		normalized, err := NormalizeTriggers(draftMeta.Triggers, now, jm.loc)
 		if err != nil {
 			return JobMeta{}, fmt.Errorf("normalize draft triggers: %w", err)
@@ -1260,6 +1287,9 @@ func (jm *JobManager) buildDraftChangeSummary(ctx context.Context, dir string, h
 				if len(draftMeta.AttachmentIDs) > 0 {
 					summary.Changes = append(summary.Changes, "attachments: "+jm.formatAttachmentLabels(ctx, draftMeta.AttachmentIDs))
 				}
+				if len(draftMeta.AllowedChannels) > 0 {
+					summary.Changes = append(summary.Changes, "allowed_channels: "+strings.Join(draftMeta.AllowedChannels, ", "))
+				}
 				if draftMeta.UseDB {
 					summary.Changes = append(summary.Changes, "use_db: true")
 				}
@@ -1285,6 +1315,11 @@ func (jm *JobManager) buildDraftChangeSummary(ctx context.Context, dir string, h
 					summary.Changes = append(summary.Changes, fmt.Sprintf("attachments: [%s] -> [%s]",
 						jm.formatAttachmentLabels(ctx, prodMeta.AttachmentIDs),
 						jm.formatAttachmentLabels(ctx, draftMeta.AttachmentIDs)))
+				}
+				if !equalStringSlices(prodMeta.AllowedChannels, draftMeta.AllowedChannels) {
+					summary.Changes = append(summary.Changes, fmt.Sprintf("allowed_channels: [%s] -> [%s]",
+						strings.Join(prodMeta.AllowedChannels, ", "),
+						strings.Join(draftMeta.AllowedChannels, ", ")))
 				}
 				if prodMeta.UseDB != draftMeta.UseDB {
 					summary.Changes = append(summary.Changes, fmt.Sprintf("use_db: %t -> %t", prodMeta.UseDB, draftMeta.UseDB))

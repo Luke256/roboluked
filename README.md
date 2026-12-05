@@ -19,13 +19,13 @@ cp job_secrets.env.example data/job_secrets.env
 ```
 
 2. `data/config.yaml` を編集します。
-   - `discord.allowed_user_ids` / `discord.allowed_channel_ids` に自分の Discord ユーザー ID・チャンネル ID を設定してください。
-   - メンション無しでも自動で返信・リアクション・無反応を判断させたいチャンネルがある場合は、`discord.always_respond_channel_ids` にチャンネル ID を設定してください。
-   - `discord.notification_channels.default` / `discord.notification_channels.urgent` に通知・承認リクエストの送信先チャンネル ID を設定してください。
+   - `channels:` に各フロントエンドの論理チャンネル（`frontend`, `channel_id`, Discord 用 `listen` / `always_respond`）を定義し、`dispatcher.default_channel` / `approval_channel` / `system_log_channel` / `urgent_channel` を設定してください。
+   - `discord.allowed_user_ids` に自分の Discord ユーザー ID を設定してください。
    - Webhook（`/events/:name`）を使う場合は `webhook.enabled: true` にし、`.env` に `WEBHOOK_TOKEN` を設定してください（空のままでは起動しません）。
 
 3. `.env` に Core 用のシークレットを設定します。
    - `DISCORD_BOT_TOKEN`: Discord Bot トークン（Message Content Intent を有効化）
+   - `TRAQ_BOT_ACCESS_TOKEN`: traQ WebSocket Bot アクセストークン（`traq.enabled: true` の場合必須）
    - `LLM_API_KEY`: Gemini API キー
    - `WEBHOOK_TOKEN`: Webhook 認証トークン（`webhook.enabled: true` の場合必須）
 
@@ -96,5 +96,11 @@ docker compose logs -f roboluked
 
 ### Discord での基本操作
 
-- 定型コマンド（LLM 不使用）: `/jobs`, `/pause <id>`, `/resume <id>`, `/archive <id>`, `/rollback <id>`, `/run <id>`（常時反応チャンネルでも `/` コマンドは Agent に流されません）
-- 会話・ジョブ作成: Bot へのメンション、または `bot.names`（既定: `ろぼるーく`, `るーく`）を含む発言で `Agent` が起動し、下書き作成 → ドライラン → 承認ボタン送信までを対話的に行えます。`discord.always_respond_channel_ids` に登録したチャンネルでは、メンション無しでも Agent が返信・リアクション・無反応を自動で判断します。
+- 定型コマンド（LLM 不使用）: `/jobs`, `/pause <id>`, `/resume <id>`, `/archive <id>`, `/delete <id>`, `/rollback <id>`, `/run <id>`, `/tools`, `/tool <disable|enable|rollback|delete> <id>`, `/reminders`, `/reminder cancel <id>`（常時反応チャンネルでも `/` コマンドは Agent に流されません）
+- 会話・ジョブ作成: Bot へのメンション、または `bot.names`（既定: `ろぼるーく`, `るーく`）を含む発言で `Agent` が起動し、下書き作成 → ドライラン → 承認ボタン送信までを対話的に行えます。`channels.<name>.always_respond: true` を設定した Discord チャンネルでは、メンション無しでも Agent が返信・リアクション・無反応を自動で判断します。
+
+### マルチフロントエンド（traQ + 旧 traQRoboLuke 統合）
+
+- `config.yaml` のトップレベル `channels:` に論理チャンネル（論理名 → `{frontend, channel_id}`）を定義し、`dispatcher.default_channel` / `approval_channel` / `system_log_channel` / `urgent_channel` で用途ごとの送信先を制御できます。
+- ジョブの `meta.json` に `allowed_channels` を指定すると、そのジョブが通知可能な論理チャンネルを制限でき、実行時に `channel` または `channels`（複数配列）で許可リスト内への動的切り替え・同時送信が行えます。
+- `traq.enabled: true` で traQ WebSocket Bot が起動し、`traq.llm_trigger_words` に一致する本人の発言（または `/` コマンド）のみ LLM / Core を呼び出します。非トリガーの本人発言は LLM を呼ばずに `core.db` へ記録され、`traq.markov.enabled: true` の場合は旧 `traQRoboLuke` 互換の `messages.db`（`core.db` とは分離）へ学習蓄積しつつ、気まぐれマルコフ投稿・他メンバー応答・「にゃ」自動ヘルスチェックが動作します。

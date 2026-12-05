@@ -136,7 +136,7 @@ func NewStandardToolRegistry(eng *Engine, httpClient *http.Client, fetchMaxChars
 			"type": "object",
 			"properties": map[string]any{
 				"job_id":       map[string]any{"type": "string", "description": "Job ID (safe directory name)"},
-				"meta":         map[string]any{"type": "object", "description": "Optional meta.draft.json object or partial patch (name, description, status, triggers [{type:'once'|'schedule'|'event', after, at, on_approve, expr, name}], args, use_db, env_keys, attachment_ids, timeout_seconds, max_consecutive_failures)"},
+				"meta":         map[string]any{"type": "object", "description": "Optional meta.draft.json object or partial patch (name, description, status, triggers [{type:'once'|'schedule'|'event', after, at, on_approve, expr, name}], args, use_db, env_keys, attachment_ids, allowed_channels, timeout_seconds, max_consecutive_failures)"},
 				"script":       map[string]any{"type": "string", "description": "Optional PEP 723 Python script for script.draft.py. Reads JSON input from sys.stdin ({args, context:{trigger, dry_run, attachments}}) — NOT env vars; stdout must print a single JSON object (include notify:true to send notifications)."},
 				"replace_meta": map[string]any{"type": "boolean", "description": "If true, replace meta.draft.json instead of merging into existing job metadata (default false)"},
 			},
@@ -324,6 +324,9 @@ func NewStandardToolRegistry(eng *Engine, httpClient *http.Client, fetchMaxChars
 		}, nil
 	})
 
+	// 9b. web_search (standalone Google Search grounded sub-call)
+	bindWebSearchTool(reg, eng, nil)
+
 	// 10. list_attachments
 	reg.Register(llm.ToolDef{
 		Name:        "list_attachments",
@@ -399,7 +402,97 @@ func NewStandardToolRegistry(eng *Engine, httpClient *http.Client, fetchMaxChars
 		return redactToolOutput(eng, out), nil
 	})
 
-	// 12. Custom tool management + dynamic tool_<id> execution
+	// 12. Code-free one-shot reminders (no approval required)
+	reg.Register(llm.ToolDef{
+		Name:        "create_reminder",
+		Description: "Schedule a code-free one-shot notification reminder at a specific time or after a relative duration (no approval required). Use this instead of creating a Python job whenever you just need to notify the user at a future time.",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"message":  map[string]any{"type": "string", "description": "Notification message text to deliver at remind_at"},
+				"at":       map[string]any{"type": "string", "description": "Absolute timestamp in RFC3339 (e.g. 2026-12-05T17:00:00+09:00) or local YYYY-MM-DD HH:MM"},
+				"after":    map[string]any{"type": "string", "description": "Relative Go duration from now (e.g. 30m, 2h, 1h30m); mutually exclusive with 'at'"},
+				"priority": map[string]any{"type": "string", "description": "Optional 'urgent' (default, bypasses quiet hours) or 'casual'"},
+				"channel":  map[string]any{"type": "string", "description": "Optional logical notification channel name (defaults to the current conversation's logical channel, or dispatcher default_channel)"},
+			},
+			"required": []string{"message"},
+		},
+	}, func(ctx context.Context, args map[string]any) (map[string]any, error) {
+		remindAt, err := ParseReminderTime(stringArg(args, "at"), stringArg(args, "after"), eng.now(), eng.loc)
+		if err != nil {
+			return nil, err
+		}
+		ch := strings.TrimSpace(stringArg(args, "channel"))
+		if ch == "" {
+			if origin := TurnOriginFromContext(ctx); origin.Channel != "" {
+				ch = origin.Channel
+			} else {
+				ch = eng.Config().DefaultNotificationChannel()
+			}
+		} else if eng.Config().HasConfiguredChannels() {
+			if _, ok := eng.Config().AllLogicalChannels()[ch]; !ok {
+				return nil, fmt.Errorf("unknown logical channel %q", ch)
+			}
+		}
+		rem, err := eng.CreateReminder(ctx, stringArg(args, "message"), remindAt, stringArg(args, "priority"), ch)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"id":        rem.ID,
+			"message":   rem.Message,
+			"priority":  rem.Priority,
+			"channel":   rem.Channel,
+			"remind_at": rem.RemindAt.In(eng.loc).Format(time.RFC3339),
+			"status":    rem.Status,
+		}, nil
+	})
+
+	reg.Register(llm.ToolDef{
+		Name:        "list_reminders",
+		Description: "List all pending code-free one-shot reminders ordered by scheduled time.",
+		Parameters: map[string]any{
+			"type":       "object",
+			"properties": map[string]any{},
+		},
+	}, func(ctx context.Context, _ map[string]any) (map[string]any, error) {
+		items, err := eng.ListPendingReminders(ctx)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]map[string]any, 0, len(items))
+		for _, r := range items {
+			out = append(out, map[string]any{
+				"id":        r.ID,
+				"message":   r.Message,
+				"priority":  r.Priority,
+				"channel":   r.Channel,
+				"remind_at": r.RemindAt.In(eng.loc).Format(time.RFC3339),
+				"status":    r.Status,
+			})
+		}
+		return map[string]any{"reminders": out}, nil
+	})
+
+	reg.Register(llm.ToolDef{
+		Name:        "cancel_reminder",
+		Description: "Cancel a pending one-shot reminder by its numeric ID.",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"id": map[string]any{"type": "integer", "description": "Reminder ID to cancel"},
+			},
+			"required": []string{"id"},
+		},
+	}, func(ctx context.Context, args map[string]any) (map[string]any, error) {
+		id := int64(intArg(args, "id"))
+		if err := eng.CancelReminder(ctx, id); err != nil {
+			return nil, err
+		}
+		return map[string]any{"cancelled": true, "id": id}, nil
+	})
+
+	// 13. Custom tool management + dynamic tool_<id> execution
 	registerCustomToolManagementTools(reg, eng)
 
 	return reg
@@ -447,9 +540,10 @@ func toolListJobs(eng *Engine) (map[string]any, error) {
 			"triggers":       meta.Triggers,
 			"args":           meta.Args,
 			"use_db":         meta.UseDB,
-			"env_keys":       meta.EnvKeys,
-			"attachment_ids": meta.AttachmentIDs,
-			"state":          meta.State,
+			"env_keys":         meta.EnvKeys,
+			"attachment_ids":   meta.AttachmentIDs,
+			"allowed_channels": meta.AllowedChannels,
+			"state":            meta.State,
 			"has_draft":      hasDraft,
 		})
 	}
@@ -932,4 +1026,45 @@ func truncateRunes(s string, maxChars int) string {
 		return s
 	}
 	return string(r[:maxChars]) + "...(truncated)"
+}
+
+func bindWebSearchTool(reg *ToolRegistry, eng *Engine, boundAgent *Agent) {
+	reg.Register(llm.ToolDef{
+		Name:        "web_search",
+		Description: "Search the web using Google Search grounding (via the search model route) and return a concise summary with source URLs. Can be called multiple times regardless of model escalation.",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"query": map[string]any{"type": "string", "description": "Search query or question to look up on the web"},
+			},
+			"required": []string{"query"},
+		},
+	}, func(ctx context.Context, args map[string]any) (map[string]any, error) {
+		agent := boundAgent
+		if agent == nil && eng != nil {
+			agent = eng.Agent()
+		}
+		if agent == nil {
+			return nil, errors.New("agent is not configured for web_search")
+		}
+		query := stringArg(args, "query")
+		res, err := agent.SearchWeb(ctx, query)
+		if err != nil {
+			return nil, err
+		}
+		sources := make([]map[string]any, 0, len(res.Sources))
+		for _, s := range res.Sources {
+			sources = append(sources, map[string]any{
+				"title": s.Title,
+				"url":   s.URL,
+			})
+		}
+		return redactToolOutput(eng, map[string]any{
+			"query":   res.Query,
+			"profile": res.Profile,
+			"model":   res.Model,
+			"answer":  res.Answer,
+			"sources": sources,
+		}), nil
+	})
 }

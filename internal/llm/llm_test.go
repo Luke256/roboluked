@@ -404,3 +404,116 @@ func TestGeminiClientRetriesTransientErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestGeminiClientGoogleSearchGrounding(t *testing.T) {
+	var capturedBody []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer r.Body.Close()
+		b, _ := io.ReadAll(r.Body)
+		capturedBody = b
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"candidates": [{
+				"content": {
+					"role": "model",
+					"parts": [{"text": "東京の天気は晴れです。"}]
+				},
+				"groundingMetadata": {
+					"groundingChunks": [
+						{"web": {"uri": "https://example.com/weather", "title": "気象庁"}},
+						{"web": {"uri": "https://example.com/weather", "title": "重複"}},
+						{"web": {"uri": "https://example.com/news", "title": "天気ニュース"}}
+					]
+				}
+			}]
+		}`))
+	}))
+	defer srv.Close()
+
+	client, err := NewGeminiClient("test-key", "gemini-4-hydrogen", WithBaseURL(srv.URL))
+	if err != nil {
+		t.Fatalf("NewGeminiClient: %v", err)
+	}
+	resp, err := client.Generate(context.Background(), GenerateRequest{
+		SystemPrompt: "search",
+		Messages:     []Message{{Role: RoleUser, Text: "東京の天気"}},
+		Tools:        []ToolDef{{Name: "ignored_custom_tool", Description: "must not be mixed"}},
+		GoogleSearch: true,
+	})
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	if resp.Text != "東京の天気は晴れです。" {
+		t.Fatalf("Text = %q", resp.Text)
+	}
+	if len(resp.Sources) != 2 || resp.Sources[0].URL != "https://example.com/weather" || resp.Sources[0].Title != "気象庁" || resp.Sources[1].URL != "https://example.com/news" {
+		t.Fatalf("Sources = %+v", resp.Sources)
+	}
+	bodyStr := string(capturedBody)
+	if !strings.Contains(bodyStr, `"google_search":{}`) {
+		t.Fatalf("request body missing google_search tool: %s", bodyStr)
+	}
+	if strings.Contains(bodyStr, "functionDeclarations") {
+		t.Fatalf("request body must not mix functionDeclarations with google_search: %s", bodyStr)
+	}
+}
+
+func TestRouterSearchFallback(t *testing.T) {
+	fast := &stubClient{}
+	strong := &stubClient{}
+	searcher := &stubClient{}
+
+	// 1. No explicit search route -> falls back to escalate ("strong").
+	r1, err := NewRouter(
+		map[string]ModelTarget{
+			"fast":   {Provider: "gemini", Model: "fast-m", Client: fast},
+			"strong": {Provider: "gemini", Model: "strong-m", Client: strong},
+		},
+		map[string]string{"chat": "fast"},
+		"strong",
+	)
+	if err != nil {
+		t.Fatalf("NewRouter r1: %v", err)
+	}
+	got, err := r1.ForMode("search")
+	if err != nil || got.Profile != "strong" {
+		t.Fatalf("r1.ForMode(search) = (%+v, %v), want strong", got, err)
+	}
+
+	// 2. Neither search nor escalate -> falls back to "fast".
+	r2, err := NewRouter(
+		map[string]ModelTarget{
+			"fast": {Provider: "gemini", Model: "fast-m", Client: fast},
+		},
+		map[string]string{"chat": "fast"},
+		"",
+	)
+	if err != nil {
+		t.Fatalf("NewRouter r2: %v", err)
+	}
+	got, err = r2.ForMode("search")
+	if err != nil || got.Profile != "fast" {
+		t.Fatalf("r2.ForMode(search) = (%+v, %v), want fast", got, err)
+	}
+
+	// 3. Explicit search route overrides escalate.
+	r3, err := NewRouter(
+		map[string]ModelTarget{
+			"fast":   {Provider: "gemini", Model: "fast-m", Client: fast},
+			"strong": {Provider: "gemini", Model: "strong-m", Client: strong},
+			"search": {Provider: "gemini", Model: "search-m", Client: searcher},
+		},
+		map[string]string{"chat": "fast", "search": "search"},
+		"strong",
+	)
+	if err != nil {
+		t.Fatalf("NewRouter r3: %v", err)
+	}
+	got, err = r3.ForMode("search")
+	if err != nil || got.Profile != "search" {
+		t.Fatalf("r3.ForMode(search) = (%+v, %v), want search", got, err)
+	}
+	if !strings.Contains(r3.Summary(), "search->search") {
+		t.Errorf("Summary() = %q, want search->search", r3.Summary())
+	}
+}

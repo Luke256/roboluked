@@ -143,9 +143,10 @@ func setupDiscordTest(t *testing.T, llmClient llm.Client) (*Adapter, *fakeDiscor
 	cfg.Paths.UVCacheDir = filepath.Join(root, "uv-cache")
 	cfg.Bot.Names = []string{"相棒", "アシスタント"}
 	cfg.Discord.Enabled = true
-	cfg.Discord.NotificationChannels = map[string]string{
-		"default": "ch-default-111",
-		"urgent":  "ch-urgent-222",
+	cfg.Channels = map[string]config.ChannelConfig{
+		"default": {Frontend: "discord", ChannelID: "ch-default-111", Listen: true},
+		"urgent":  {Frontend: "discord", ChannelID: "ch-urgent-222", Listen: true},
+		"cmd":     {Frontend: "discord", ChannelID: "ch-cmd", Listen: true},
 	}
 	if err := cfg.EnsureDirs(); err != nil {
 		t.Fatalf("EnsureDirs: %v", err)
@@ -483,7 +484,9 @@ func TestDiscordAllowedUserAndChannelRestrictions(t *testing.T) {
 	}
 	adapter, sess, eng := setupDiscordTest(t, mock)
 	adapter.cfg.Discord.AllowedUserIDs = []string{"owner-1"}
-	adapter.cfg.Discord.AllowedChannelIDs = []string{"ch-default-111"}
+	adapter.cfg.Channels = map[string]config.ChannelConfig{
+		"default": {Frontend: "discord", ChannelID: "ch-default-111", Listen: true},
+	}
 	ctx := context.Background()
 
 	s1 := "print('{\"notify\": false}')\n"
@@ -750,8 +753,10 @@ func TestDiscordAlwaysRespondChannelAndCommandBypass(t *testing.T) {
 	}
 	adapter, sess, eng := setupDiscordTest(t, mock)
 	adapter.cfg.Discord.AllowedUserIDs = []string{"owner-1"}
-	adapter.cfg.Discord.AllowedChannelIDs = []string{"ch-default-111"}
-	adapter.cfg.Discord.AlwaysRespondChannelIDs = []string{"ch-auto-333"}
+	adapter.cfg.Channels = map[string]config.ChannelConfig{
+		"default": {Frontend: "discord", ChannelID: "ch-default-111", Listen: true},
+		"auto":    {Frontend: "discord", ChannelID: "ch-auto-333", AlwaysRespond: true},
+	}
 	ctx := context.Background()
 
 	if _, err := eng.Jobs().SaveJob(core.JobMeta{
@@ -909,7 +914,7 @@ func TestDiscordAttachmentIngestionAndEmptyBodyHandling(t *testing.T) {
 		},
 	}
 	adapter, sess, eng := setupDiscordTest(t, mock)
-	adapter.cfg.Discord.AlwaysRespondChannelIDs = []string{"ch-auto-333"}
+	adapter.cfg.Channels["auto"] = config.ChannelConfig{Frontend: "discord", ChannelID: "ch-auto-333", AlwaysRespond: true}
 	adapter.cfg.Attachments.MaxFileSizeBytes = 100
 	adapter.httpClient = srv.Client()
 	adapter.allowAnyAttachmentHost = true
@@ -1032,11 +1037,11 @@ func TestDiscordApprovalInNotificationOnlyChannel(t *testing.T) {
 	}
 	adapter, sess, eng := setupDiscordTest(t, mock)
 	adapter.cfg.Discord.AllowedUserIDs = []string{"owner-1"}
-	adapter.cfg.Discord.AllowedChannelIDs = []string{"ch-chat-A"}
-	adapter.cfg.Discord.AlwaysRespondChannelIDs = []string{"ch-auto-B"}
-	adapter.cfg.Discord.NotificationChannels = map[string]string{
-		"default": "ch-notify-C",
-		"urgent":  "ch-notify-C",
+	adapter.cfg.Channels = map[string]config.ChannelConfig{
+		"chat":    {Frontend: "discord", ChannelID: "ch-chat-A", Listen: true},
+		"auto":    {Frontend: "discord", ChannelID: "ch-auto-B", AlwaysRespond: true},
+		"default": {Frontend: "discord", ChannelID: "ch-notify-C", Listen: false},
+		"urgent":  {Frontend: "discord", ChannelID: "ch-notify-C", Listen: false},
 	}
 	ctx := context.Background()
 
@@ -1187,7 +1192,8 @@ func TestDiscordThirdPartyInMemoryContextAndIsolation(t *testing.T) {
 	}
 	adapter, sess, eng := setupDiscordTest(t, mock)
 	adapter.cfg.Discord.AllowedUserIDs = []string{"owner-1"}
-	adapter.cfg.Discord.AlwaysRespondChannelIDs = []string{"ch-shared", "ch-private"}
+	adapter.cfg.Channels["shared"] = config.ChannelConfig{Frontend: "discord", ChannelID: "ch-shared", AlwaysRespond: true}
+	adapter.cfg.Channels["private"] = config.ChannelConfig{Frontend: "discord", ChannelID: "ch-private", AlwaysRespond: true}
 	adapter.cfg.Bot.HistoryMaxAgeHours = 24
 
 	baseNow := time.Date(2026, 12, 4, 14, 34, 0, 0, time.UTC)
@@ -1321,7 +1327,7 @@ func TestDiscordAlwaysRespondSkipsMessagesDirectedAtOtherUsers(t *testing.T) {
 	}
 	adapter, sess, eng := setupDiscordTest(t, mock)
 	adapter.cfg.Discord.AllowedUserIDs = []string{"owner-1"}
-	adapter.cfg.Discord.AlwaysRespondChannelIDs = []string{"ch-auto-333"}
+	adapter.cfg.Channels["auto"] = config.ChannelConfig{Frontend: "discord", ChannelID: "ch-auto-333", AlwaysRespond: true}
 	ctx := context.Background()
 
 	// Seed a third-party message in memory so MessageReference-only fallback can resolve its author.
@@ -1445,7 +1451,7 @@ func TestDiscordTurnFeedback_SilentAndQuickReplyNoTyping(t *testing.T) {
 		},
 	}
 	adapter, sess, _ := setupDiscordTest(t, mock)
-	adapter.cfg.Discord.AlwaysRespondChannelIDs = []string{"ch-auto-1"}
+	adapter.cfg.Channels["auto"] = config.ChannelConfig{Frontend: "discord", ChannelID: "ch-auto-1", AlwaysRespond: true}
 
 	// Quick direct reply
 	adapter.handleMessageCreate(&discordgo.Message{
@@ -1487,7 +1493,10 @@ func TestDiscordTurnFeedback_EscalationInterimAndTyping(t *testing.T) {
 	cfg.Paths.JobsDir = filepath.Join(root, "jobs")
 	cfg.Paths.UVCacheDir = filepath.Join(root, "uv-cache")
 	cfg.Discord.Enabled = true
-	cfg.Discord.NotificationChannels = map[string]string{"default": "ch-default"}
+	cfg.Channels = map[string]config.ChannelConfig{
+		"default": {Frontend: "discord", ChannelID: "ch-default", Listen: true},
+		"work":    {Frontend: "discord", ChannelID: "ch-work", Listen: true},
+	}
 	cfg.LLM.Models = map[string]config.LLMModelConfig{
 		"fast":   {Provider: "gemini", Model: "gemini-3.5-flash-lite"},
 		"strong": {Provider: "gemini", Model: "gemini-4-hydrogen"},
@@ -1655,5 +1664,81 @@ func TestDiscordTurnFeedback_RunCommandTriggersTyping(t *testing.T) {
 	}
 	if len(sess.sent) != 1 || !strings.Contains(sess.sent[0].content, "slow_job") {
 		t.Fatalf("unexpected /run response: %+v", sess.sent)
+	}
+}
+
+func TestDiscordTopLevelChannelsListenAndAlwaysRespond(t *testing.T) {
+	mock := &mockLLM{
+		responses: []llm.GenerateResponse{
+			{Text: "常時反応OK"},
+			{Text: "メンション反応OK"},
+		},
+	}
+	adapter, sess, _ := setupDiscordTest(t, mock)
+	adapter.cfg.Discord.AllowedUserIDs = []string{"owner-1"}
+	adapter.cfg.Channels = map[string]config.ChannelConfig{
+		"discord_always": {
+			Frontend:      "discord",
+			ChannelID:     "ch-always",
+			AlwaysRespond: true,
+		},
+		"discord_listen": {
+			Frontend:  "discord",
+			ChannelID: "ch-listen",
+			Listen:    true,
+		},
+		"approval": {
+			Frontend:  "discord",
+			ChannelID: "ch-approval",
+			Listen:    false,
+		},
+	}
+
+	// 1. always_respond channel responds without mention.
+	adapter.handleMessageCreate(&discordgo.Message{
+		ID:        "101",
+		ChannelID: "ch-always",
+		Author:    &discordgo.User{ID: "owner-1"},
+		Content:   "おなかすいた",
+	})
+	if len(sess.sent) != 1 || sess.sent[0].channelID != "ch-always" || sess.sent[0].content != "常時反応OK" {
+		t.Fatalf("expected always_respond reply, got %+v", sess.sent)
+	}
+
+	// 2. listen-only channel responds when mentioned.
+	adapter.handleMessageCreate(&discordgo.Message{
+		ID:        "102",
+		ChannelID: "ch-listen",
+		Author:    &discordgo.User{ID: "owner-1"},
+		Mentions:  []*discordgo.User{{ID: "bot-999"}},
+		Content:   "<@bot-999> こんにちは",
+	})
+	if len(sess.sent) != 2 || sess.sent[1].channelID != "ch-listen" || sess.sent[1].content != "メンション反応OK" {
+		t.Fatalf("expected listen channel reply, got %+v", sess.sent)
+	}
+
+	// 3. listen:false approval channel ignores chat, and unlisted channel is also ignored.
+	adapter.handleMessageCreate(&discordgo.Message{
+		ID:        "103",
+		ChannelID: "ch-approval",
+		Author:    &discordgo.User{ID: "owner-1"},
+		Mentions:  []*discordgo.User{{ID: "bot-999"}},
+		Content:   "<@bot-999> テスト",
+	})
+	adapter.handleMessageCreate(&discordgo.Message{
+		ID:        "104",
+		ChannelID: "ch-unlisted",
+		Author:    &discordgo.User{ID: "owner-1"},
+		Mentions:  []*discordgo.User{{ID: "bot-999"}},
+		Content:   "<@bot-999> テスト",
+	})
+	if mock.calls.Load() != 2 || len(sess.sent) != 2 {
+		t.Fatalf("listen:false and unlisted channels must be ignored: calls=%d sent=%+v", mock.calls.Load(), sess.sent)
+	}
+	if !adapter.isAllowedApprovalChannel("ch-approval") {
+		t.Errorf("expected approval channel to accept approval interactions")
+	}
+	if adapter.isAllowedApprovalChannel("ch-unlisted") {
+		t.Errorf("expected unlisted channel to reject approval interactions")
 	}
 }

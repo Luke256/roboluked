@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"roboluked/internal/adapter/discord"
+	"roboluked/internal/adapter/traq"
 	"roboluked/internal/adapter/webhook"
 	"roboluked/internal/config"
 	"roboluked/internal/core"
@@ -77,6 +78,7 @@ func main() {
 			"ambient_chat": cfg.LLM.RouteProfile("ambient_chat"),
 			"auto_job":     cfg.LLM.RouteProfile("auto_job"),
 			"llm_wrap":     cfg.LLM.RouteProfile("llm_wrap"),
+			"search":       cfg.LLM.RouteProfile("search"),
 		}
 		router, err := llm.NewRouter(profiles, routes, cfg.LLM.RouteProfile("escalate"))
 		if err != nil {
@@ -106,11 +108,43 @@ func main() {
 		log.Printf("discord adapter connected")
 	}
 
+	// Wire traQ adapter (both input handler / integrated Markov RoboLuke and FrontendSink).
+	var traqAdapter *traq.Adapter
+	if cfg.TraQ.Enabled {
+		traqAdapter, err = traq.NewAdapter(cfg, engine, secrets.TraQBotAccessToken)
+		if err != nil {
+			if discordAdapter != nil {
+				_ = discordAdapter.Close()
+			}
+			log.Fatalf("init traq adapter: %v", err)
+		}
+		engine.RegisterSink(traqAdapter)
+		if err := traqAdapter.Start(ctx); err != nil {
+			_ = traqAdapter.Close()
+			if discordAdapter != nil {
+				_ = discordAdapter.Close()
+			}
+			log.Fatalf("start traq adapter: %v", err)
+		}
+		log.Printf("traq adapter connected (origin=%s, markov=%t)", cfg.TraQ.Origin, cfg.TraQ.Markov.Enabled)
+	}
+
+	closeFrontends := func() {
+		if traqAdapter != nil {
+			if err := traqAdapter.Close(); err != nil {
+				log.Printf("close traq adapter: %v", err)
+			}
+		}
+		if discordAdapter != nil {
+			if err := discordAdapter.Close(); err != nil {
+				log.Printf("close discord adapter: %v", err)
+			}
+		}
+	}
+
 	// Start Scheduler and Core Engine.
 	if err := engine.Start(ctx); err != nil {
-		if discordAdapter != nil {
-			_ = discordAdapter.Close()
-		}
+		closeFrontends()
 		log.Fatalf("start engine: %v", err)
 	}
 
@@ -121,17 +155,13 @@ func main() {
 		whSrv, err = webhook.NewServer(cfg.Webhook.ListenAddr, secrets.WebhookToken, engine)
 		if err != nil {
 			engine.Stop()
-			if discordAdapter != nil {
-				_ = discordAdapter.Close()
-			}
+			closeFrontends()
 			log.Fatalf("init webhook server: %v", err)
 		}
 		ln, err := whSrv.Listen()
 		if err != nil {
 			engine.Stop()
-			if discordAdapter != nil {
-				_ = discordAdapter.Close()
-			}
+			closeFrontends()
 			log.Fatalf("listen webhook server on %s: %v", cfg.Webhook.ListenAddr, err)
 		}
 		log.Printf("webhook server listening on %s", ln.Addr().String())
@@ -156,9 +186,7 @@ func main() {
 		_ = whSrv.Shutdown(shutdownCtx)
 		cancel()
 	}
-	if discordAdapter != nil {
-		_ = discordAdapter.Close()
-	}
+	closeFrontends()
 	engine.Stop()
 
 	if fatalErr != nil {

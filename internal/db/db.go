@@ -19,6 +19,7 @@ const timeFormat = "2006-01-02 15:04:05.000000"
 var (
 	ErrNotFound           = errors.New("record not found")
 	ErrApprovalNotPending = errors.New("approval is not pending")
+	ErrReminderNotPending = errors.New("reminder is not pending")
 )
 
 // DB wraps the Core SQLite database connection and provides repository methods.
@@ -138,6 +139,32 @@ CREATE TABLE IF NOT EXISTS agent_traces (
 );
 CREATE INDEX IF NOT EXISTS idx_agent_traces_created ON agent_traces(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_agent_traces_mode_created ON agent_traces(mode, created_at DESC);
+`,
+	},
+	{
+		version: 4,
+		name:    "reminders",
+		sql: `
+-- 7. コード無し単発リマインダー（承認不要で登録・時刻発火する通知予約）
+CREATE TABLE IF NOT EXISTS reminders (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    message    TEXT NOT NULL,
+    priority   TEXT NOT NULL DEFAULT 'urgent',
+    channel    TEXT NOT NULL DEFAULT 'default',
+    remind_at  DATETIME NOT NULL,
+    status     TEXT NOT NULL DEFAULT 'pending',
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    fired_at   DATETIME
+);
+CREATE INDEX IF NOT EXISTS idx_reminders_status_time ON reminders(status, remind_at ASC);
+`,
+	},
+	{
+		version: 5,
+		name:    "messages_channel_column",
+		sql: `
+ALTER TABLE messages ADD COLUMN channel TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_messages_session_source_time ON messages(session_id, source, created_at DESC);
 `,
 	},
 }

@@ -90,6 +90,7 @@ type ScriptOutput struct {
 	Mode       string         `json:"mode,omitempty"`
 	Priority   string         `json:"priority,omitempty"`
 	Channel    string         `json:"channel,omitempty"`
+	Channels   []string       `json:"channels,omitempty"`
 	Message    string         `json:"message,omitempty"`
 	Data       any            `json:"data,omitempty"`
 	MemoryNote *MemoryNote    `json:"memory_note,omitempty"`

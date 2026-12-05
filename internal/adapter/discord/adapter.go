@@ -497,12 +497,16 @@ func (a *Adapter) Close() error {
 	return a.session.Close()
 }
 
-// SendNotification implements core.FrontendSink, resolving abstract channel names
-// ("default", "urgent", etc.) via config.discord.notification_channels.
+// SendNotification implements core.FrontendSink, using Dispatcher-resolved TargetChannelID
+// when provided or resolving abstract channel names via config.discord.notification_channels.
 func (a *Adapter) SendNotification(_ context.Context, n core.Notification) error {
-	chID, err := a.resolveChannel(n.Channel, n.Priority)
-	if err != nil {
-		return err
+	chID := strings.TrimSpace(n.TargetChannelID)
+	if chID == "" {
+		var err error
+		chID, err = a.resolveChannel(n.Channel, n.Priority)
+		if err != nil {
+			return err
+		}
 	}
 	chunks := prepareDiscordMessages(n.Message)
 	for _, chunk := range chunks {
@@ -527,9 +531,17 @@ func (a *Adapter) SendNotification(_ context.Context, n core.Notification) error
 // SendApprovalRequest implements core.FrontendSink, posting an interactive message
 // with Approve and Reject buttons, change summary, and script preview.
 func (a *Adapter) SendApprovalRequest(_ context.Context, req core.ApprovalPrompt) error {
-	chID, err := a.resolveChannel("default", core.PriorityUrgent)
-	if err != nil {
-		return err
+	chID := strings.TrimSpace(req.TargetChannelID)
+	if chID == "" {
+		chName := strings.TrimSpace(req.Channel)
+		if chName == "" {
+			chName = "default"
+		}
+		var err error
+		chID, err = a.resolveChannel(chName, core.PriorityUrgent)
+		if err != nil {
+			return err
+		}
 	}
 	content := formatApprovalMessage(req)
 
@@ -567,24 +579,23 @@ func (a *Adapter) SendApprovalRequest(_ context.Context, req core.ApprovalPrompt
 }
 
 func (a *Adapter) resolveChannel(abstractChannel, priority string) (string, error) {
-	ch := strings.TrimSpace(abstractChannel)
-	if ch == "" {
-		if priority == core.PriorityUrgent {
-			ch = "urgent"
-		} else {
-			ch = "default"
+	if targets, ok := a.cfg.ResolveChannelTargets(abstractChannel, priority); ok {
+		for _, t := range targets {
+			if t.Frontend == "discord" && t.ChannelID != "" {
+				return t.ChannelID, nil
+			}
 		}
 	}
-	if id := strings.TrimSpace(a.cfg.Discord.NotificationChannels[ch]); id != "" {
-		return id, nil
+	for _, fallbackName := range []string{a.cfg.DefaultNotificationChannel(), a.cfg.UrgentNotificationChannel()} {
+		if targets, ok := a.cfg.ResolveChannelTargets(fallbackName, priority); ok {
+			for _, t := range targets {
+				if t.Frontend == "discord" && t.ChannelID != "" {
+					return t.ChannelID, nil
+				}
+			}
+		}
 	}
-	if id := strings.TrimSpace(a.cfg.Discord.NotificationChannels["default"]); id != "" {
-		return id, nil
-	}
-	if id := strings.TrimSpace(a.cfg.Discord.NotificationChannels["urgent"]); id != "" {
-		return id, nil
-	}
-	return "", fmt.Errorf("%w: %q", ErrChannelNotConfigured, ch)
+	return "", fmt.Errorf("%w: %q", ErrChannelNotConfigured, strings.TrimSpace(abstractChannel))
 }
 
 func (a *Adapter) handleMessageCreate(m *discordgo.Message) {
@@ -700,6 +711,7 @@ func (a *Adapter) handleMessageCreate(m *discordgo.Message) {
 
 	reply, err := a.engine.HandleIncomingMessage(ctx, core.IncomingMessage{
 		Source:         "discord",
+		Channel:        a.cfg.LookupLogicalChannel("discord", m.ChannelID),
 		Content:        cleaned,
 		Attachments:    incomingAtts,
 		Addressed:      isMention,
@@ -862,21 +874,16 @@ func (a *Adapter) isAllowedUser(userID string) bool {
 }
 
 func (a *Adapter) isAllowedChannel(channelID string) bool {
-	if len(a.cfg.Discord.AllowedChannelIDs) == 0 {
-		return true
-	}
 	if channelID == "" {
 		return false
 	}
-	if a.isAlwaysRespondChannel(channelID) {
+	if a.isAlwaysRespondChannel(channelID) || a.cfg.IsFrontendListenChannel("discord", channelID) {
 		return true
 	}
-	for _, id := range a.cfg.Discord.AllowedChannelIDs {
-		if strings.TrimSpace(id) == channelID {
-			return true
-		}
+	if a.cfg.HasAnyFrontendChannel("discord") {
+		return false
 	}
-	return false
+	return true
 }
 
 func (a *Adapter) isAllowedApprovalChannel(channelID string) bool {
@@ -887,24 +894,14 @@ func (a *Adapter) isNotificationChannel(channelID string) bool {
 	if channelID == "" {
 		return false
 	}
-	for _, id := range a.cfg.Discord.NotificationChannels {
-		if strings.TrimSpace(id) == channelID {
-			return true
-		}
-	}
-	return false
+	return a.cfg.IsFrontendTargetChannel("discord", channelID)
 }
 
 func (a *Adapter) isAlwaysRespondChannel(channelID string) bool {
 	if channelID == "" {
 		return false
 	}
-	for _, id := range a.cfg.Discord.AlwaysRespondChannelIDs {
-		if strings.TrimSpace(id) == channelID {
-			return true
-		}
-	}
-	return false
+	return a.cfg.IsFrontendAlwaysRespondChannel("discord", channelID)
 }
 
 func interactionUserID(i *discordgo.Interaction) string {

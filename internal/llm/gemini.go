@@ -124,7 +124,17 @@ type geminiFunctionResponse struct {
 }
 
 type geminiTool struct {
-	FunctionDeclarations []ToolDef `json:"functionDeclarations"`
+	FunctionDeclarations []ToolDef `json:"functionDeclarations,omitempty"`
+	GoogleSearch         *struct{} `json:"google_search,omitempty"`
+}
+
+type geminiGroundingMetadata struct {
+	GroundingChunks []struct {
+		Web *struct {
+			URI   string `json:"uri"`
+			Title string `json:"title"`
+		} `json:"web,omitempty"`
+	} `json:"groundingChunks,omitempty"`
 }
 
 type geminiResponse struct {
@@ -133,6 +143,7 @@ type geminiResponse struct {
 			Role  string            `json:"role,omitempty"`
 			Parts []json.RawMessage `json:"parts"`
 		} `json:"content"`
+		GroundingMetadata *geminiGroundingMetadata `json:"groundingMetadata,omitempty"`
 	} `json:"candidates"`
 	UsageMetadata *struct {
 		PromptTokenCount        int `json:"promptTokenCount"`
@@ -172,7 +183,9 @@ func (c *GeminiClient) Generate(ctx context.Context, req GenerateRequest) (Gener
 			payload.Contents = append(payload.Contents, gc)
 		}
 	}
-	if len(req.Tools) > 0 {
+	if req.GoogleSearch {
+		payload.Tools = []geminiTool{{GoogleSearch: &struct{}{}}}
+	} else if len(req.Tools) > 0 {
 		payload.Tools = []geminiTool{{FunctionDeclarations: req.Tools}}
 	}
 
@@ -303,11 +316,31 @@ func (c *GeminiClient) Generate(ctx context.Context, req GenerateRequest) (Gener
 		}
 	}
 
+	var sources []GroundingSource
+	if gm := decoded.Candidates[0].GroundingMetadata; gm != nil {
+		seen := make(map[string]bool, len(gm.GroundingChunks))
+		for _, ch := range gm.GroundingChunks {
+			if ch.Web == nil {
+				continue
+			}
+			u := strings.TrimSpace(ch.Web.URI)
+			if u == "" || seen[u] {
+				continue
+			}
+			seen[u] = true
+			sources = append(sources, GroundingSource{
+				Title: strings.TrimSpace(ch.Web.Title),
+				URL:   u,
+			})
+		}
+	}
+
 	return GenerateResponse{
 		Text:          strings.TrimSpace(strings.Join(texts, "\n")),
 		Thoughts:      strings.TrimSpace(strings.Join(thoughts, "\n")),
 		ToolCalls:     calls,
 		ProviderParts: preserved,
+		Sources:       sources,
 		Usage:         usage,
 	}, nil
 }
