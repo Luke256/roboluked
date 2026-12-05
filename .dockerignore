@@ -2,6 +2,7 @@
 .env
 data/
 jobs/
+tools/
 uv-cache/
 *.db
 *.db-wal

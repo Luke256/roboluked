@@ -12,7 +12,7 @@ Raspberry Pi 4（ARM64）上で常駐し、定点観測・情報収集・気配�
 1. ランタイムディレクトリと設定ファイルを準備します。
 
 ```bash
-mkdir -p data jobs uv-cache
+mkdir -p data jobs tools uv-cache
 cp config.yaml.example data/config.yaml
 cp .env.example .env
 cp job_secrets.env.example data/job_secrets.env
@@ -89,8 +89,8 @@ docker compose logs -f roboluked
 
 1. Pi 4 の USB SSD 上にプロジェクトディレクトリ（例: `/srv/roboluked`）を配置し、初回セットアップ手順どおり `data/config.yaml`・`data/job_secrets.env` を用意します。
 2. Arcane の Stacks（Docker Compose）から [compose.yaml](./compose.yaml) を登録します。
-   - 永続ボリューム: `./data:/app/data`, `./jobs:/app/jobs`, `./uv-cache:/app/uv-cache`
-   - 環境変数: Arcane の Environment 設定（または `.env`）に `DISCORD_BOT_TOKEN`, `LLM_API_KEY`, `WEBHOOK_TOKEN`, `TZ=Asia/Tokyo` を設定します。
+   - 永続ボリューム: `./data:/app/data`, `./jobs:/app/jobs`, `./uv-cache:/app/uv-cache`, `./tools:/app/tools`
+   - 環境変数: Arcane の Environment 設定（または `.env`）に `DISCORD_BOT_TOKEN`, `TRAQ_BOT_ACCESS_TOKEN`, `LLM_API_KEY`, `WEBHOOK_TOKEN`, `TZ=Asia/Tokyo` を設定します。
    - Webhook を使う場合のみ `compose.yaml` の `ports: - "8080:8080"` を有効化してください（Tailscale / LAN 内限定での公開を推奨）。
 3. スタックをデプロイ（Build & Up）すると、`/app/roboluked -config /app/data/config.yaml` が起動します。
 

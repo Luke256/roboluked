@@ -458,6 +458,7 @@ func buildWhitelistedEnv(cfg *config.Config, idEnvName, idValue string, envKeys 
 	// Strictly whitelist minimal runtime variables; never inherit os.Environ().
 	env := []string{
 		"PATH=" + os.Getenv("PATH"),
+		"UV_PYTHON_INSTALL_DIR=" + filepath.Join(uvCacheDir, "python"),
 		"TZ=" + tz,
 		"UV_CACHE_DIR=" + uvCacheDir,
 		"HOME=" + homeDir,

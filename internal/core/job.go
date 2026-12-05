@@ -59,17 +59,18 @@ type JobMeta struct {
 }
 
 var reservedEnvKeys = map[string]struct{}{
-	"PATH":         {},
-	"TZ":           {},
-	"UV_CACHE_DIR": {},
-	"HOME":         {},
-	"JOB_ID":       {},
-	"JOB_DB_PATH":  {},
-	"TOOL_ID":      {},
-	"USERPROFILE":  {},
-	"TEMP":         {},
-	"TMP":          {},
-	"SYSTEMROOT":   {},
+	"PATH":                  {},
+	"TZ":                    {},
+	"UV_CACHE_DIR":          {},
+	"UV_PYTHON_INSTALL_DIR": {},
+	"HOME":                  {},
+	"JOB_ID":                {},
+	"JOB_DB_PATH":           {},
+	"TOOL_ID":               {},
+	"USERPROFILE":           {},
+	"TEMP":                  {},
+	"TMP":                   {},
+	"SYSTEMROOT":            {},
 }
 
 // ValidateJobID ensures a job ID is safe to use as a single directory name.

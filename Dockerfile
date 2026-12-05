@@ -30,7 +30,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
 
 WORKDIR /app
-RUN mkdir -p /app/data /app/jobs /app/uv-cache
+RUN mkdir -p /app/data /app/jobs /app/uv-cache /app/tools
 
 COPY --from=builder /out/roboluked /app/roboluked
 
