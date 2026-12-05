@@ -372,39 +372,45 @@ func (a *Adapter) shouldReplyToMessage(channelID, messageID string) bool {
 	return latest != "" && latest != messageID
 }
 
-// sendChatResponse sends a plain channel message when m is still the latest
-// message in its channel, or falls back to a silent (non-pinging) reply when
-// another message has arrived in the meantime.
+// sendChatResponse normalizes Discord-unsupported Markdown, splits long responses into
+// <=2000-rune chunks without truncating, and sends them sequentially. The first chunk uses
+// a silent (non-pinging) reply when another message arrived in the meantime.
 func (a *Adapter) sendChatResponse(m *discordgo.Message, text string) error {
-	clamped := clampDiscordText(text)
-	var (
-		sent *discordgo.Message
-		err  error
-	)
-	if a.shouldReplyToMessage(m.ChannelID, m.ID) {
-		sent, err = a.session.ChannelMessageSendComplex(m.ChannelID, &discordgo.MessageSend{
-			Content:   clamped,
-			Reference: m.SoftReference(),
-			AllowedMentions: &discordgo.MessageAllowedMentions{
-				Parse:       []discordgo.AllowedMentionType{},
-				RepliedUser: false,
-			},
-		})
-	} else {
-		sent, err = a.session.ChannelMessageSend(m.ChannelID, clamped)
+	chunks := prepareDiscordMessages(text)
+	if len(chunks) == 0 {
+		return nil
 	}
-	if err != nil {
-		return err
-	}
-	if sent != nil {
-		a.recordLatestChannelMessage(m.ChannelID, sent.ID)
-		a.recordChannelContext(m.ChannelID, channelContextEntry{
-			MessageID: sent.ID,
-			AuthorID:  a.getBotUserID(),
-			IsBot:     true,
-			Content:   clamped,
-			CreatedAt: a.currentTime().UTC(),
-		})
+	replyFirst := a.shouldReplyToMessage(m.ChannelID, m.ID)
+	for i, chunk := range chunks {
+		var (
+			sent *discordgo.Message
+			err  error
+		)
+		if i == 0 && replyFirst {
+			sent, err = a.session.ChannelMessageSendComplex(m.ChannelID, &discordgo.MessageSend{
+				Content:   chunk,
+				Reference: m.SoftReference(),
+				AllowedMentions: &discordgo.MessageAllowedMentions{
+					Parse:       []discordgo.AllowedMentionType{},
+					RepliedUser: false,
+				},
+			})
+		} else {
+			sent, err = a.session.ChannelMessageSend(m.ChannelID, chunk)
+		}
+		if err != nil {
+			return err
+		}
+		if sent != nil {
+			a.recordLatestChannelMessage(m.ChannelID, sent.ID)
+			a.recordChannelContext(m.ChannelID, channelContextEntry{
+				MessageID: sent.ID,
+				AuthorID:  a.getBotUserID(),
+				IsBot:     true,
+				Content:   chunk,
+				CreatedAt: a.currentTime().UTC(),
+			})
+		}
 	}
 	return nil
 }
@@ -456,19 +462,24 @@ func (a *Adapter) SendNotification(_ context.Context, n core.Notification) error
 	if err != nil {
 		return err
 	}
-	clamped := clampDiscordText(n.Message)
-	sent, err := a.session.ChannelMessageSend(chID, clamped)
-	if err == nil && sent != nil {
-		a.recordLatestChannelMessage(chID, sent.ID)
-		a.recordChannelContext(chID, channelContextEntry{
-			MessageID: sent.ID,
-			AuthorID:  a.getBotUserID(),
-			IsBot:     true,
-			Content:   clamped,
-			CreatedAt: a.currentTime().UTC(),
-		})
+	chunks := prepareDiscordMessages(n.Message)
+	for _, chunk := range chunks {
+		sent, err := a.session.ChannelMessageSend(chID, chunk)
+		if err != nil {
+			return err
+		}
+		if sent != nil {
+			a.recordLatestChannelMessage(chID, sent.ID)
+			a.recordChannelContext(chID, channelContextEntry{
+				MessageID: sent.ID,
+				AuthorID:  a.getBotUserID(),
+				IsBot:     true,
+				Content:   chunk,
+				CreatedAt: a.currentTime().UTC(),
+			})
+		}
 	}
-	return err
+	return nil
 }
 
 // SendApprovalRequest implements core.FrontendSink, posting an interactive message
