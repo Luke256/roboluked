@@ -1269,3 +1269,238 @@ func TestAgentMultiModelRoutingAndDynamicEscalation(t *testing.T) {
 		t.Errorf("llm_wrap should not invoke strong")
 	}
 }
+
+func TestAgentTurnCallbacksAndInterimProgress(t *testing.T) {
+	ctx := context.Background()
+	cfg := setupTestEnv(t)
+	cfg.LLM.Models = map[string]config.LLMModelConfig{
+		"fast":   {Provider: "gemini", Model: "gemini-3.5-flash-lite"},
+		"strong": {Provider: "gemini", Model: "gemini-4-hydrogen"},
+	}
+	cfg.LLM.Routes = config.LLMRoutesConfig{
+		Chat:        "fast",
+		AmbientChat: "fast",
+		AutoJob:     "fast",
+		LLMWrap:     "fast",
+		Escalate:    "strong",
+	}
+	var runCalled int
+	eng, _ := newTestEngine(t, cfg, WithScriptRunner(func(_ context.Context, _ *config.Config, job JobMeta, _ RunScriptInput) (RunScriptResult, error) {
+		runCalled++
+		return RunScriptResult{Output: &ScriptOutput{Notify: false, Message: "ran " + job.ID}}, nil
+	}))
+	if _, err := eng.Jobs().SaveJob(JobMeta{
+		ID:     "demo_job",
+		Name:   "デモジョブ",
+		Status: JobStatusActive,
+	}); err != nil {
+		t.Fatalf("SaveJob: %v", err)
+	}
+
+	fastMock := &scriptedLLM{}
+	strongMock := &scriptedLLM{}
+	router, err := llm.NewRouter(
+		map[string]llm.ModelTarget{
+			"fast":   {Provider: "gemini", Model: "gemini-3.5-flash-lite", Client: fastMock},
+			"strong": {Provider: "gemini", Model: "gemini-4-hydrogen", Client: strongMock},
+		},
+		map[string]string{
+			"chat":         "fast",
+			"ambient_chat": "fast",
+			"auto_job":     "fast",
+			"llm_wrap":     "fast",
+		},
+		"strong",
+	)
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	ag, err := NewAgentWithRouter(eng, router)
+	if err != nil {
+		t.Fatalf("NewAgentWithRouter: %v", err)
+	}
+	eng.SetAgent(ag)
+
+	// 1. Quick direct reply -> neither OnWorking nor OnInterimMessage is invoked.
+	fastMock.responses = []llm.GenerateResponse{{Text: "おはよう！"}}
+	workingCalls := 0
+	var interims []string
+	r1, err := eng.HandleIncomingMessage(ctx, IncomingMessage{
+		Source:           "discord",
+		Content:          "おはよう",
+		Addressed:        true,
+		OnWorking:        func() { workingCalls++ },
+		OnInterimMessage: func(text string) { interims = append(interims, text) },
+	})
+	if err != nil || r1.Action != ReplyActionReply || r1.Text != "おはよう！" {
+		t.Fatalf("r1 = (%+v, %v)", r1, err)
+	}
+	if workingCalls != 0 || len(interims) != 0 {
+		t.Fatalf("quick reply must not trigger callbacks: working=%d interims=%v", workingCalls, interims)
+	}
+
+	// 2. Ambient stay_silent & save_memory + stay_silent -> no OnWorking flicker.
+	fastMock.responses = []llm.GenerateResponse{
+		{ToolCalls: []llm.ToolCall{{ID: "c1", Name: ToolNameStaySilent}}},
+		{ToolCalls: []llm.ToolCall{
+			{ID: "c2", Name: "save_memory", Args: map[string]any{"category": "preference", "content": "ブラックコーヒー派"}},
+			{ID: "c3", Name: ToolNameStaySilent},
+		}},
+	}
+	r2, err := eng.HandleIncomingMessage(ctx, IncomingMessage{
+		Source:           "discord",
+		Content:          "メモ: 買い出し",
+		AlwaysRespond:    true,
+		OnWorking:        func() { workingCalls++ },
+		OnInterimMessage: func(text string) { interims = append(interims, text) },
+	})
+	if err != nil || r2.Action != ReplyActionSilent {
+		t.Fatalf("r2 = (%+v, %v)", r2, err)
+	}
+	r3, err := eng.HandleIncomingMessage(ctx, IncomingMessage{
+		Source:           "discord",
+		Content:          "ブラックコーヒーが一番好き",
+		AlwaysRespond:    true,
+		OnWorking:        func() { workingCalls++ },
+		OnInterimMessage: func(text string) { interims = append(interims, text) },
+	})
+	if err != nil || r3.Action != ReplyActionSilent {
+		t.Fatalf("r3 = (%+v, %v)", r3, err)
+	}
+	if workingCalls != 0 || len(interims) != 0 {
+		t.Fatalf("silent/terminal-paired turns must not trigger callbacks: working=%d interims=%v", workingCalls, interims)
+	}
+
+	// 3. Escalation paired with notify_progress (including duplicate notify_progress in same step)
+	// -> at most one interim notice fires before OnWorking, strong knows notice was sent,
+	// and interim message is NOT persisted to core.db messages table.
+	var order []string
+	fastMock.responses = []llm.GenerateResponse{
+		{ToolCalls: []llm.ToolCall{
+			{
+				ID:   "np_1",
+				Name: ToolNameNotifyProgress,
+				Args: map[string]any{"message": "了解！ジョブの構成を考えてドラフト作ってみるから少し待っててね。"},
+			},
+			{
+				ID:   "np_2",
+				Name: ToolNameNotifyProgress,
+				Args: map[string]any{"message": "重複する2通目は抑止されるはず"},
+			},
+			{
+				ID:   "esc_1",
+				Name: ToolNameEscalateModel,
+				Args: map[string]any{"reason": "新規ジョブ作成"},
+			},
+		}},
+	}
+	strongMock.responses = []llm.GenerateResponse{
+		{Text: "ドラフトを作成して承認リクエストを送ったよ！"},
+	}
+	r4, err := eng.HandleIncomingMessage(ctx, IncomingMessage{
+		Source:    "discord",
+		Content:   "新しいジョブ作って",
+		Addressed: true,
+		OnWorking: func() {
+			workingCalls++
+			order = append(order, "working")
+		},
+		OnInterimMessage: func(text string) {
+			interims = append(interims, text)
+			order = append(order, "interim:"+text)
+		},
+	})
+	if err != nil || r4.Text != "ドラフトを作成して承認リクエストを送ったよ！" {
+		t.Fatalf("r4 = (%+v, %v)", r4, err)
+	}
+	if workingCalls != 1 {
+		t.Fatalf("workingCalls = %d, want 1", workingCalls)
+	}
+	if len(order) != 2 || order[0] != "interim:了解！ジョブの構成を考えてドラフト作ってみるから少し待っててね。" || order[1] != "working" {
+		t.Fatalf("unexpected callback order: %v", order)
+	}
+	strongReqs := strongMock.Requests()
+	if len(strongReqs) != 1 || !strings.Contains(strongReqs[0].Messages[0].Text, "ユーザーへ送信済みの途中メッセージ") ||
+		!strings.Contains(strongReqs[0].Messages[0].Text, "了解！ジョブの構成を考えてドラフト作ってみるから少し待っててね。") {
+		t.Fatalf("strong prompt should include sent interim notice, got: %+v", strongReqs)
+	}
+	dbMsgs, err := eng.DB().ListRecentMessages(ctx, db.DefaultSessionID, 20, nil)
+	if err != nil {
+		t.Fatalf("ListRecentMessages: %v", err)
+	}
+	for _, m := range dbMsgs {
+		if strings.Contains(m.Content, "了解！ジョブの構成を考えて") {
+			t.Errorf("interim notice must not be persisted in messages table: %+v", m)
+		}
+	}
+
+	// 4. notify_progress in parallel with a regular tool -> interim sent before OnWorking and tool execution.
+	workingCalls = 0
+	interims = nil
+	order = nil
+	fastMock.responses = []llm.GenerateResponse{
+		{ToolCalls: []llm.ToolCall{
+			{ID: "t1", Name: "list_jobs", Args: map[string]any{}},
+			{ID: "t2", Name: ToolNameNotifyProgress, Args: map[string]any{"message": "登録ジョブを確認してくるね！"}},
+		}},
+		{Text: "demo_job が登録されていたよ。"},
+	}
+	r5, err := eng.HandleIncomingMessage(ctx, IncomingMessage{
+		Source:    "discord",
+		Content:   "ジョブ一覧チェックして",
+		Addressed: true,
+		OnWorking: func() {
+			workingCalls++
+			order = append(order, "working")
+		},
+		OnInterimMessage: func(text string) {
+			interims = append(interims, text)
+			order = append(order, "interim:"+text)
+		},
+	})
+	if err != nil || r5.Text != "demo_job が登録されていたよ。" {
+		t.Fatalf("r5 = (%+v, %v)", r5, err)
+	}
+	if workingCalls != 1 || len(interims) != 1 || interims[0] != "登録ジョブを確認してくるね！" {
+		t.Fatalf("unexpected notify_progress callbacks: working=%d interims=%v", workingCalls, interims)
+	}
+	if len(order) != 2 || order[0] != "interim:登録ジョブを確認してくるね！" || order[1] != "working" {
+		t.Fatalf("expected interim before working, got %v", order)
+	}
+
+	// 5. /jobs does not trigger OnWorking, while /run <id> does.
+	workingCalls = 0
+	if _, err := eng.HandleIncomingMessage(ctx, IncomingMessage{
+		Source:    "discord",
+		Content:   "/jobs",
+		OnWorking: func() { workingCalls++ },
+	}); err != nil {
+		t.Fatalf("/jobs: %v", err)
+	}
+	if workingCalls != 0 {
+		t.Fatalf("/jobs should not trigger OnWorking, got %d", workingCalls)
+	}
+	if _, err := eng.HandleIncomingMessage(ctx, IncomingMessage{
+		Source:    "discord",
+		Content:   "/run demo_job",
+		OnWorking: func() { workingCalls++ },
+	}); err != nil {
+		t.Fatalf("/run: %v", err)
+	}
+	if workingCalls != 1 || runCalled != 1 {
+		t.Fatalf("/run should trigger OnWorking once and run job once: working=%d runCalled=%d", workingCalls, runCalled)
+	}
+
+	// 6. auto_job must not expose notify_progress tool.
+	fastMock.responses = []llm.GenerateResponse{{ToolCalls: []llm.ToolCall{{ID: "s1", Name: ToolNameStaySilent}}}}
+	if _, err := ag.RunAutoJob(ctx, JobMeta{ID: "demo_job", Name: "デモ"}, &ScriptOutput{Message: "ok"}); err != nil {
+		t.Fatalf("RunAutoJob: %v", err)
+	}
+	autoReqs := fastMock.Requests()
+	lastAutoReq := autoReqs[len(autoReqs)-1]
+	for _, td := range lastAutoReq.Tools {
+		if td.Name == ToolNameNotifyProgress {
+			t.Errorf("auto_job must not expose notify_progress tool")
+		}
+	}
+}

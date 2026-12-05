@@ -39,6 +39,7 @@ type sentReaction struct {
 type fakeDiscordSession struct {
 	mu               sync.Mutex
 	sent             []sentMessage
+	typing           []string
 	reactions        []sentReaction
 	interactions     []*discordgo.InteractionResponse
 	interactionEdits []*discordgo.WebhookEdit
@@ -62,6 +63,19 @@ func (f *fakeDiscordSession) ChannelMessageSendComplex(channelID string, data *d
 	id := fmt.Sprintf("msg-complex-%d", len(f.sent)+1)
 	f.sent = append(f.sent, sentMessage{channelID: channelID, content: data.Content, complex: data, replyTo: replyTo})
 	return &discordgo.Message{ID: id, ChannelID: channelID, Content: data.Content}, nil
+}
+
+func (f *fakeDiscordSession) ChannelTyping(channelID string, _ ...discordgo.RequestOption) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.typing = append(f.typing, channelID)
+	return nil
+}
+
+func (f *fakeDiscordSession) typingCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.typing)
 }
 
 func (f *fakeDiscordSession) MessageReactionAdd(channelID, messageID, emojiID string, _ ...discordgo.RequestOption) error {
@@ -1419,5 +1433,227 @@ func TestDiscordAlwaysRespondSkipsMessagesDirectedAtOtherUsers(t *testing.T) {
 	}
 	if len(sess.sent) != 4 {
 		t.Fatalf("sent count = %d, want 4 (%+v)", len(sess.sent), sess.sent)
+	}
+}
+
+func TestDiscordTurnFeedback_SilentAndQuickReplyNoTyping(t *testing.T) {
+	mock := &mockLLM{
+		responses: []llm.GenerateResponse{
+			{Text: "やあ！"},
+			{ToolCalls: []llm.ToolCall{{ID: "c1", Name: core.ToolNameStaySilent}}},
+			{ToolCalls: []llm.ToolCall{{ID: "c2", Name: core.ToolNameReactMessage, Args: map[string]any{"reaction": "👍"}}}},
+		},
+	}
+	adapter, sess, _ := setupDiscordTest(t, mock)
+	adapter.cfg.Discord.AlwaysRespondChannelIDs = []string{"ch-auto-1"}
+
+	// Quick direct reply
+	adapter.handleMessageCreate(&discordgo.Message{
+		ID:        "1001",
+		ChannelID: "ch-auto-1",
+		Author:    &discordgo.User{ID: "u1"},
+		Content:   "<@bot-999> おはよう",
+	})
+	// Ambient stay_silent
+	adapter.handleMessageCreate(&discordgo.Message{
+		ID:        "1002",
+		ChannelID: "ch-auto-1",
+		Author:    &discordgo.User{ID: "u1"},
+		Content:   "メモ: 牛乳",
+	})
+	// Ambient react_message
+	adapter.handleMessageCreate(&discordgo.Message{
+		ID:        "1003",
+		ChannelID: "ch-auto-1",
+		Author:    &discordgo.User{ID: "u1"},
+		Content:   "タスク終わった！",
+	})
+
+	if got := sess.typingCount(); got != 0 {
+		t.Fatalf("expected 0 typing indicators for quick/silent/react turns, got %d", got)
+	}
+	if len(sess.sent) != 1 || sess.sent[0].content != "やあ！" {
+		t.Fatalf("unexpected sent messages: %+v", sess.sent)
+	}
+	if len(sess.reactions) != 1 || sess.reactions[0].emoji != "👍" {
+		t.Fatalf("unexpected reactions: %+v", sess.reactions)
+	}
+}
+
+func TestDiscordTurnFeedback_EscalationInterimAndTyping(t *testing.T) {
+	root := t.TempDir()
+	cfg := config.Default()
+	cfg.Paths.DataDir = filepath.Join(root, "data")
+	cfg.Paths.JobsDir = filepath.Join(root, "jobs")
+	cfg.Paths.UVCacheDir = filepath.Join(root, "uv-cache")
+	cfg.Discord.Enabled = true
+	cfg.Discord.NotificationChannels = map[string]string{"default": "ch-default"}
+	cfg.LLM.Models = map[string]config.LLMModelConfig{
+		"fast":   {Provider: "gemini", Model: "gemini-3.5-flash-lite"},
+		"strong": {Provider: "gemini", Model: "gemini-4-hydrogen"},
+	}
+	cfg.LLM.Routes = config.LLMRoutesConfig{
+		Chat:        "fast",
+		AmbientChat: "fast",
+		AutoJob:     "fast",
+		LLMWrap:     "fast",
+		Escalate:    "strong",
+	}
+	if err := cfg.EnsureDirs(); err != nil {
+		t.Fatalf("EnsureDirs: %v", err)
+	}
+	coreDB, err := db.Open(context.Background(), cfg.CoreDBPath())
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = coreDB.Close() })
+
+	eng, err := core.NewEngine(cfg, coreDB)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	fastMock := &mockLLM{
+		responses: []llm.GenerateResponse{
+			{ToolCalls: []llm.ToolCall{
+				{
+					ID:   "np-1",
+					Name: core.ToolNameNotifyProgress,
+					Args: map[string]any{"message": "了解！じっくり調べてまとめるから少し待っててね。"},
+				},
+				{
+					ID:   "esc-1",
+					Name: core.ToolNameEscalateModel,
+					Args: map[string]any{"reason": "詳細調査"},
+				},
+			}},
+		},
+	}
+	strongMock := &mockLLM{
+		responses: []llm.GenerateResponse{
+			{Text: "調査が終わったよ！結果をまとめた。"},
+		},
+		onCall: func(_ int32) {
+			time.Sleep(55 * time.Millisecond)
+		},
+	}
+	router, err := llm.NewRouter(
+		map[string]llm.ModelTarget{
+			"fast":   {Provider: "gemini", Model: "gemini-3.5-flash-lite", Client: fastMock},
+			"strong": {Provider: "gemini", Model: "gemini-4-hydrogen", Client: strongMock},
+		},
+		map[string]string{
+			"chat":         "fast",
+			"ambient_chat": "fast",
+			"auto_job":     "fast",
+			"llm_wrap":     "fast",
+		},
+		"strong",
+	)
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	ag, err := core.NewAgentWithRouter(eng, router)
+	if err != nil {
+		t.Fatalf("NewAgentWithRouter: %v", err)
+	}
+	eng.SetAgent(ag)
+
+	sess := &fakeDiscordSession{}
+	adapter := newAdapterWithSession(cfg, eng, sess, "bot-999")
+	adapter.typingInterval = 20 * time.Millisecond
+
+	// 1. No interruption between interim notice and final reply -> final reply is NOT quote-replied.
+	adapter.handleMessageCreate(&discordgo.Message{
+		ID:        "2001",
+		ChannelID: "ch-work",
+		Author:    &discordgo.User{ID: "u1"},
+		Content:   "<@bot-999> 詳しく調べて",
+	})
+
+	if len(sess.sent) != 2 {
+		t.Fatalf("expected 2 sent messages (interim + final), got %d: %+v", len(sess.sent), sess.sent)
+	}
+	if sess.sent[0].content != "了解！じっくり調べてまとめるから少し待っててね。" {
+		t.Errorf("sent[0] = %q", sess.sent[0].content)
+	}
+	if sess.sent[1].content != "調査が終わったよ！結果をまとめた。" {
+		t.Errorf("sent[1] = %q", sess.sent[1].content)
+	}
+	if sess.sent[1].replyTo != "" {
+		t.Errorf("final reply should not quote-reply when nobody spoke in between, got replyTo=%q", sess.sent[1].replyTo)
+	}
+	typingAfterTurn1 := sess.typingCount()
+	if typingAfterTurn1 < 2 {
+		t.Errorf("expected multiple typing indicator refreshes during long strong call, got %d", typingAfterTurn1)
+	}
+	// Ensure typing loop stopped cleanly after turn completion.
+	time.Sleep(45 * time.Millisecond)
+	if sess.typingCount() != typingAfterTurn1 {
+		t.Errorf("typing loop kept firing after turn ended: before=%d after=%d", typingAfterTurn1, sess.typingCount())
+	}
+
+	// 2. When another message arrives between interim notice and final reply, final reply DOES quote-reply.
+	fastMock.responses = []llm.GenerateResponse{
+		{ToolCalls: []llm.ToolCall{
+			{
+				ID:   "np-2",
+				Name: core.ToolNameNotifyProgress,
+				Args: map[string]any{"message": "了解！もう一回調べるね。"},
+			},
+			{
+				ID:   "esc-2",
+				Name: core.ToolNameEscalateModel,
+				Args: map[string]any{"reason": "詳細調査2"},
+			},
+		}},
+	}
+	strongMock.responses = []llm.GenerateResponse{
+		{Text: "2回目の調査結果だよ！"},
+	}
+	strongMock.onCall = func(_ int32) {
+		// Simulate another message arriving in the channel mid-turn.
+		adapter.recordLatestChannelMessage("ch-work", "2003")
+	}
+	adapter.handleMessageCreate(&discordgo.Message{
+		ID:        "2002",
+		ChannelID: "ch-work",
+		Author:    &discordgo.User{ID: "u1"},
+		Content:   "<@bot-999> もう一回調べて",
+	})
+	if len(sess.sent) != 4 {
+		t.Fatalf("expected 4 total sent messages, got %d: %+v", len(sess.sent), sess.sent)
+	}
+	if sess.sent[3].replyTo != "2002" {
+		t.Errorf("expected final reply to quote-reply original message 2002 after interruption, got replyTo=%q", sess.sent[3].replyTo)
+	}
+}
+
+func TestDiscordTurnFeedback_RunCommandTriggersTyping(t *testing.T) {
+	adapter, sess, eng := setupDiscordTest(t, nil)
+	jobDir := filepath.Join(eng.Config().Paths.JobsDir, "slow_job")
+	if err := os.MkdirAll(jobDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	metaJSON := `{"id":"slow_job","name":"重いジョブ","status":"active","triggers":[]}`
+	if err := os.WriteFile(filepath.Join(jobDir, "meta.json"), []byte(metaJSON), 0o644); err != nil {
+		t.Fatalf("write meta: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(jobDir, "script.py"), []byte("print('{}')\n"), 0o644); err != nil {
+		t.Fatalf("write script: %v", err)
+	}
+
+	adapter.handleMessageCreate(&discordgo.Message{
+		ID:        "3001",
+		ChannelID: "ch-cmd",
+		Author:    &discordgo.User{ID: "u1"},
+		Content:   "/run slow_job",
+	})
+
+	if sess.typingCount() < 1 {
+		t.Errorf("expected /run to emit typing indicator, got %d", sess.typingCount())
+	}
+	if len(sess.sent) != 1 || !strings.Contains(sess.sent[0].content, "slow_job") {
+		t.Fatalf("unexpected /run response: %+v", sess.sent)
 	}
 }

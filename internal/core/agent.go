@@ -19,9 +19,10 @@ const (
 	ReplyActionReact  = "react"
 	ReplyActionSilent = "silent"
 
-	ToolNameReactMessage  = "react_message"
-	ToolNameStaySilent    = "stay_silent"
-	ToolNameEscalateModel = "escalate_model"
+	ToolNameReactMessage   = "react_message"
+	ToolNameStaySilent     = "stay_silent"
+	ToolNameEscalateModel  = "escalate_model"
+	ToolNameNotifyProgress = "notify_progress"
 
 	defaultChatMaxSteps = 20
 )
@@ -346,7 +347,21 @@ func responseActionToolsForMode(mode string) []llm.ToolDef {
 			"required": []string{"reaction"},
 		},
 	}
-	return []llm.ToolDef{reactTool, staySilentTool}
+	notifyProgressTool := llm.ToolDef{
+		Name:        ToolNameNotifyProgress,
+		Description: "Send a brief non-terminal interim message to the user right now while continuing to work in the same turn. Use only when a task will take noticeable time (e.g. fetching URLs, running scripts/dry_run, custom tools, or multi-step work) to let the user know what is about to happen. Do not use for quick replies, reactions, or silent turns; can be called in parallel with other tools.",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"message": map[string]any{
+					"type":        "string",
+					"description": "Short companion-tone status message (1 sentence) telling the user what you are about to do.",
+				},
+			},
+			"required": []string{"message"},
+		},
+	}
+	return []llm.ToolDef{reactTool, staySilentTool, notifyProgressTool}
 }
 
 func escalateToolDef() llm.ToolDef {
@@ -415,9 +430,23 @@ type handoffToolRecord struct {
 	Error  string         `json:"error,omitempty"`
 }
 
-func buildHandoffUserMessage(initialUserText, reason string, history []handoffToolRecord) string {
+func appendSentInterimNotices(baseText string, sentNotices []string) string {
+	if len(sentNotices) == 0 {
+		return baseText
+	}
 	var b strings.Builder
-	b.WriteString(initialUserText)
+	b.WriteString(baseText)
+	b.WriteString("\n\n## ユーザーへ送信済みの途中メッセージ\n")
+	b.WriteString("前段モデルがすでに以下の途中メッセージをユーザーへ送信済みです。同じ前置きを繰り返さず、そのまま作業と最終回答へ進んでください。\n")
+	for _, msg := range sentNotices {
+		fmt.Fprintf(&b, "- %s\n", msg)
+	}
+	return b.String()
+}
+
+func buildHandoffUserMessage(initialUserText, reason string, history []handoffToolRecord, sentNotices []string) string {
+	var b strings.Builder
+	b.WriteString(appendSentInterimNotices(initialUserText, sentNotices))
 	b.WriteString("\n\n## 前段モデルによる事前ツール実行結果（引き継ぎ）\n")
 	if reason != "" {
 		fmt.Fprintf(&b, "引き継ぎ理由: %s\n", reason)
@@ -459,6 +488,26 @@ func (a *Agent) runToolLoop(
 	toolDefs := buildToolDefs(baseToolDefs, actionToolDefs, escalateTarget != nil)
 	messages := []llm.Message{
 		{Role: llm.RoleUser, Text: initialUserText},
+	}
+	cb := turnCallbacksFromContext(ctx)
+	workingNotified := false
+	emitWorking := func() {
+		if !workingNotified {
+			workingNotified = true
+			cb.notifyWorking()
+		}
+	}
+	var sentInterimNotices []string
+	emitInterim := func(msg string) bool {
+		msg = strings.TrimSpace(msg)
+		if msg == "" || mode == "auto_job" {
+			return false
+		}
+		if cb.sendInterim(msg) {
+			sentInterimNotices = append(sentInterimNotices, msg)
+			return true
+		}
+		return false
 	}
 	var executedHistory []handoffToolRecord
 	toolRounds := 0
@@ -502,6 +551,8 @@ func (a *Agent) runToolLoop(
 		// Check if the model requested dynamic escalation to the stronger profile.
 		var escalateCall *llm.ToolCall
 		hasRegularInTurn := false
+		hasTerminalInTurn := false
+		hasNotifyProgressInTurn := false
 		for i := range resp.ToolCalls {
 			tc := resp.ToolCalls[i]
 			if tc.Name == ToolNameEscalateModel {
@@ -511,16 +562,39 @@ func (a *Agent) runToolLoop(
 				}
 				continue
 			}
-			if !isAllowedResponseActionTool(mode, tc.Name) {
-				hasRegularInTurn = true
+			if tc.Name == ToolNameNotifyProgress && mode != "auto_job" {
+				hasNotifyProgressInTurn = true
+				continue
 			}
+			if isAllowedResponseActionTool(mode, tc.Name) {
+				hasTerminalInTurn = true
+				continue
+			}
+			hasRegularInTurn = true
 		}
 
 		if escalateCall != nil && !escalated && escalateTarget != nil {
 			reason := strings.TrimSpace(stringArg(escalateCall.Args, "reason"))
+
+			// Allow at most one interim progress message per step to prevent double-posting.
+			sentOneInStep := false
+			notifySentByIdx := make(map[int]bool)
+			for idx, tc := range resp.ToolCalls {
+				if tc.Name == ToolNameNotifyProgress && mode != "auto_job" {
+					msg := strings.TrimSpace(stringArg(tc.Args, "message"))
+					if msg != "" && !sentOneInStep {
+						notifySentByIdx[idx] = emitInterim(msg)
+						sentOneInStep = true
+					}
+				}
+			}
+			// Emit working signal after interim notice so chat UIs (e.g. Discord typing)
+			// remain visibly active underneath the sent notice.
+			emitWorking()
+
 			// Case 1: Clean restart on step 1 when no regular tools have executed yet.
 			if len(executedHistory) == 0 && !hasRegularInTurn {
-				for _, tc := range resp.ToolCalls {
+				for idx, tc := range resp.ToolCalls {
 					if tc.Name == ToolNameEscalateModel {
 						step.ToolResults = append(step.ToolResults, TraceToolResult{
 							Name: tc.Name,
@@ -530,6 +604,14 @@ func (a *Agent) runToolLoop(
 								"to_model":   escalateTarget.Model,
 								"reason":     reason,
 								"handoff":    "clean_restart",
+							},
+						})
+					} else if tc.Name == ToolNameNotifyProgress && mode != "auto_job" {
+						step.ToolResults = append(step.ToolResults, TraceToolResult{
+							Name: tc.Name,
+							Result: map[string]any{
+								"ok":   true,
+								"sent": notifySentByIdx[idx],
 							},
 						})
 					} else if isAllowedResponseActionTool(mode, tc.Name) {
@@ -547,14 +629,17 @@ func (a *Agent) runToolLoop(
 				escalated = true
 				sysPrompt = a.formatSystemPrompt(mode, snap, false)
 				toolDefs = buildToolDefs(baseToolDefs, actionToolDefs, false)
-				messages = []llm.Message{{Role: llm.RoleUser, Text: initialUserText}}
+				messages = []llm.Message{{
+					Role: llm.RoleUser,
+					Text: appendSentInterimNotices(initialUserText, sentInterimNotices),
+				}}
 				continue
 			}
 
 			// Case 2: Mid-turn escalation (prior or same-turn regular tools exist).
 			// Execute any regular tools in this turn, then hand off a clean provider-agnostic
 			// summary of all executed tool results to the stronger model.
-			for _, tc := range resp.ToolCalls {
+			for idx, tc := range resp.ToolCalls {
 				if tc.Name == ToolNameEscalateModel {
 					step.ToolResults = append(step.ToolResults, TraceToolResult{
 						Name: tc.Name,
@@ -564,6 +649,16 @@ func (a *Agent) runToolLoop(
 							"to_model":   escalateTarget.Model,
 							"reason":     reason,
 							"handoff":    "summary",
+						},
+					})
+					continue
+				}
+				if tc.Name == ToolNameNotifyProgress && mode != "auto_job" {
+					step.ToolResults = append(step.ToolResults, TraceToolResult{
+						Name: tc.Name,
+						Result: map[string]any{
+							"ok":   true,
+							"sent": notifySentByIdx[idx],
 						},
 					})
 					continue
@@ -612,9 +707,28 @@ func (a *Agent) runToolLoop(
 			toolDefs = buildToolDefs(baseToolDefs, actionToolDefs, false)
 			messages = []llm.Message{{
 				Role: llm.RoleUser,
-				Text: buildHandoffUserMessage(initialUserText, reason, executedHistory),
+				Text: buildHandoffUserMessage(initialUserText, reason, executedHistory, sentInterimNotices),
 			}}
 			continue
+		}
+
+		// Deliver at most one non-terminal notify_progress call per step before running regular
+		// tools so the user sees what is about to happen before slow tools block.
+		notifySentByIdx := make(map[int]bool)
+		if hasNotifyProgressInTurn {
+			sentOneInStep := false
+			for idx, tc := range resp.ToolCalls {
+				if tc.Name == ToolNameNotifyProgress && mode != "auto_job" {
+					msg := strings.TrimSpace(stringArg(tc.Args, "message"))
+					if msg != "" && !sentOneInStep {
+						notifySentByIdx[idx] = emitInterim(msg)
+						sentOneInStep = true
+					}
+				}
+			}
+		}
+		if (hasRegularInTurn && !hasTerminalInTurn) || hasNotifyProgressInTurn {
+			emitWorking()
 		}
 
 		// Record assistant's tool call turn, preserving provider-native parts (e.g., thoughtSignature).
@@ -635,12 +749,12 @@ func (a *Agent) runToolLoop(
 		results := make([]llm.ToolResult, 0, len(resp.ToolCalls))
 		var terminals []pendingTerminal
 		regularToolErr := false
-		executedRegularInTurn := false
+		executedNonTerminalInTurn := false
 		for idx, tc := range resp.ToolCalls {
 			if tc.Name == ToolNameEscalateModel {
 				// Defensive: escalate_model called when unavailable or already escalated.
 				regularToolErr = true
-				executedRegularInTurn = true
+				executedNonTerminalInTurn = true
 				errMsg := "model escalation is not available or already performed in this turn"
 				results = append(results, llm.ToolResult{
 					CallID:  tc.ID,
@@ -654,6 +768,30 @@ func (a *Agent) runToolLoop(
 				})
 				continue
 			}
+			if tc.Name == ToolNameNotifyProgress && mode != "auto_job" {
+				executedNonTerminalInTurn = true
+				msg := strings.TrimSpace(stringArg(tc.Args, "message"))
+				var resMap map[string]any
+				if msg == "" {
+					resMap = map[string]any{"error": "message must not be empty"}
+					step.ToolResults = append(step.ToolResults, TraceToolResult{
+						Name:  tc.Name,
+						Error: "message must not be empty",
+					})
+				} else {
+					resMap = map[string]any{"ok": true, "sent": notifySentByIdx[idx]}
+					step.ToolResults = append(step.ToolResults, TraceToolResult{
+						Name:   tc.Name,
+						Result: resMap,
+					})
+				}
+				results = append(results, llm.ToolResult{
+					CallID:  tc.ID,
+					Name:    tc.Name,
+					Content: resMap,
+				})
+				continue
+			}
 			if isAllowedResponseActionTool(mode, tc.Name) {
 				terminals = append(terminals, pendingTerminal{idx: idx, tc: tc})
 				results = append(results, llm.ToolResult{
@@ -662,7 +800,7 @@ func (a *Agent) runToolLoop(
 				})
 				continue
 			}
-			executedRegularInTurn = true
+			executedNonTerminalInTurn = true
 			toolStart := time.Now()
 			out, execErr := a.tools.Execute(ctx, tc.Name, tc.Args)
 			toolDurationMS := time.Since(toolStart).Milliseconds()
@@ -731,7 +869,7 @@ func (a *Agent) runToolLoop(
 				})
 			}
 		}
-		if executedRegularInTurn {
+		if executedNonTerminalInTurn {
 			toolRounds++
 		}
 		rec.recordStep(step)
@@ -823,6 +961,9 @@ func (a *Agent) formatSystemPrompt(mode string, snap promptSnapshot, hasEscalati
 		}
 		b.WriteString("- 黙って終了する場合: `stay_silent` ツールを呼んでください\n")
 		if mode != "auto_job" {
+			b.WriteString("- 時間がかかりそうな処理（Web取得・テスト実行・カスタムツール実行・ジョブやツールの作成/修正・複数ステップの調査など）を行う場合: `notify_progress` ツールで「これから何をするか」を短い相棒口調（1文）で伝えてから作業を進めてください（他のツールと同時に呼び出せます）。すぐ返せる応答・相槌・リアクション・沈黙では呼ばないでください。\n")
+		}
+		if mode != "auto_job" {
 			b.WriteString("\n## 常時反応チャンネルでの振る舞い\n")
 			b.WriteString("- ユーザー入力に `[常時反応チャンネル / メンション無し]` と付いている場合、その投稿にはあなたへの明示的なメンションや呼びかけがありません。ユーザーの独り言・メモ・つぶやき、または他の人との会話の場合もあります。\n")
 			b.WriteString("- 必ずしも返信する必要はありません。文脈を見て以下の3つを自然に使い分けてください:\n")
@@ -839,7 +980,11 @@ func (a *Agent) formatSystemPrompt(mode string, snap promptSnapshot, hasEscalati
 			b.WriteString("  - ジョブやカスタムツールの新規作成・スクリプト修正（`save_draft` / `save_tool_draft` が必要な作業）\n")
 			b.WriteString("  - 複雑な設計相談・深い調査・多段階の推論や比較検討が必要な依頼\n")
 			b.WriteString("  - 添付ファイルや Web ページの内容を確認した結果、高度な分析やコード生成が必要と判断した場合\n")
-			b.WriteString("- 引き継ぎは1ターン1回限りです。最初のステップで上位モデル向きだと分かったら、余計な説明を出さず直ちに `escalate_model` を呼んでください。\n")
+			if mode != "auto_job" {
+				b.WriteString("- 引き継ぎは1ターン1回限りです。最初のステップで上位モデル向きだと分かったら、下準備ツールを挟まず直ちに `escalate_model` を呼んでください（ユーザーへこれから何をするか伝える `notify_progress` は同時に呼んで構いません）。\n")
+			} else {
+				b.WriteString("- 引き継ぎは1ターン1回限りです。最初のステップで上位モデル向きだと分かったら、余計な説明を出さず直ちに `escalate_model` を呼んでください。\n")
+			}
 		}
 		b.WriteString("\n## ジョブ作成・編集ルール\n")
 		b.WriteString("- 新規作成・既存編集ともに、必ず save_draft -> dry_run -> request_approval の手順を踏んでください（直接の本番変更は不可）。\n")

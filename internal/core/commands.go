@@ -21,14 +21,63 @@ type ChannelContextMessage struct {
 	CreatedAt    time.Time
 }
 
+// TurnCallbacks allows a frontend (e.g. Discord, Web UI) to receive mid-turn
+// feedback signals from Core while a chat turn or long-running command executes.
+// Callbacks are optional; Core only invokes them once substantive work begins
+// (not for immediate replies, react_message, or stay_silent turns).
+type TurnCallbacks struct {
+	OnWorking        func()
+	OnInterimMessage func(text string)
+}
+
+type turnCallbacksKey struct{}
+
+// WithTurnCallbacks annotates ctx with per-turn frontend callbacks.
+func WithTurnCallbacks(ctx context.Context, cb TurnCallbacks) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if cb.OnWorking == nil && cb.OnInterimMessage == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, turnCallbacksKey{}, cb)
+}
+
+func turnCallbacksFromContext(ctx context.Context) TurnCallbacks {
+	if ctx == nil {
+		return TurnCallbacks{}
+	}
+	if cb, ok := ctx.Value(turnCallbacksKey{}).(TurnCallbacks); ok {
+		return cb
+	}
+	return TurnCallbacks{}
+}
+
+func (c TurnCallbacks) notifyWorking() {
+	if c.OnWorking != nil {
+		c.OnWorking()
+	}
+}
+
+func (c TurnCallbacks) sendInterim(text string) bool {
+	text = strings.TrimSpace(text)
+	if text == "" || c.OnInterimMessage == nil {
+		return false
+	}
+	c.OnInterimMessage(text)
+	return true
+}
+
 // IncomingMessage represents a chat message sent from a frontend (e.g., Discord or Web UI).
 type IncomingMessage struct {
-	Source         string // "discord", "web", etc.
-	Content        string
-	Attachments    []IncomingAttachment
-	Addressed      bool // true if explicitly mentioned or matched bot.names
-	AlwaysRespond  bool // true in channels where unaddressed messages are still evaluated by Agent
-	ChannelContext []ChannelContextMessage
+	Source           string // "discord", "web", etc.
+	Content          string
+	Attachments      []IncomingAttachment
+	Addressed        bool // true if explicitly mentioned or matched bot.names
+	AlwaysRespond    bool // true in channels where unaddressed messages are still evaluated by Agent
+	ChannelContext   []ChannelContextMessage
+	OnWorking        func()            // optional: called when Core enters substantive/long work
+	OnInterimMessage func(text string) // optional: called to deliver a mid-turn notice to the user
 }
 
 // IsCommand reports whether text looks like a leading slash command (e.g. "/jobs", "/help").
@@ -160,6 +209,7 @@ func (e *Engine) HandleCommand(ctx context.Context, text string) (bool, string, 
 		if len(fields) < 2 {
 			return true, "使い方: `/run <job_id>`", nil
 		}
+		turnCallbacksFromContext(ctx).notifyWorking()
 		res, err := e.RunJobNow(ctx, fields[1])
 		if err != nil {
 			return true, fmt.Sprintf("ジョブ `%s` の実行に失敗しました (exit=%d): %v", fields[1], res.ExitCode, err), nil
@@ -245,6 +295,12 @@ func (e *Engine) HandleCommand(ctx context.Context, text string) (bool, string, 
 //  4. Messages that do not mention the bot, match bot.names, or come from an AlwaysRespond channel return silent without calling LLM.
 //  5. Addressed or AlwaysRespond messages invoke the unified Agent and persist assistant replies to messages.
 func (e *Engine) HandleIncomingMessage(ctx context.Context, msg IncomingMessage) (Reply, error) {
+	if msg.OnWorking != nil || msg.OnInterimMessage != nil {
+		ctx = WithTurnCallbacks(ctx, TurnCallbacks{
+			OnWorking:        msg.OnWorking,
+			OnInterimMessage: msg.OnInterimMessage,
+		})
+	}
 	source := strings.TrimSpace(msg.Source)
 	if source == "" {
 		source = "discord"

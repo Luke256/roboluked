@@ -26,6 +26,8 @@ const (
 
 	channelContextMaxEntries     = 20
 	channelContextMaxContentRune = 300
+
+	defaultTypingInterval = 8 * time.Second
 )
 
 type channelContextEntry struct {
@@ -48,6 +50,7 @@ var (
 type discordSession interface {
 	ChannelMessageSend(channelID, content string, options ...discordgo.RequestOption) (*discordgo.Message, error)
 	ChannelMessageSendComplex(channelID string, data *discordgo.MessageSend, options ...discordgo.RequestOption) (*discordgo.Message, error)
+	ChannelTyping(channelID string, options ...discordgo.RequestOption) error
 	MessageReactionAdd(channelID, messageID, emojiID string, options ...discordgo.RequestOption) error
 	InteractionRespond(interaction *discordgo.Interaction, resp *discordgo.InteractionResponse, options ...discordgo.RequestOption) error
 	InteractionResponseEdit(interaction *discordgo.Interaction, newresp *discordgo.WebhookEdit, options ...discordgo.RequestOption) (*discordgo.Message, error)
@@ -65,6 +68,7 @@ type Adapter struct {
 	httpClient             *http.Client
 	allowAnyAttachmentHost bool
 	now                    func() time.Time
+	typingInterval         time.Duration
 
 	mu                 sync.RWMutex
 	botUserID          string
@@ -99,6 +103,7 @@ func NewAdapter(cfg *config.Config, eng *core.Engine, token string) (*Adapter, e
 		rawSess:            dg,
 		httpClient:         core.NewSafeHTTPClient(),
 		now:                time.Now,
+		typingInterval:     defaultTypingInterval,
 		latestMsgByChannel: make(map[string]string),
 		channelContext:     make(map[string][]channelContextEntry),
 	}
@@ -134,6 +139,7 @@ func newAdapterWithSession(cfg *config.Config, eng *core.Engine, sess discordSes
 		session:            sess,
 		httpClient:         core.NewSafeHTTPClient(),
 		now:                time.Now,
+		typingInterval:     defaultTypingInterval,
 		botUserID:          botUserID,
 		latestMsgByChannel: make(map[string]string),
 		channelContext:     make(map[string][]channelContextEntry),
@@ -376,6 +382,17 @@ func (a *Adapter) shouldReplyToMessage(channelID, messageID string) bool {
 // <=2000-rune chunks without truncating, and sends them sequentially. The first chunk uses
 // a silent (non-pinging) reply when another message arrived in the meantime.
 func (a *Adapter) sendChatResponse(m *discordgo.Message, text string) error {
+	return a.sendMessageChunks(m, text, true)
+}
+
+// sendInterimResponse sends a mid-turn progress message without overwriting the channel's
+// latest message tracking, so the subsequent final reply still only quote-replies if another
+// participant interrupted in between.
+func (a *Adapter) sendInterimResponse(m *discordgo.Message, text string) error {
+	return a.sendMessageChunks(m, text, false)
+}
+
+func (a *Adapter) sendMessageChunks(m *discordgo.Message, text string, updateLatest bool) error {
 	chunks := prepareDiscordMessages(text)
 	if len(chunks) == 0 {
 		return nil
@@ -402,7 +419,9 @@ func (a *Adapter) sendChatResponse(m *discordgo.Message, text string) error {
 			return err
 		}
 		if sent != nil {
-			a.recordLatestChannelMessage(m.ChannelID, sent.ID)
+			if updateLatest {
+				a.recordLatestChannelMessage(m.ChannelID, sent.ID)
+			}
 			a.recordChannelContext(m.ChannelID, channelContextEntry{
 				MessageID: sent.ID,
 				AuthorID:  a.getBotUserID(),
@@ -413,6 +432,29 @@ func (a *Adapter) sendChatResponse(m *discordgo.Message, text string) error {
 		}
 	}
 	return nil
+}
+
+func (a *Adapter) runTypingLoop(ctx context.Context, channelID string, done chan struct{}) {
+	defer close(done)
+	interval := a.typingInterval
+	if interval <= 0 {
+		interval = defaultTypingInterval
+	}
+	if err := a.session.ChannelTyping(channelID); err != nil {
+		log.Printf("discord: send typing indicator failed: %v", err)
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := a.session.ChannelTyping(channelID); err != nil {
+				log.Printf("discord: send typing indicator failed: %v", err)
+			}
+		}
+	}
 }
 
 func (a *Adapter) baseContext() context.Context {
@@ -613,6 +655,49 @@ func (a *Adapter) handleMessageCreate(m *discordgo.Message) {
 		incomingAtts = a.downloadMessageAttachments(ctx, m.Attachments)
 	}
 
+	var (
+		typingMu     sync.Mutex
+		typingCancel context.CancelFunc
+		typingDone   chan struct{}
+	)
+	startTyping := func() {
+		typingMu.Lock()
+		if typingCancel != nil {
+			typingMu.Unlock()
+			return
+		}
+		tCtx, cancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		typingCancel = cancel
+		typingDone = done
+		typingMu.Unlock()
+
+		go a.runTypingLoop(tCtx, m.ChannelID, done)
+	}
+	pulseTypingIfActive := func() {
+		typingMu.Lock()
+		active := typingCancel != nil
+		typingMu.Unlock()
+		if active {
+			if err := a.session.ChannelTyping(m.ChannelID); err != nil {
+				log.Printf("discord: send typing indicator failed: %v", err)
+			}
+		}
+	}
+	stopTyping := func() {
+		typingMu.Lock()
+		cancel := typingCancel
+		done := typingDone
+		typingCancel = nil
+		typingDone = nil
+		typingMu.Unlock()
+		if cancel != nil {
+			cancel()
+			<-done
+		}
+	}
+	defer stopTyping()
+
 	reply, err := a.engine.HandleIncomingMessage(ctx, core.IncomingMessage{
 		Source:         "discord",
 		Content:        cleaned,
@@ -620,7 +705,18 @@ func (a *Adapter) handleMessageCreate(m *discordgo.Message) {
 		Addressed:      isMention,
 		AlwaysRespond:  isAlwaysRespond,
 		ChannelContext: channelCtx,
+		OnWorking:      startTyping,
+		OnInterimMessage: func(text string) {
+			if sendErr := a.sendInterimResponse(m, text); sendErr != nil {
+				log.Printf("discord: send interim response failed: %v", sendErr)
+				return
+			}
+			// Sending a message clears Discord's client-side typing indicator;
+			// refresh immediately if typing is already active.
+			pulseTypingIfActive()
+		},
 	})
+	stopTyping()
 	if err != nil {
 		log.Printf("discord: HandleIncomingMessage failed: %v", err)
 		if isMention || core.MatchesBotName(cleaned, a.cfg.Bot.Names) || core.IsCommand(cleaned) {
