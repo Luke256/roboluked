@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -490,6 +491,29 @@ func NewStandardToolRegistry(eng *Engine, httpClient *http.Client, fetchMaxChars
 			return nil, err
 		}
 		return map[string]any{"cancelled": true, "id": id}, nil
+	})
+
+	// 12b. Historical message search & browsing (read-only over core.db messages)
+	reg.Register(llm.ToolDef{
+		Name:        "search_messages",
+		Description: "Search or browse persisted conversation and notification history in core.db beyond the recent prompt timeline. Omit 'query' to browse messages by time range, source, channel, or role (e.g. reviewing older user messages in discord_listen or traq). Use 'around_id' to read surrounding context for a specific message ID.",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"query":     map[string]any{"type": "string", "description": "Optional space-separated AND substring keywords (omit to list messages without keyword filtering)"},
+				"source":    map[string]any{"type": "string", "description": "Optional source filter: 'discord', 'traq', 'web', 'job', or 'reminder'"},
+				"channel":   map[string]any{"type": "string", "description": "Optional logical channel name (e.g. 'discord_main', 'discord_listen', 'traq_playground')"},
+				"role":      map[string]any{"type": "string", "description": "Optional role filter: 'user', 'assistant', or 'job_notification'"},
+				"since":     map[string]any{"type": "string", "description": "Optional lower time bound: RFC3339, local 'YYYY-MM-DD HH:MM', 'YYYY-MM-DD', or relative duration like '6h', '24h', '7d', '2w'"},
+				"until":     map[string]any{"type": "string", "description": "Optional upper time bound in the same formats as 'since'"},
+				"before_id": map[string]any{"type": "integer", "description": "Optional pagination cursor: return messages older than this message ID"},
+				"after_id":  map[string]any{"type": "integer", "description": "Optional pagination cursor: return messages newer than this message ID (scans forward)"},
+				"around_id": map[string]any{"type": "integer", "description": "Optional message ID to retrieve surrounding messages before and after it (cannot be combined with query/since/until/role/before_id/after_id)"},
+				"limit":     map[string]any{"type": "integer", "description": "Max messages to return (default 30, or 11 with around_id; max 100)"},
+			},
+		},
+	}, func(ctx context.Context, args map[string]any) (map[string]any, error) {
+		return toolSearchMessages(ctx, eng, args)
 	})
 
 	// 13. Custom tool management + dynamic tool_<id> execution
@@ -1026,6 +1050,180 @@ func truncateRunes(s string, maxChars int) string {
 		return s
 	}
 	return string(r[:maxChars]) + "...(truncated)"
+}
+
+const maxSearchMessageContentRunes = 1000
+
+func toolSearchMessages(ctx context.Context, eng *Engine, args map[string]any) (map[string]any, error) {
+	if eng == nil || eng.DB() == nil {
+		return nil, errors.New("core db is not configured")
+	}
+
+	query := strings.TrimSpace(stringArg(args, "query"))
+	source := strings.ToLower(strings.TrimSpace(stringArg(args, "source")))
+	if source != "" {
+		switch source {
+		case "discord", "traq", "web", "job", "reminder":
+		default:
+			return nil, fmt.Errorf("invalid source %q (must be discord, traq, web, job, or reminder)", source)
+		}
+	}
+	channel := strings.TrimSpace(stringArg(args, "channel"))
+	role := strings.ToLower(strings.TrimSpace(stringArg(args, "role")))
+	if role != "" {
+		switch role {
+		case "user", "assistant", "job_notification":
+		default:
+			return nil, fmt.Errorf("invalid role %q (must be user, assistant, or job_notification)", role)
+		}
+	}
+
+	sinceRaw := strings.TrimSpace(stringArg(args, "since"))
+	untilRaw := strings.TrimSpace(stringArg(args, "until"))
+	beforeID := int64(intArg(args, "before_id"))
+	afterID := int64(intArg(args, "after_id"))
+	aroundID := int64(intArg(args, "around_id"))
+	limit := intArg(args, "limit")
+	if beforeID < 0 || afterID < 0 || aroundID < 0 {
+		return nil, errors.New("message ID cursors must be non-negative")
+	}
+	if limit < 0 {
+		return nil, errors.New("limit must be non-negative")
+	}
+
+	var (
+		res db.MessageSearchResult
+		err error
+	)
+	if aroundID > 0 {
+		if query != "" || role != "" || sinceRaw != "" || untilRaw != "" || beforeID > 0 || afterID > 0 {
+			return nil, errors.New("around_id cannot be combined with query, role, since, until, before_id, or after_id")
+		}
+		res, err = eng.DB().ListMessagesAround(ctx, db.DefaultSessionID, aroundID, source, channel, limit)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		now := eng.now()
+		sincePtr, err := parseMessageTimeBound(sinceRaw, now, eng.loc, false)
+		if err != nil {
+			return nil, fmt.Errorf("invalid since %q: %w", sinceRaw, err)
+		}
+		untilPtr, err := parseMessageTimeBound(untilRaw, now, eng.loc, true)
+		if err != nil {
+			return nil, fmt.Errorf("invalid until %q: %w", untilRaw, err)
+		}
+		if sincePtr != nil && untilPtr != nil && sincePtr.After(*untilPtr) {
+			return nil, errors.New("since must not be after until")
+		}
+		res, err = eng.DB().SearchMessages(ctx, db.MessageSearchFilter{
+			SessionID: db.DefaultSessionID,
+			Query:     query,
+			Source:    source,
+			Channel:   channel,
+			Role:      role,
+			Since:     sincePtr,
+			Until:     untilPtr,
+			BeforeID:  beforeID,
+			AfterID:   afterID,
+			Limit:     limit,
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	items := make([]map[string]any, 0, len(res.Messages))
+	for _, m := range res.Messages {
+		entry := map[string]any{
+			"id":         m.ID,
+			"created_at": m.CreatedAt.In(eng.loc).Format(time.RFC3339),
+			"role":       m.Role,
+			"source":     m.Source,
+			"content":    truncateRunes(m.Content, maxSearchMessageContentRunes),
+		}
+		if m.Channel != "" {
+			entry["channel"] = m.Channel
+		}
+		if m.JobID != nil && *m.JobID != "" {
+			entry["job_id"] = *m.JobID
+		}
+		items = append(items, entry)
+	}
+
+	out := map[string]any{
+		"messages": items,
+		"count":    len(items),
+		"has_more": res.HasMore,
+	}
+	if len(res.Messages) > 0 {
+		out["oldest_id"] = res.Messages[0].ID
+		out["newest_id"] = res.Messages[len(res.Messages)-1].ID
+	}
+	return redactToolOutput(eng, out), nil
+}
+
+// parseMessageTimeBound parses a search_messages time bound in RFC3339, local datetime/date,
+// or relative past duration (e.g. "6h", "24h", "7d", "2w") and returns UTC time.
+func parseMessageTimeBound(raw string, now time.Time, loc *time.Location, isUpper bool) (*time.Time, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil, nil
+	}
+	if loc == nil {
+		loc = time.UTC
+	}
+
+	if d, ok := parseRelativePastDuration(s); ok {
+		t := now.Add(-d).UTC()
+		return &t, nil
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+		if t, err := time.Parse(layout, s); err == nil {
+			u := t.UTC()
+			return &u, nil
+		}
+	}
+	for _, layout := range []string{"2006-01-02T15:04:05", "2006-01-02 15:04:05", "2006-01-02T15:04", "2006-01-02 15:04"} {
+		if t, err := time.ParseInLocation(layout, s, loc); err == nil {
+			u := t.UTC()
+			return &u, nil
+		}
+	}
+	if t, err := time.ParseInLocation("2006-01-02", s, loc); err == nil {
+		if isUpper {
+			t = t.AddDate(0, 0, 1).Add(-time.Microsecond)
+		}
+		u := t.UTC()
+		return &u, nil
+	}
+	return nil, errors.New("use RFC3339, YYYY-MM-DD [HH:MM], or relative duration such as 6h, 24h, 7d")
+}
+
+func parseRelativePastDuration(raw string) (time.Duration, bool) {
+	s := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(raw), "-"))
+	if s == "" {
+		return 0, false
+	}
+	if strings.HasSuffix(s, "d") {
+		n, err := strconv.Atoi(strings.TrimSuffix(s, "d"))
+		if err == nil && n > 0 {
+			return time.Duration(n) * 24 * time.Hour, true
+		}
+		return 0, false
+	}
+	if strings.HasSuffix(s, "w") {
+		n, err := strconv.Atoi(strings.TrimSuffix(s, "w"))
+		if err == nil && n > 0 {
+			return time.Duration(n) * 7 * 24 * time.Hour, true
+		}
+		return 0, false
+	}
+	d, err := time.ParseDuration(s)
+	if err == nil && d > 0 {
+		return d, true
+	}
+	return 0, false
 }
 
 func bindWebSearchTool(reg *ToolRegistry, eng *Engine, boundAgent *Agent) {

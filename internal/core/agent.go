@@ -1036,7 +1036,7 @@ func (a *Agent) formatSystemPrompt(mode string, snap promptSnapshot, hasEscalati
 		}
 		if hasEscalation {
 			b.WriteString("\n## 上位モデルへの引き継ぎ (escalate_model)\n")
-			b.WriteString("- 普段の雑談・相槌・リアクション/沈黙判断・簡単な質問・`web_search` による検索・`create_reminder`・記憶の保存/削除・既存ジョブや既存ツールの単純な確認/実行は、そのまま自分で完結させてください。\n")
+			b.WriteString("- 普段の雑談・相槌・リアクション/沈黙判断・簡単な質問・`web_search` による検索・`search_messages` による過去メッセージ確認・`create_reminder`・記憶の保存/削除・既存ジョブや既存ツールの単純な確認/実行は、そのまま自分で完結させてください。\n")
 			b.WriteString("- 以下のいずれかに該当する場合は、自分で無理に完結させず `escalate_model` ツールを呼んで上位モデルへ引き継いでください:\n")
 			b.WriteString("  - ジョブやカスタムツールの新規作成・スクリプト修正（`save_draft` / `save_tool_draft` が必要な作業）\n")
 			b.WriteString("  - 複雑な設計相談・深い調査・多段階の推論や比較検討が必要な依頼\n")

@@ -141,6 +141,116 @@ func TestMessagesRepository(t *testing.T) {
 	}
 }
 
+func TestSearchMessagesAndAround(t *testing.T) {
+	ctx := context.Background()
+	d := openTestDB(t)
+
+	base := time.Date(2026, 12, 5, 1, 0, 0, 0, time.UTC)
+	seed := []Message{
+		{Role: "user", Source: "discord", Channel: "discord_main", Content: "毎朝の天気ジョブ tokyo_weather_report を作りたい", CreatedAt: base},
+		{Role: "assistant", Source: "discord", Channel: "discord_main", Content: "了解、天気ジョブの下書きを作るよ", CreatedAt: base.Add(1 * time.Minute)},
+		{Role: "user", Source: "discord", Channel: "discord_listen", Content: "買い物メモ: コーヒー豆 100% アラビカ", CreatedAt: base.Add(2 * time.Hour)},
+		{Role: "user", Source: "traq", Channel: "traq_playground", Content: "新しい Rust クレートを試したいな", CreatedAt: base.Add(3 * time.Hour)},
+		{Role: "user", Source: "traq", Channel: "", Content: "明日15時にミーティングがある", CreatedAt: base.Add(4 * time.Hour)},
+		{Role: "job_notification", Source: "job", Channel: "discord_main", Content: "定期巡回の通知です", CreatedAt: base.Add(5 * time.Hour)},
+	}
+	ids := make([]int64, len(seed))
+	for i, m := range seed {
+		id, err := d.InsertMessage(ctx, m)
+		if err != nil {
+			t.Fatalf("InsertMessage[%d]: %v", i, err)
+		}
+		ids[i] = id
+	}
+
+	// 1. Multi-term AND query with full-width space and ASCII case insensitivity.
+	res, err := d.SearchMessages(ctx, MessageSearchFilter{Query: "rust　クレート"})
+	if err != nil {
+		t.Fatalf("SearchMessages(query): %v", err)
+	}
+	if len(res.Messages) != 1 || res.Messages[0].ID != ids[3] || res.HasMore {
+		t.Fatalf("unexpected rust query result: %+v", res)
+	}
+
+	// 2. LIKE wildcard escaping ('_' and '%').
+	res, err = d.SearchMessages(ctx, MessageSearchFilter{Query: "tokyo_weather"})
+	if err != nil {
+		t.Fatalf("SearchMessages(underscore): %v", err)
+	}
+	if len(res.Messages) != 1 || res.Messages[0].ID != ids[0] {
+		t.Fatalf("unexpected underscore result: %+v", res)
+	}
+	res, err = d.SearchMessages(ctx, MessageSearchFilter{Query: "100%"})
+	if err != nil {
+		t.Fatalf("SearchMessages(percent): %v", err)
+	}
+	if len(res.Messages) != 1 || res.Messages[0].ID != ids[2] {
+		t.Fatalf("unexpected percent result: %+v", res)
+	}
+	res, err = d.SearchMessages(ctx, MessageSearchFilter{Query: "1000%"})
+	if err != nil {
+		t.Fatalf("SearchMessages(non-matching percent): %v", err)
+	}
+	if len(res.Messages) != 0 {
+		t.Fatalf("expected 0 results for 1000%%, got %+v", res.Messages)
+	}
+
+	// 3. Filter by source, channel, role, and time window without query.
+	since := base.Add(2 * time.Hour)
+	until := base.Add(4 * time.Hour)
+	res, err = d.SearchMessages(ctx, MessageSearchFilter{
+		Source: "traq",
+		Role:   "user",
+		Since:  &since,
+		Until:  &until,
+	})
+	if err != nil {
+		t.Fatalf("SearchMessages(traq window): %v", err)
+	}
+	if len(res.Messages) != 2 || res.Messages[0].ID != ids[3] || res.Messages[1].ID != ids[4] {
+		t.Fatalf("unexpected traq window results: %+v", res)
+	}
+
+	// 4. Backward pagination via BeforeID.
+	page1, err := d.SearchMessages(ctx, MessageSearchFilter{Limit: 2})
+	if err != nil {
+		t.Fatalf("SearchMessages(page1): %v", err)
+	}
+	if len(page1.Messages) != 2 || !page1.HasMore || page1.Messages[0].ID != ids[4] || page1.Messages[1].ID != ids[5] {
+		t.Fatalf("unexpected page1: %+v", page1)
+	}
+	page2, err := d.SearchMessages(ctx, MessageSearchFilter{BeforeID: page1.Messages[0].ID, Limit: 2})
+	if err != nil {
+		t.Fatalf("SearchMessages(page2): %v", err)
+	}
+	if len(page2.Messages) != 2 || !page2.HasMore || page2.Messages[0].ID != ids[2] || page2.Messages[1].ID != ids[3] {
+		t.Fatalf("unexpected page2: %+v", page2)
+	}
+
+	// 5. Forward pagination via AfterID.
+	fwd, err := d.SearchMessages(ctx, MessageSearchFilter{AfterID: ids[1], Limit: 2})
+	if err != nil {
+		t.Fatalf("SearchMessages(after): %v", err)
+	}
+	if len(fwd.Messages) != 2 || !fwd.HasMore || fwd.Messages[0].ID != ids[2] || fwd.Messages[1].ID != ids[3] {
+		t.Fatalf("unexpected fwd: %+v", fwd)
+	}
+
+	// 6. ListMessagesAround returns chronological context around anchor.
+	around, err := d.ListMessagesAround(ctx, "", ids[3], "", "", 3)
+	if err != nil {
+		t.Fatalf("ListMessagesAround: %v", err)
+	}
+	if len(around.Messages) != 3 || !around.HasMore || around.Messages[0].ID != ids[2] || around.Messages[1].ID != ids[3] || around.Messages[2].ID != ids[4] {
+		t.Fatalf("unexpected around: %+v", around)
+	}
+
+	// Not found anchor returns ErrNotFound.
+	if _, err := d.ListMessagesAround(ctx, "", 999999, "", "", 5); err == nil || !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+}
+
 func TestMemoriesRepository(t *testing.T) {
 	ctx := context.Background()
 	d := openTestDB(t)

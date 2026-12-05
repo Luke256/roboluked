@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -112,6 +113,247 @@ func (d *DB) listRecentMessagesWithSources(ctx context.Context, sessionID string
 	}
 	defer rows.Close()
 
+	msgs, err := scanMessages(rows)
+	if err != nil {
+		return nil, err
+	}
+
+	// Reverse to chronological order (oldest first).
+	for i, j := 0, len(msgs)-1; i < j; i, j = i+1, j-1 {
+		msgs[i], msgs[j] = msgs[j], msgs[i]
+	}
+	return msgs, nil
+}
+
+// MessageSearchFilter defines criteria for searching or browsing historical messages.
+type MessageSearchFilter struct {
+	SessionID string
+	Query     string     // Space-separated AND substring terms (case-insensitive for ASCII)
+	Source    string     // Optional source filter ("discord", "traq", "job", "reminder")
+	Channel   string     // Optional logical channel filter
+	Role      string     // Optional role filter ("user", "assistant", "job_notification")
+	Since     *time.Time // Optional lower bound (inclusive)
+	Until     *time.Time // Optional upper bound (inclusive)
+	BeforeID  int64      // Optional cursor: return messages with id < BeforeID
+	AfterID   int64      // Optional cursor: return messages with id > AfterID
+	Limit     int        // Max messages to return (default 30, capped at 100)
+}
+
+// MessageSearchResult holds chronological search results and pagination metadata.
+type MessageSearchResult struct {
+	Messages []Message
+	HasMore  bool
+}
+
+const (
+	defaultSearchMessagesLimit = 30
+	maxSearchMessagesLimit     = 100
+)
+
+// SearchMessages searches or browses persisted messages according to filter.
+// Results are always returned in chronological order (oldest first).
+func (d *DB) SearchMessages(ctx context.Context, filter MessageSearchFilter) (MessageSearchResult, error) {
+	sessionID := filter.SessionID
+	if sessionID == "" {
+		sessionID = DefaultSessionID
+	}
+	limit := filter.Limit
+	if limit <= 0 {
+		limit = defaultSearchMessagesLimit
+	}
+	if limit > maxSearchMessagesLimit {
+		limit = maxSearchMessagesLimit
+	}
+
+	var (
+		sb   strings.Builder
+		args []any
+	)
+	sb.WriteString(`SELECT id, session_id, role, source, channel, job_id, content, created_at FROM messages WHERE session_id = ?`)
+	args = append(args, sessionID)
+
+	if src := strings.TrimSpace(filter.Source); src != "" {
+		sb.WriteString(" AND source = ?")
+		args = append(args, src)
+	}
+	if ch := strings.TrimSpace(filter.Channel); ch != "" {
+		sb.WriteString(" AND channel = ?")
+		args = append(args, ch)
+	}
+	if role := strings.TrimSpace(filter.Role); role != "" {
+		sb.WriteString(" AND role = ?")
+		args = append(args, role)
+	}
+	if filter.Since != nil {
+		sb.WriteString(" AND created_at >= ?")
+		args = append(args, formatTime(*filter.Since))
+	}
+	if filter.Until != nil {
+		sb.WriteString(" AND created_at <= ?")
+		args = append(args, formatTime(*filter.Until))
+	}
+	if filter.BeforeID > 0 {
+		sb.WriteString(" AND id < ?")
+		args = append(args, filter.BeforeID)
+	}
+	if filter.AfterID > 0 {
+		sb.WriteString(" AND id > ?")
+		args = append(args, filter.AfterID)
+	}
+	for _, term := range strings.Fields(filter.Query) {
+		sb.WriteString(` AND LOWER(content) LIKE ? ESCAPE '\'`)
+		args = append(args, "%"+escapeLikePattern(strings.ToLower(term))+"%")
+	}
+
+	forwardScan := filter.AfterID > 0 && filter.BeforeID == 0
+	if forwardScan {
+		sb.WriteString(" ORDER BY created_at ASC, id ASC LIMIT ?")
+	} else {
+		sb.WriteString(" ORDER BY created_at DESC, id DESC LIMIT ?")
+	}
+	args = append(args, limit+1)
+
+	rows, err := d.sqlDB.QueryContext(ctx, sb.String(), args...)
+	if err != nil {
+		return MessageSearchResult{}, fmt.Errorf("search messages: %w", err)
+	}
+	defer rows.Close()
+
+	msgs, err := scanMessages(rows)
+	if err != nil {
+		return MessageSearchResult{}, err
+	}
+
+	hasMore := false
+	if len(msgs) > limit {
+		hasMore = true
+		msgs = msgs[:limit]
+	}
+	if !forwardScan {
+		for i, j := 0, len(msgs)-1; i < j; i, j = i+1, j-1 {
+			msgs[i], msgs[j] = msgs[j], msgs[i]
+		}
+	}
+	return MessageSearchResult{
+		Messages: msgs,
+		HasMore:  hasMore,
+	}, nil
+}
+
+// ListMessagesAround returns the anchor message identified by aroundID along with
+// surrounding messages before and after it in chronological order.
+func (d *DB) ListMessagesAround(ctx context.Context, sessionID string, aroundID int64, source, channel string, limit int) (MessageSearchResult, error) {
+	if aroundID <= 0 {
+		return MessageSearchResult{}, fmt.Errorf("around_id must be positive")
+	}
+	if sessionID == "" {
+		sessionID = DefaultSessionID
+	}
+	if limit <= 0 {
+		limit = 11
+	}
+	if limit > maxSearchMessagesLimit {
+		limit = maxSearchMessagesLimit
+	}
+
+	row := d.sqlDB.QueryRowContext(ctx,
+		`SELECT id, session_id, role, source, channel, job_id, content, created_at
+		 FROM messages WHERE session_id = ? AND id = ?`,
+		sessionID, aroundID,
+	)
+	anchor, err := scanMessageRow(row)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return MessageSearchResult{}, fmt.Errorf("%w: message %d", ErrNotFound, aroundID)
+		}
+		return MessageSearchResult{}, fmt.Errorf("load anchor message %d: %w", aroundID, err)
+	}
+
+	beforeLimit := (limit - 1) / 2
+	afterLimit := limit - 1 - beforeLimit
+
+	querySide := func(older bool, sideLimit int) ([]Message, bool, error) {
+		if sideLimit <= 0 {
+			return nil, false, nil
+		}
+		var (
+			sb   strings.Builder
+			args []any
+		)
+		sb.WriteString(`SELECT id, session_id, role, source, channel, job_id, content, created_at FROM messages WHERE session_id = ?`)
+		args = append(args, sessionID)
+		if older {
+			sb.WriteString(" AND id < ?")
+		} else {
+			sb.WriteString(" AND id > ?")
+		}
+		args = append(args, aroundID)
+		if src := strings.TrimSpace(source); src != "" {
+			sb.WriteString(" AND source = ?")
+			args = append(args, src)
+		}
+		if ch := strings.TrimSpace(channel); ch != "" {
+			sb.WriteString(" AND channel = ?")
+			args = append(args, ch)
+		}
+		if older {
+			sb.WriteString(" ORDER BY id DESC LIMIT ?")
+		} else {
+			sb.WriteString(" ORDER BY id ASC LIMIT ?")
+		}
+		args = append(args, sideLimit+1)
+
+		rows, err := d.sqlDB.QueryContext(ctx, sb.String(), args...)
+		if err != nil {
+			return nil, false, fmt.Errorf("list surrounding messages: %w", err)
+		}
+		defer rows.Close()
+
+		items, err := scanMessages(rows)
+		if err != nil {
+			return nil, false, err
+		}
+		more := false
+		if len(items) > sideLimit {
+			more = true
+			items = items[:sideLimit]
+		}
+		if older {
+			for i, j := 0, len(items)-1; i < j; i, j = i+1, j-1 {
+				items[i], items[j] = items[j], items[i]
+			}
+		}
+		return items, more, nil
+	}
+
+	beforeMsgs, hasOlder, err := querySide(true, beforeLimit)
+	if err != nil {
+		return MessageSearchResult{}, err
+	}
+	afterMsgs, hasNewer, err := querySide(false, afterLimit)
+	if err != nil {
+		return MessageSearchResult{}, err
+	}
+
+	combined := make([]Message, 0, len(beforeMsgs)+1+len(afterMsgs))
+	combined = append(combined, beforeMsgs...)
+	combined = append(combined, anchor)
+	combined = append(combined, afterMsgs...)
+
+	return MessageSearchResult{
+		Messages: combined,
+		HasMore:  hasOlder || hasNewer,
+	}, nil
+}
+
+func escapeLikePattern(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `%`, `\%`)
+	s = strings.ReplaceAll(s, `_`, `\_`)
+	return s
+}
+
+func scanMessages(rows *sql.Rows) ([]Message, error) {
 	var msgs []Message
 	for rows.Next() {
 		var (
@@ -136,10 +378,26 @@ func (d *DB) listRecentMessagesWithSources(ctx context.Context, sessionID string
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate messages: %w", err)
 	}
-
-	// Reverse to chronological order (oldest first).
-	for i, j := 0, len(msgs)-1; i < j; i, j = i+1, j-1 {
-		msgs[i], msgs[j] = msgs[j], msgs[i]
-	}
 	return msgs, nil
+}
+
+func scanMessageRow(row *sql.Row) (Message, error) {
+	var (
+		m         Message
+		jobID     sql.NullString
+		createdAt any
+	)
+	if err := row.Scan(&m.ID, &m.SessionID, &m.Role, &m.Source, &m.Channel, &jobID, &m.Content, &createdAt); err != nil {
+		return Message{}, err
+	}
+	if jobID.Valid {
+		v := jobID.String
+		m.JobID = &v
+	}
+	ts, err := scanTime(createdAt)
+	if err != nil {
+		return Message{}, fmt.Errorf("parse message created_at: %w", err)
+	}
+	m.CreatedAt = ts
+	return m, nil
 }
