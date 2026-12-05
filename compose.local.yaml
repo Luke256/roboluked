@@ -1,0 +1,8 @@
+# ローカル開発・ビルド確認用オーバーライド
+# 使い方: docker compose -f compose.yaml -f compose.local.yaml up -d --build
+services:
+  roboluked:
+    image: roboluked:local
+    build:
+      context: .
+      dockerfile: Dockerfile

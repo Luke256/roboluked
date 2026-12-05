@@ -76,10 +76,10 @@ docker run --rm --entrypoint sh \
 
 JSON 出力が返れば、コンテナ内の `uv` + Python 環境は正常に動作しています。
 
-### 3. Docker Compose での起動
+### 3. Docker Compose でのローカルビルド・起動
 
 ```bash
-docker compose up -d --build
+docker compose -f compose.yaml -f compose.local.yaml up -d --build
 docker compose logs -f roboluked
 ```
 
@@ -92,7 +92,8 @@ docker compose logs -f roboluked
    - 永続ボリューム: `./data:/app/data`, `./jobs:/app/jobs`, `./uv-cache:/app/uv-cache`, `./tools:/app/tools`
    - 環境変数: Arcane の Environment 設定（または `.env`）に `DISCORD_BOT_TOKEN`, `TRAQ_BOT_ACCESS_TOKEN`, `LLM_API_KEY`, `WEBHOOK_TOKEN`, `TZ=Asia/Tokyo` を設定します。
    - Webhook を使う場合のみ `compose.yaml` の `ports: - "8080:8080"` を有効化してください（Tailscale / LAN 内限定での公開を推奨）。
-3. スタックをデプロイ（Build & Up）すると、`/app/roboluked -config /app/data/config.yaml` が起動します。
+3. Private GHCR (`ghcr.io/luke256/roboluked:latest`) を使うため、Arcane の Registry 設定に GitHub PAT（`read:packages` 権限）を登録します。
+4. スタックをデプロイ（Pull & Up）すると、`/app/roboluked -config /app/data/config.yaml` が起動します。
 
 ### Discord での基本操作
 

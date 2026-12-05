@@ -1,8 +1,6 @@
 services:
   roboluked:
-    build:
-      context: .
-      dockerfile: Dockerfile
+    image: ghcr.io/luke256/roboluked:latest
     container_name: roboluked
     restart: unless-stopped
     volumes:
