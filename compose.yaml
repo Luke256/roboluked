@@ -1,6 +1,12 @@
+# ローカル開発・Docker ビルド確認用 Compose 定義
+# 使い方: docker compose up -d --build
+# 本番（Raspberry Pi / Arcane）向けのテンプレートは compose.prod.example.yaml を参照してください。
 services:
   roboluked:
-    image: ghcr.io/luke256/roboluked:latest
+    image: roboluked:local
+    build:
+      context: .
+      dockerfile: Dockerfile
     container_name: roboluked
     restart: unless-stopped
     volumes:
@@ -15,8 +21,8 @@ services:
       TRAQ_BOT_ACCESS_TOKEN: ${TRAQ_BOT_ACCESS_TOKEN:-}
       LLM_API_KEY: ${LLM_API_KEY:-}
       WEBHOOK_TOKEN: ${WEBHOOK_TOKEN:-}
-    # Webhook (:8080) や管理用ダッシュボード (:8081) を使う場合のみ必要なポートをコメント解除してください
-    # （管理用ダッシュボードは認証なしのため Tailscale / LAN 内限定での利用を推奨）
     ports:
-    #   - "8080:8080"
-      - "8081:8081"
+      # ローカル専用バインド（管理用ダッシュボードは認証なしのため 127.0.0.1 限定）
+      - "127.0.0.1:8081:8081"
+      # Webhook を使う場合のみコメント解除してください
+      # - "127.0.0.1:8080:8080"

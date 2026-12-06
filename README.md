@@ -78,8 +78,10 @@ JSON 出力が返れば、コンテナ内の `uv` + Python 環境は正常に動
 
 ### 3. Docker Compose でのローカルビルド・起動
 
+リポジトリの [compose.yaml](./compose.yaml) はローカル開発・ビルド確認用（`build: .`・`127.0.0.1` バインド）です。
+
 ```bash
-docker compose -f compose.yaml -f compose.local.yaml up -d --build
+docker compose up -d --build
 docker compose logs -f roboluked
 ```
 
@@ -88,10 +90,10 @@ docker compose logs -f roboluked
 ## Raspberry Pi 4 / Arcane デプロイ手順
 
 1. Pi 4 の USB SSD 上にプロジェクトディレクトリ（例: `/srv/roboluked`）を配置し、初回セットアップ手順どおり `data/config.yaml`・`data/job_secrets.env` を用意します。
-2. Arcane の Stacks（Docker Compose）から [compose.yaml](./compose.yaml) を登録します。
+2. Arcane の Stacks（Docker Compose）に [compose.prod.example.yaml](./compose.prod.example.yaml) をベースとした本番用 `compose.yaml` を独立して登録します（リポジトリのローカル開発用 [compose.yaml](./compose.yaml) とは分離して管理）。
    - 永続ボリューム: `./data:/app/data`, `./jobs:/app/jobs`, `./uv-cache:/app/uv-cache`, `./tools:/app/tools`
    - 環境変数: Arcane の Environment 設定（または `.env`）に `DISCORD_BOT_TOKEN`, `TRAQ_BOT_ACCESS_TOKEN`, `LLM_API_KEY`, `WEBHOOK_TOKEN`, `TZ=Asia/Tokyo` を設定します。
-   - Webhook を使う場合のみ `compose.yaml` の `ports: - "8080:8080"` を有効化してください（Tailscale / LAN 内限定での公開を推奨）。
+   - ポート公開: 管理用ダッシュボード（`:8081`）は認証なし（CSRF 対策のみ）のため、`127.0.0.1:8081:8081` に絞ってホスト側で `tailscale serve --bg 8081` を使うか、Tailscale IP 限定でバインドする構成を推奨します。Webhook を使う場合のみ `:8080` も有効化してください。
 3. Private GHCR (`ghcr.io/luke256/roboluked:latest`) を使うため、Arcane の Registry 設定に GitHub PAT（`read:packages` 権限）を登録します。
 4. スタックをデプロイ（Pull & Up）すると、`/app/roboluked -config /app/data/config.yaml` が起動します。
 

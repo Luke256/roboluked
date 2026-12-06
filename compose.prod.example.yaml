@@ -1,0 +1,27 @@
+# Raspberry Pi 4 / Arcane 本番デプロイ用テンプレート
+# リポジトリの compose.yaml（ローカル開発用）とは分離し、Arcane の Stacks 側で
+# 本ファイルをベースにホスト固有の設定（ポート・Tailscale 連携・リソース制限など）を管理してください。
+services:
+  roboluked:
+    image: ghcr.io/luke256/roboluked:latest
+    container_name: roboluked
+    restart: unless-stopped
+    volumes:
+      - ./data:/app/data
+      - ./jobs:/app/jobs
+      - ./tools:/app/tools
+      - ./uv-cache:/app/uv-cache
+    environment:
+      TZ: ${TZ:-Asia/Tokyo}
+      UV_CACHE_DIR: /app/uv-cache
+      DISCORD_BOT_TOKEN: ${DISCORD_BOT_TOKEN:-}
+      TRAQ_BOT_ACCESS_TOKEN: ${TRAQ_BOT_ACCESS_TOKEN:-}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      WEBHOOK_TOKEN: ${WEBHOOK_TOKEN:-}
+    # 管理用ダッシュボードは認証なしのため、LAN 露出を避けて 127.0.0.1 に絞り
+    # ホスト側の `tailscale serve --bg 8081` 等で Tailnet 限定公開する構成を推奨します。
+    # Tailscale IP へ直接バインドする場合は "<Tailscale IP>:8081:8081" に変更してください。
+    ports:
+      - "127.0.0.1:8081:8081"
+      # Webhook を使う場合のみコメント解除してください
+      # - "127.0.0.1:8080:8080"
