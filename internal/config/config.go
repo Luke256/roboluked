@@ -147,7 +147,7 @@ func (l *LLMConfig) UnmarshalYAML(value *yaml.Node) error {
 }
 
 // RouteProfile returns the configured model profile name for a given Agent mode.
-// Standard modes ("chat", "ambient_chat", "auto_job", "llm_wrap") default to "fast".
+// Standard modes ("chat", "ambient_chat", "auto_job", "llm_wrap", "search") default to "fast".
 // "escalate" returns empty string when not configured (dynamic handoff disabled).
 func (l LLMConfig) RouteProfile(mode string) string {
 	var p string
@@ -162,9 +162,6 @@ func (l LLMConfig) RouteProfile(mode string) string {
 		p = strings.TrimSpace(l.Routes.LLMWrap)
 	case "search":
 		p = strings.TrimSpace(l.Routes.Search)
-		if p == "" {
-			p = strings.TrimSpace(l.Routes.Escalate)
-		}
 	case "escalate":
 		return strings.TrimSpace(l.Routes.Escalate)
 	}

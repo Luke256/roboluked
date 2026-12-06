@@ -359,10 +359,11 @@ type SearchWebResult struct {
 	Model   string                `json:"model,omitempty"`
 	Answer  string                `json:"answer"`
 	Sources []llm.GroundingSource `json:"sources,omitempty"`
+	Usage   *llm.Usage            `json:"usage,omitempty"`
 }
 
 // SearchWeb executes a standalone Google Search grounded generation call via the
-// configured "search" route (falling back to escalate -> fast), isolated from custom
+// configured "search" route (falling back to fast), isolated from custom
 // Function Calling tools so it can be called repeatedly regardless of escalation state.
 func (a *Agent) SearchWeb(ctx context.Context, query string) (SearchWebResult, error) {
 	q := strings.TrimSpace(query)
@@ -381,14 +382,24 @@ func (a *Agent) SearchWeb(ctx context.Context, query string) (SearchWebResult, e
 	sysPrompt := "あなたはWeb検索リサーチャーです。Google検索の結果に基づき、最新の事実と要点を簡潔にまとめてください。確認できなかったことは推測しないでください。"
 	userPrompt := fmt.Sprintf("現在時刻: %s (%s)\n検索内容: %s", now.In(a.loc).Format(time.RFC3339), tz, q)
 
+	callStart := time.Now()
 	resp, err := target.Client.Generate(ctx, llm.GenerateRequest{
 		SystemPrompt: sysPrompt,
 		Messages:     []llm.Message{{Role: llm.RoleUser, Text: userPrompt}},
 		GoogleSearch: true,
 	})
+	subCall := TraceSubLLMCall{
+		Profile:    target.Profile,
+		Model:      target.Model,
+		DurationMS: time.Since(callStart).Milliseconds(),
+		Usage:      resp.Usage,
+	}
 	if err != nil {
+		subCall.Error = err.Error()
+		recordSubLLMCall(ctx, subCall)
 		return SearchWebResult{}, err
 	}
+	recordSubLLMCall(ctx, subCall)
 	sources := resp.Sources
 	if len(sources) > 10 {
 		sources = sources[:10]
@@ -399,6 +410,7 @@ func (a *Agent) SearchWeb(ctx context.Context, query string) (SearchWebResult, e
 		Model:   target.Model,
 		Answer:  truncateRunes(strings.TrimSpace(resp.Text), 6000),
 		Sources: sources,
+		Usage:   resp.Usage,
 	}, nil
 }
 
@@ -755,11 +767,13 @@ func (a *Agent) runToolLoop(
 					continue
 				}
 				toolStart := time.Now()
-				out, execErr := a.tools.Execute(ctx, tc.Name, tc.Args)
+				toolCtx, subCollector := withSubLLMCollector(ctx)
+				out, execErr := a.tools.Execute(toolCtx, tc.Name, tc.Args)
 				toolDurationMS := time.Since(toolStart).Milliseconds()
 				traceRes := TraceToolResult{
-					Name:       tc.Name,
-					DurationMS: toolDurationMS,
+					Name:        tc.Name,
+					DurationMS:  toolDurationMS,
+					SubLLMCalls: subCollector.snapshot(),
 				}
 				if execErr != nil {
 					traceRes.Error = execErr.Error()
@@ -883,11 +897,13 @@ func (a *Agent) runToolLoop(
 			}
 			executedNonTerminalInTurn = true
 			toolStart := time.Now()
-			out, execErr := a.tools.Execute(ctx, tc.Name, tc.Args)
+			toolCtx, subCollector := withSubLLMCollector(ctx)
+			out, execErr := a.tools.Execute(toolCtx, tc.Name, tc.Args)
 			toolDurationMS := time.Since(toolStart).Milliseconds()
 			traceRes := TraceToolResult{
-				Name:       tc.Name,
-				DurationMS: toolDurationMS,
+				Name:        tc.Name,
+				DurationMS:  toolDurationMS,
+				SubLLMCalls: subCollector.snapshot(),
 			}
 			if execErr != nil {
 				regularToolErr = true

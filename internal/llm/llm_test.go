@@ -463,7 +463,7 @@ func TestRouterSearchFallback(t *testing.T) {
 	strong := &stubClient{}
 	searcher := &stubClient{}
 
-	// 1. No explicit search route -> falls back to escalate ("strong").
+	// 1. No explicit search route -> falls back to "fast" even when escalate is configured.
 	r1, err := NewRouter(
 		map[string]ModelTarget{
 			"fast":   {Provider: "gemini", Model: "fast-m", Client: fast},
@@ -476,8 +476,8 @@ func TestRouterSearchFallback(t *testing.T) {
 		t.Fatalf("NewRouter r1: %v", err)
 	}
 	got, err := r1.ForMode("search")
-	if err != nil || got.Profile != "strong" {
-		t.Fatalf("r1.ForMode(search) = (%+v, %v), want strong", got, err)
+	if err != nil || got.Profile != "fast" {
+		t.Fatalf("r1.ForMode(search) = (%+v, %v), want fast", got, err)
 	}
 
 	// 2. Neither search nor escalate -> falls back to "fast".

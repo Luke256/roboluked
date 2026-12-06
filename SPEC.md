@@ -104,12 +104,12 @@ llm:
     strong:
       provider: "gemini"
       model: "gemini-3.8-flash"
-  routes:                       # 用途別割り当て（省略した用途はすべて "fast"、search は省略時 escalate -> fast、escalate は省略時無効）
+  routes:                       # 用途別割り当て（省略した用途はすべて "fast"、escalate は省略時無効）
     chat: "fast"
     ambient_chat: "fast"
     auto_job: "fast"
     llm_wrap: "fast"
-    search: "strong"            # web_search ツールの Google 検索用モデル
+    search: "fast"              # web_search ツールの Google 検索用モデル
     escalate: "strong"          # 複雑な相談・コード生成時の動的ハンドオフ先
 
 bot:

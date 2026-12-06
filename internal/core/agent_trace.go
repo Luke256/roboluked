@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"log"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -35,13 +36,60 @@ type TraceToolCall struct {
 	Args any    `json:"args,omitempty"`
 }
 
+// TraceSubLLMCall captures a standalone LLM Generate sub-call invoked inside a tool
+// (e.g., web_search grounded generation) so its model and token usage are recorded.
+type TraceSubLLMCall struct {
+	Profile    string     `json:"profile,omitempty"`
+	Model      string     `json:"model,omitempty"`
+	DurationMS int64      `json:"duration_ms,omitempty"`
+	Usage      *llm.Usage `json:"usage,omitempty"`
+	Error      string     `json:"error,omitempty"`
+}
+
 // TraceToolResult captures the outcome and timing of executing a single tool call.
 type TraceToolResult struct {
-	Name       string `json:"name"`
-	DurationMS int64  `json:"duration_ms"`
-	Rejected   bool   `json:"rejected,omitempty"`
-	Error      string `json:"error,omitempty"`
-	Result     any    `json:"result,omitempty"`
+	Name        string            `json:"name"`
+	DurationMS  int64             `json:"duration_ms"`
+	Rejected    bool              `json:"rejected,omitempty"`
+	Error       string            `json:"error,omitempty"`
+	Result      any               `json:"result,omitempty"`
+	SubLLMCalls []TraceSubLLMCall `json:"sub_llm_calls,omitempty"`
+}
+
+type subLLMCollectorKey struct{}
+
+type subLLMCollector struct {
+	mu    sync.Mutex
+	calls []TraceSubLLMCall
+}
+
+func withSubLLMCollector(ctx context.Context) (context.Context, *subLLMCollector) {
+	c := &subLLMCollector{}
+	return context.WithValue(ctx, subLLMCollectorKey{}, c), c
+}
+
+func recordSubLLMCall(ctx context.Context, call TraceSubLLMCall) {
+	c, ok := ctx.Value(subLLMCollectorKey{}).(*subLLMCollector)
+	if !ok || c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.calls = append(c.calls, call)
+	c.mu.Unlock()
+}
+
+func (c *subLLMCollector) snapshot() []TraceSubLLMCall {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.calls) == 0 {
+		return nil
+	}
+	out := make([]TraceSubLLMCall, len(c.calls))
+	copy(out, c.calls)
+	return out
 }
 
 type traceRecorder struct {
@@ -101,6 +149,17 @@ func (a *Agent) newTraceRecorder(mode string, triggerMessageID int64, jobID, ini
 	return r
 }
 
+func (r *traceRecorder) addUsage(u *llm.Usage) {
+	if u == nil {
+		return
+	}
+	r.promptTokens += u.PromptTokens
+	r.outputTokens += u.OutputTokens
+	r.thoughtTokens += u.ThoughtTokens
+	r.cachedTokens += u.CachedTokens
+	r.totalTokens += u.TotalTokens
+}
+
 func (r *traceRecorder) recordStep(step TraceStep) {
 	if r == nil {
 		return
@@ -111,16 +170,14 @@ func (r *traceRecorder) recordStep(step TraceStep) {
 			r.modelsUsed = append(r.modelsUsed, m)
 		}
 	}
-	if step.Usage != nil {
-		r.promptTokens += step.Usage.PromptTokens
-		r.outputTokens += step.Usage.OutputTokens
-		r.thoughtTokens += step.Usage.ThoughtTokens
-		r.cachedTokens += step.Usage.CachedTokens
-		r.totalTokens += step.Usage.TotalTokens
-	}
+	r.addUsage(step.Usage)
 	for _, tr := range step.ToolResults {
 		if !tr.Rejected {
 			r.toolCalls++
+		}
+		for _, sc := range tr.SubLLMCalls {
+			r.llmCalls++
+			r.addUsage(sc.Usage)
 		}
 	}
 	r.steps = append(r.steps, step)

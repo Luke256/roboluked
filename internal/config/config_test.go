@@ -102,8 +102,8 @@ runner:
 	if cfg.LLM.Models["strong"].Model != "gemini-3.8-flash" {
 		t.Errorf("LLM.Models[strong] = %+v", cfg.LLM.Models["strong"])
 	}
-	if cfg.LLM.RouteProfile("chat") != "fast" || cfg.LLM.RouteProfile("ambient_chat") != "fast" || cfg.LLM.RouteProfile("llm_wrap") != "fast" {
-		t.Errorf("expected unspecified routes to default to fast, got %+v", cfg.LLM.Routes)
+	if cfg.LLM.RouteProfile("chat") != "fast" || cfg.LLM.RouteProfile("ambient_chat") != "fast" || cfg.LLM.RouteProfile("llm_wrap") != "fast" || cfg.LLM.RouteProfile("search") != "fast" {
+		t.Errorf("expected unspecified routes (including search) to default to fast, got %+v", cfg.LLM.Routes)
 	}
 	if cfg.LLM.RouteProfile("auto_job") != "strong" || cfg.LLM.RouteProfile("escalate") != "strong" {
 		t.Errorf("expected auto_job and escalate routes to be strong, got %+v", cfg.LLM.Routes)
