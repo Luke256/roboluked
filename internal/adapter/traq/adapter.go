@@ -652,7 +652,7 @@ func (a *Adapter) sendChatResponse(ctx context.Context, orig payload.Message, te
 	for i, chunk := range chunks {
 		body := chunk
 		if i == 0 && quoteFirst && orig.ID != "" {
-			body = fmt.Sprintf("%s/messages/%s\n%s", a.httpBase, orig.ID, chunk)
+			body = fmt.Sprintf("%s\n%s/messages/%s", strings.TrimRight(chunk, "\n"), a.httpBase, orig.ID)
 		}
 		msgID, err := a.client.PostMessage(ctx, orig.ChannelID, body)
 		if err != nil {

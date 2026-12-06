@@ -397,3 +397,58 @@ func TestTraQRandomMarkovTimerCancelledOnClose(t *testing.T) {
 		t.Fatalf("adapter.Close hung waiting for random Markov timer")
 	}
 }
+
+func TestTraQSendChatResponseAppendsReplyLinkAtEnd(t *testing.T) {
+	ctx := context.Background()
+	adapter, client, _, _, _ := setupTraQTestEnv(t)
+
+	orig := payload.Message{
+		ID:        "orig-msg-1",
+		ChannelID: "ch-times",
+	}
+
+	// 1. When orig is the latest message in the channel, no reply link is added.
+	adapter.recordLatestChannelMessage(orig.ChannelID, orig.ID)
+	beforePosts := len(client.snapshotPosts())
+	if err := adapter.sendChatResponse(ctx, orig, "そのままの返信", true); err != nil {
+		t.Fatalf("sendChatResponse (no quote): %v", err)
+	}
+	posts := client.snapshotPosts()[beforePosts:]
+	if len(posts) != 1 || posts[0].content != "そのままの返信" {
+		t.Fatalf("expected plain reply without quote link, got %+v", posts)
+	}
+
+	// 2. When another message arrived in the meantime, the reply link is appended at the end.
+	adapter.recordLatestChannelMessage(orig.ChannelID, "other-msg-2")
+	beforePosts = len(client.snapshotPosts())
+	if err := adapter.sendChatResponse(ctx, orig, "返信本文です\n", true); err != nil {
+		t.Fatalf("sendChatResponse (with quote): %v", err)
+	}
+	posts = client.snapshotPosts()[beforePosts:]
+	want := "返信本文です\nhttps://q.trap.jp/messages/orig-msg-1"
+	if len(posts) != 1 || posts[0].content != want {
+		t.Fatalf("expected reply link at end %q, got %+v", want, posts)
+	}
+
+	// 3. When split into multiple chunks, only the first chunk ends with the reply link.
+	adapter.recordLatestChannelMessage(orig.ChannelID, "other-msg-3")
+	longText := strings.Repeat("あ", traqMaxMsgRunes) + "\n" + "続きのテキスト"
+	beforePosts = len(client.snapshotPosts())
+	if err := adapter.sendChatResponse(ctx, orig, longText, true); err != nil {
+		t.Fatalf("sendChatResponse (multi-chunk): %v", err)
+	}
+	posts = client.snapshotPosts()[beforePosts:]
+	if len(posts) != 2 {
+		t.Fatalf("expected 2 chunks, got %d", len(posts))
+	}
+	linkSuffix := "\nhttps://q.trap.jp/messages/orig-msg-1"
+	if !strings.HasSuffix(posts[0].content, linkSuffix) {
+		t.Fatalf("expected first chunk to end with reply link %q", linkSuffix)
+	}
+	if strings.HasPrefix(posts[0].content, "https://q.trap.jp/messages/") {
+		t.Fatalf("reply link must not be at the start of the first chunk")
+	}
+	if strings.Contains(posts[1].content, "https://q.trap.jp/messages/") {
+		t.Fatalf("second chunk must not contain reply link: %q", posts[1].content)
+	}
+}
