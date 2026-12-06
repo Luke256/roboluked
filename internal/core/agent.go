@@ -1211,8 +1211,9 @@ func (a *Agent) buildTurnUserMessage(ctx context.Context, mode string, excludeMe
 		filtered := filterTimelineMessages(msgs, excludeMessageID, limit)
 		if len(filtered) > 0 {
 			b.WriteString("\n## 直近のタイムライン (messages)\n")
+			includeSource := origin.Source == ""
 			for _, m := range filtered {
-				writeTimelineEntry(&b, m, a.loc, false)
+				writeTimelineEntry(&b, m, a.loc, includeSource)
 			}
 		}
 

@@ -1504,3 +1504,67 @@ func TestAgentTurnCallbacksAndInterimProgress(t *testing.T) {
 		}
 	}
 }
+
+func TestAgentRunAutoJobTimelineIncludesSource(t *testing.T) {
+	cfg := setupTestEnv(t)
+	jst, _ := time.LoadLocation("Asia/Tokyo")
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, jst)
+	clock := newFakeClock(now)
+
+	eng, _ := newTestEngine(t, cfg, WithClock(clock.Now))
+	ctx := context.Background()
+
+	if _, err := eng.DB().InsertMessage(ctx, db.Message{
+		Role:      "user",
+		Source:    "traq",
+		Channel:   "",
+		Content:   "YokohamaRegionalの日程把握してないな",
+		CreatedAt: now.UTC().Add(-2 * time.Hour),
+	}); err != nil {
+		t.Fatalf("InsertMessage traq: %v", err)
+	}
+	if _, err := eng.DB().InsertMessage(ctx, db.Message{
+		Role:      "user",
+		Source:    "discord",
+		Channel:   "discord_main",
+		Content:   "了解したよ",
+		CreatedAt: now.UTC().Add(-1 * time.Hour),
+	}); err != nil {
+		t.Fatalf("InsertMessage discord: %v", err)
+	}
+
+	mock := &scriptedLLM{
+		responses: []llm.GenerateResponse{
+			{ToolCalls: []llm.ToolCall{{ID: "s1", Name: ToolNameStaySilent}}},
+		},
+	}
+	ag, err := NewAgent(eng, mock)
+	if err != nil {
+		t.Fatalf("NewAgent: %v", err)
+	}
+
+	job := JobMeta{
+		ID:          "heartbeat",
+		Name:        "自律巡回チェックイン",
+		Description: "定期点検",
+	}
+	if _, err := ag.RunAutoJob(ctx, job, &ScriptOutput{
+		Notify:  true,
+		Mode:    "agent",
+		Message: "定期巡回（昼・12:00）",
+	}); err != nil {
+		t.Fatalf("RunAutoJob: %v", err)
+	}
+
+	reqs := mock.Requests()
+	if len(reqs) != 1 {
+		t.Fatalf("LLM calls = %d, want 1", len(reqs))
+	}
+	userText := reqs[0].Messages[0].Text
+	if !strings.Contains(userText, "traq user] YokohamaRegionalの日程把握してないな") {
+		t.Errorf("expected traq source label in unified auto_job timeline, got:\n%s", userText)
+	}
+	if !strings.Contains(userText, "discord/discord_main user] 了解したよ") {
+		t.Errorf("expected discord/channel source label in unified auto_job timeline, got:\n%s", userText)
+	}
+}
