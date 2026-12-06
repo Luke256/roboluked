@@ -516,6 +516,9 @@ func NewStandardToolRegistry(eng *Engine, httpClient *http.Client, fetchMaxChars
 		return toolSearchMessages(ctx, eng, args)
 	})
 
+	// 12c. Self-diagnostics & operational history (read-only over core.db agent_traces and job_runs)
+	registerDiagnosticsTools(reg, eng)
+
 	// 13. Custom tool management + dynamic tool_<id> execution
 	registerCustomToolManagementTools(reg, eng)
 

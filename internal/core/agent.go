@@ -1092,9 +1092,10 @@ func (a *Agent) formatSystemPrompt(mode string, snap promptSnapshot, hasEscalati
 				b.WriteString("- 引き継ぎは1ターン1回限りです。最初のステップで上位モデル向きだと分かったら、余計な説明を出さず直ちに `escalate_model` を呼んでください。\n")
 			}
 		}
-		b.WriteString("\n## 検索・単発リマインダーの使い分け\n")
+		b.WriteString("\n## 検索・単発リマインダー・自己診断の使い分け\n")
 		b.WriteString("- URL が分からない最新情報の調査は `web_search`（Google 検索）を使い、特定ページを詳しく読む場合のみ `fetch_url` を使ってください。\n")
 		b.WriteString("- Python 実行や外部データ取得が不要な「指定時刻に通知するだけの単発リマインド」は、ジョブを作らず `create_reminder` を使ってください（承認不要で即予約されます。確認は `list_reminders`、取消は `cancel_reminder`）。\n")
+		b.WriteString("- 自分自身の稼働状況・エラー・遅かった応答・ジョブ実行履歴を振り返る場合は、`list_agent_traces`（必要に応じて `read_agent_trace`）と `list_job_runs` を使って原因を分析してください。問題のある既存ジョブやカスタムツールを見つけた場合は、修正ドラフトを作成して承認を依頼できます。\n")
 		b.WriteString("\n## ジョブ作成・編集ルール\n")
 		b.WriteString("- 新規作成・既存編集ともに、必ず save_draft -> dry_run -> request_approval の手順を踏んでください（直接の本番変更は不可）。\n")
 		b.WriteString("- 新規ジョブを作る前に、必ず登録済みジョブ一覧（または list_jobs）で既存ジョブを確認してください。同じ目的・類似機能・前回のやり直しや修正にあたる場合は、新しい job_id を乱立させず既存ジョブを read_job で確認して同じ job_id を上書き編集（save_draft）してください。\n")

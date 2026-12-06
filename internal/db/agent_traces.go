@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -136,6 +137,119 @@ func (d *DB) ListAgentTraces(ctx context.Context, limit int) ([]AgentTrace, erro
 		return nil, fmt.Errorf("iterate agent_traces: %w", err)
 	}
 	return result, nil
+}
+
+// AgentTraceSearchFilter defines criteria for browsing recorded Agent execution traces.
+type AgentTraceSearchFilter struct {
+	Mode          string     // Optional: "chat", "ambient_chat", "auto_job", "llm_wrap"
+	JobID         string     // Optional: filter by job_id
+	FinalAction   string     // Optional: "reply", "react", "silent", "error"
+	ErrorsOnly    bool       // If true, match turn-level errors or traces with step/tool errors
+	MinToolCalls  int        // Optional minimum tool_calls threshold
+	MinDurationMS int64      // Optional minimum duration_ms threshold
+	Since         *time.Time // Optional lower created_at bound (inclusive)
+	Until         *time.Time // Optional upper created_at bound (inclusive)
+	BeforeID      int64      // Optional pagination cursor: return traces with id < BeforeID
+	Limit         int        // Max traces to return (default 20, capped at 50)
+}
+
+// AgentTraceSearchResult holds newest-first trace search results and pagination metadata.
+type AgentTraceSearchResult struct {
+	Traces  []AgentTrace
+	HasMore bool
+}
+
+const (
+	defaultSearchAgentTracesLimit = 20
+	maxSearchAgentTracesLimit     = 50
+)
+
+// SearchAgentTraces returns recorded Agent traces matching filter, ordered newest first.
+func (d *DB) SearchAgentTraces(ctx context.Context, filter AgentTraceSearchFilter) (AgentTraceSearchResult, error) {
+	limit := filter.Limit
+	if limit <= 0 {
+		limit = defaultSearchAgentTracesLimit
+	}
+	if limit > maxSearchAgentTracesLimit {
+		limit = maxSearchAgentTracesLimit
+	}
+
+	var (
+		sb   strings.Builder
+		args []any
+	)
+	sb.WriteString(`SELECT id, mode, trigger_message_id, job_id, model,
+		        system_prompt, user_input, steps_json,
+		        llm_calls, tool_calls, final_action, final_text, error_text,
+		        prompt_tokens, output_tokens, thought_tokens, cached_tokens, total_tokens,
+		        duration_ms, created_at
+		 FROM agent_traces
+		 WHERE 1=1`)
+
+	if mode := strings.TrimSpace(filter.Mode); mode != "" {
+		sb.WriteString(" AND mode = ?")
+		args = append(args, mode)
+	}
+	if jobID := strings.TrimSpace(filter.JobID); jobID != "" {
+		sb.WriteString(" AND job_id = ?")
+		args = append(args, jobID)
+	}
+	if action := strings.TrimSpace(filter.FinalAction); action != "" {
+		sb.WriteString(" AND final_action = ?")
+		args = append(args, action)
+	}
+	if filter.ErrorsOnly {
+		sb.WriteString(` AND (final_action = 'error' OR (error_text IS NOT NULL AND error_text != '') OR steps_json LIKE '%"error":"%' OR steps_json LIKE '%"rejected":true%')`)
+	}
+	if filter.MinToolCalls > 0 {
+		sb.WriteString(" AND tool_calls >= ?")
+		args = append(args, filter.MinToolCalls)
+	}
+	if filter.MinDurationMS > 0 {
+		sb.WriteString(" AND duration_ms >= ?")
+		args = append(args, filter.MinDurationMS)
+	}
+	if filter.Since != nil {
+		sb.WriteString(" AND created_at >= ?")
+		args = append(args, formatTime(*filter.Since))
+	}
+	if filter.Until != nil {
+		sb.WriteString(" AND created_at <= ?")
+		args = append(args, formatTime(*filter.Until))
+	}
+	if filter.BeforeID > 0 {
+		sb.WriteString(" AND id < ?")
+		args = append(args, filter.BeforeID)
+	}
+	sb.WriteString(" ORDER BY created_at DESC, id DESC LIMIT ?")
+	args = append(args, limit+1)
+
+	rows, err := d.sqlDB.QueryContext(ctx, sb.String(), args...)
+	if err != nil {
+		return AgentTraceSearchResult{}, fmt.Errorf("search agent_traces: %w", err)
+	}
+	defer rows.Close()
+
+	var traces []AgentTrace
+	for rows.Next() {
+		tr, err := scanAgentTrace(rows)
+		if err != nil {
+			return AgentTraceSearchResult{}, fmt.Errorf("scan agent_trace: %w", err)
+		}
+		traces = append(traces, tr)
+	}
+	if err := rows.Err(); err != nil {
+		return AgentTraceSearchResult{}, fmt.Errorf("iterate agent_traces: %w", err)
+	}
+
+	hasMore := len(traces) > limit
+	if hasMore {
+		traces = traces[:limit]
+	}
+	return AgentTraceSearchResult{
+		Traces:  traces,
+		HasMore: hasMore,
+	}, nil
 }
 
 // PruneAgentTraces deletes traces older than olderThan (when non-nil) and trims

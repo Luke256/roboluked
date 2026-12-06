@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -69,6 +70,104 @@ func (d *DB) ListJobRuns(ctx context.Context, jobID string, limit int) ([]JobRun
 	}
 	defer rows.Close()
 
+	return scanJobRuns(rows)
+}
+
+// JobRunSearchFilter defines criteria for browsing job execution history across jobs.
+type JobRunSearchFilter struct {
+	JobID       string     // Optional: filter to a single job ID
+	TriggerType string     // Optional: "schedule", "once", "event", "manual", "next_run"
+	FailedOnly  bool       // If true, return only runs with exit_code != 0
+	Notified    *bool      // Optional: filter by notified flag
+	Since       *time.Time // Optional lower ran_at bound (inclusive)
+	Until       *time.Time // Optional upper ran_at bound (inclusive)
+	BeforeID    int64      // Optional pagination cursor: return runs with id < BeforeID
+	Limit       int        // Max runs to return (default 30, capped at 100)
+}
+
+// JobRunSearchResult holds newest-first job run search results and pagination metadata.
+type JobRunSearchResult struct {
+	Runs    []JobRun
+	HasMore bool
+}
+
+const (
+	defaultSearchJobRunsLimit = 30
+	maxSearchJobRunsLimit     = 100
+)
+
+// SearchJobRuns queries job_runs across all jobs (or one job) matching filter, newest first.
+func (d *DB) SearchJobRuns(ctx context.Context, filter JobRunSearchFilter) (JobRunSearchResult, error) {
+	limit := filter.Limit
+	if limit <= 0 {
+		limit = defaultSearchJobRunsLimit
+	}
+	if limit > maxSearchJobRunsLimit {
+		limit = maxSearchJobRunsLimit
+	}
+
+	var (
+		sb   strings.Builder
+		args []any
+	)
+	sb.WriteString(`SELECT id, job_id, trigger_type, exit_code, notified, priority, duration_ms, error_summary, ran_at
+		 FROM job_runs
+		 WHERE 1=1`)
+
+	if jobID := strings.TrimSpace(filter.JobID); jobID != "" {
+		sb.WriteString(" AND job_id = ?")
+		args = append(args, jobID)
+	}
+	if triggerType := strings.TrimSpace(filter.TriggerType); triggerType != "" {
+		sb.WriteString(" AND trigger_type = ?")
+		args = append(args, triggerType)
+	}
+	if filter.FailedOnly {
+		sb.WriteString(" AND exit_code != 0")
+	}
+	if filter.Notified != nil {
+		if *filter.Notified {
+			sb.WriteString(" AND notified = 1")
+		} else {
+			sb.WriteString(" AND notified = 0")
+		}
+	}
+	if filter.Since != nil {
+		sb.WriteString(" AND ran_at >= ?")
+		args = append(args, formatTime(*filter.Since))
+	}
+	if filter.Until != nil {
+		sb.WriteString(" AND ran_at <= ?")
+		args = append(args, formatTime(*filter.Until))
+	}
+	if filter.BeforeID > 0 {
+		sb.WriteString(" AND id < ?")
+		args = append(args, filter.BeforeID)
+	}
+	sb.WriteString(" ORDER BY ran_at DESC, id DESC LIMIT ?")
+	args = append(args, limit+1)
+
+	rows, err := d.sqlDB.QueryContext(ctx, sb.String(), args...)
+	if err != nil {
+		return JobRunSearchResult{}, fmt.Errorf("search job_runs: %w", err)
+	}
+	defer rows.Close()
+
+	runs, err := scanJobRuns(rows)
+	if err != nil {
+		return JobRunSearchResult{}, err
+	}
+	hasMore := len(runs) > limit
+	if hasMore {
+		runs = runs[:limit]
+	}
+	return JobRunSearchResult{
+		Runs:    runs,
+		HasMore: hasMore,
+	}, nil
+}
+
+func scanJobRuns(rows *sql.Rows) ([]JobRun, error) {
 	var result []JobRun
 	for rows.Next() {
 		var (

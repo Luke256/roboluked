@@ -317,6 +317,9 @@ type Reply struct {
 * `create_reminder` / `list_reminders` / `cancel_reminder`: コード実行を伴わない単発通知リマインダーの登録・確認・取消（承認不要、Core タイマーから直接配信）
 * `list_attachments`: 短期キャッシュ中の有効な添付ファイル一覧（メタ情報のみ）を取得
 * `read_attachment`: テキスト系添付ファイルの読み取り専用・部分取得（`offset` / `max_chars` 上限あり、バイナリは自動判定して拒否）
+* `search_messages`: `core.db` の過去会話・通知履歴を検索／期間閲覧（`around_id` による前後文脈取得対応）
+* `list_agent_traces` / `read_agent_trace`: 自身の `agent_traces`（ターン種別・エラー・ツール往復・所要時間・トークン数）を絞り込み閲覧し、ステップ詳細を確認（読み取り専用・自己診断／巡回点検用）
+* `list_job_runs`: 全ジョブ横断（または指定ジョブ）の `job_runs` 実行履歴・失敗件数・通知実績サマリを取得（読み取り専用）
 * `list_tools` / `read_tool` / `save_tool_draft` / `discard_tool_draft` / `dry_run_tool` / `request_tool_approval`: 再利用可能なカスタムツール（`tools/<tool_id>/`）の作成・更新・検証・承認依頼
 * `tool_<tool_id>`（動的登録）: 承認済みかつ `status == "active"` のカスタムツールを LLM の Function Calling ツールとして直接公開。`stdin` JSON（`{"args": {...}, "context": {"dry_run": false, "attachments": [...]}}`）で入力を受け、`stdout` の任意 JSON オブジェクトをそのままツール結果として返す（`accepts_attachments: true` のツールのみ `attachment_ids` 受け渡し可）。
 
