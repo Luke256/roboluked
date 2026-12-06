@@ -24,6 +24,7 @@ type Config struct {
 	Discord     DiscordConfig            `yaml:"discord"`
 	TraQ        TraQConfig               `yaml:"traq"`
 	Webhook     WebhookConfig            `yaml:"webhook"`
+	Dashboard   DashboardConfig          `yaml:"dashboard"`
 	Runner      RunnerConfig             `yaml:"runner"`
 	Attachments AttachmentsConfig        `yaml:"attachments"`
 	AgentTrace  AgentTraceConfig         `yaml:"agent_trace"`
@@ -239,6 +240,12 @@ type WebhookConfig struct {
 	EventDebounceSeconds int    `yaml:"event_debounce_seconds"`
 }
 
+type DashboardConfig struct {
+	Enabled    bool   `yaml:"enabled"`
+	ListenAddr string `yaml:"listen_addr"`
+	StaticDir  string `yaml:"static_dir"`
+}
+
 type RunnerConfig struct {
 	DefaultTimeoutSeconds int `yaml:"default_timeout_seconds"`
 	MaxOutputBytes        int `yaml:"max_output_bytes"`
@@ -338,6 +345,11 @@ func Default() *Config {
 			Enabled:              false,
 			ListenAddr:           ":8080",
 			EventDebounceSeconds: 60,
+		},
+		Dashboard: DashboardConfig{
+			Enabled:    false,
+			ListenAddr: ":8081",
+			StaticDir:  "./web/dist",
 		},
 		Runner: RunnerConfig{
 			DefaultTimeoutSeconds: 60,
@@ -547,6 +559,14 @@ func (c *Config) Validate() error {
 	}
 	if c.AgentTrace.MaxFieldChars <= 0 {
 		return errors.New("agent_trace.max_field_chars must be positive")
+	}
+	if c.Dashboard.Enabled {
+		if strings.TrimSpace(c.Dashboard.ListenAddr) == "" {
+			return errors.New("dashboard.listen_addr must not be empty when dashboard is enabled")
+		}
+		if c.Webhook.Enabled && strings.TrimSpace(c.Webhook.ListenAddr) == strings.TrimSpace(c.Dashboard.ListenAddr) {
+			return fmt.Errorf("dashboard.listen_addr (%s) must not collide with webhook.listen_addr", c.Dashboard.ListenAddr)
+		}
 	}
 	return nil
 }

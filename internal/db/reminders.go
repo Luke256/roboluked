@@ -101,6 +101,66 @@ func (d *DB) ListPendingReminders(ctx context.Context) ([]Reminder, error) {
 	return result, nil
 }
 
+// ListReminders returns reminders filtered by status ("" or "all" for all statuses).
+func (d *DB) ListReminders(ctx context.Context, status string, limit int) ([]Reminder, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	if limit > 300 {
+		limit = 300
+	}
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if status == ReminderStatusPending {
+		rows, err = d.sqlDB.QueryContext(ctx,
+			`SELECT id, message, priority, channel, remind_at, status, created_at, fired_at
+			 FROM reminders
+			 WHERE status = ?
+			 ORDER BY remind_at ASC, id ASC
+			 LIMIT ?`,
+			status,
+			limit,
+		)
+	} else if status != "" && status != "all" {
+		rows, err = d.sqlDB.QueryContext(ctx,
+			`SELECT id, message, priority, channel, remind_at, status, created_at, fired_at
+			 FROM reminders
+			 WHERE status = ?
+			 ORDER BY created_at DESC, id DESC
+			 LIMIT ?`,
+			status,
+			limit,
+		)
+	} else {
+		rows, err = d.sqlDB.QueryContext(ctx,
+			`SELECT id, message, priority, channel, remind_at, status, created_at, fired_at
+			 FROM reminders
+			 ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END ASC, remind_at DESC, id DESC
+			 LIMIT ?`,
+			limit,
+		)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("list reminders: %w", err)
+	}
+	defer rows.Close()
+
+	var result []Reminder
+	for rows.Next() {
+		r, err := scanReminder(rows)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate reminders: %w", err)
+	}
+	return result, nil
+}
+
 // MarkReminderSent atomically transitions a pending reminder to sent.
 // Returns true if this call performed the transition, or false if it was already finalized.
 func (d *DB) MarkReminderSent(ctx context.Context, id int64, firedAt time.Time) (bool, error) {

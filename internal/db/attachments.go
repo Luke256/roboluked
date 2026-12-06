@@ -100,6 +100,28 @@ func (d *DB) ListActiveAttachments(ctx context.Context, now time.Time) ([]Attach
 	return scanAttachments(rows)
 }
 
+// ListAttachments returns cached attachments ordered newest first (including expired rows until cleaned up).
+func (d *DB) ListAttachments(ctx context.Context, limit int) ([]Attachment, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	rows, err := d.sqlDB.QueryContext(ctx,
+		`SELECT id, source, filename, content_type, size_bytes, sha256, local_path, created_at, expires_at
+		 FROM attachments
+		 ORDER BY created_at DESC, id DESC
+		 LIMIT ?`,
+		limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list attachments: %w", err)
+	}
+	defer rows.Close()
+	return scanAttachments(rows)
+}
+
 // ListExpiredAttachments returns all attachments with expires_at <= now.
 func (d *DB) ListExpiredAttachments(ctx context.Context, now time.Time) ([]Attachment, error) {
 	if now.IsZero() {

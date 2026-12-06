@@ -93,6 +93,56 @@ func (d *DB) ListPendingApprovals(ctx context.Context) ([]Approval, error) {
 	return result, nil
 }
 
+// ListApprovals returns approval requests newest first, optionally filtered by status.
+func (d *DB) ListApprovals(ctx context.Context, status string, limit int) ([]Approval, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if status != "" && status != "all" {
+		rows, err = d.sqlDB.QueryContext(ctx,
+			`SELECT request_id, job_id, status, summary, payload_json, resolved_by, created_at, resolved_at
+			 FROM approvals
+			 WHERE status = ?
+			 ORDER BY created_at DESC
+			 LIMIT ?`,
+			status,
+			limit,
+		)
+	} else {
+		rows, err = d.sqlDB.QueryContext(ctx,
+			`SELECT request_id, job_id, status, summary, payload_json, resolved_by, created_at, resolved_at
+			 FROM approvals
+			 ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END ASC, created_at DESC
+			 LIMIT ?`,
+			limit,
+		)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("list approvals: %w", err)
+	}
+	defer rows.Close()
+
+	var result []Approval
+	for rows.Next() {
+		a, err := scanApprovalRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, a)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate approvals: %w", err)
+	}
+	return result, nil
+}
+
 // ResolveApproval atomically transitions a pending approval to newStatus
 // ("approved", "rejected", or "revised"). If the approval does not exist it returns
 // ErrNotFound; if it was already resolved it returns ErrApprovalNotPending.

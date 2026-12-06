@@ -146,3 +146,22 @@ func (r *Router) Summary() string {
 
 	return fmt.Sprintf("models=[%s] routes=[%s]", strings.Join(profileParts, ", "), strings.Join(routeParts, ", "))
 }
+
+// DailyCount returns the highest daily call count reported by any rate-limited profile client.
+func (r *Router) DailyCount() int {
+	if r == nil {
+		return 0
+	}
+	type dailyCounter interface {
+		DailyCount() int
+	}
+	maxCount := 0
+	for _, target := range r.profiles {
+		if dc, ok := target.Client.(dailyCounter); ok {
+			if c := dc.DailyCount(); c > maxCount {
+				maxCount = c
+			}
+		}
+	}
+	return maxCount
+}

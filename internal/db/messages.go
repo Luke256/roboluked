@@ -346,6 +346,69 @@ func (d *DB) ListMessagesAround(ctx context.Context, sessionID string, aroundID 
 	}, nil
 }
 
+// GetMessage fetches a single message by ID.
+func (d *DB) GetMessage(ctx context.Context, id int64) (Message, error) {
+	row := d.sqlDB.QueryRowContext(ctx,
+		`SELECT id, session_id, role, source, channel, job_id, content, created_at
+		 FROM messages
+		 WHERE id = ?`,
+		id,
+	)
+	m, err := scanMessageRow(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Message{}, ErrNotFound
+	}
+	if err != nil {
+		return Message{}, fmt.Errorf("get message %d: %w", id, err)
+	}
+	return m, nil
+}
+
+// ListMessageFacets returns distinct non-empty sources and channels stored in messages.
+func (d *DB) ListMessageFacets(ctx context.Context, sessionID string) (sources []string, channels []string, err error) {
+	if sessionID == "" {
+		sessionID = DefaultSessionID
+	}
+	srcRows, err := d.sqlDB.QueryContext(ctx,
+		`SELECT DISTINCT source FROM messages WHERE session_id = ? AND source != '' ORDER BY source ASC`,
+		sessionID,
+	)
+	if err != nil {
+		return nil, nil, fmt.Errorf("list message sources: %w", err)
+	}
+	defer srcRows.Close()
+	for srcRows.Next() {
+		var s string
+		if err := srcRows.Scan(&s); err != nil {
+			return nil, nil, err
+		}
+		sources = append(sources, s)
+	}
+	if err := srcRows.Err(); err != nil {
+		return nil, nil, err
+	}
+
+	chRows, err := d.sqlDB.QueryContext(ctx,
+		`SELECT DISTINCT channel FROM messages WHERE session_id = ? AND channel != '' ORDER BY channel ASC`,
+		sessionID,
+	)
+	if err != nil {
+		return nil, nil, fmt.Errorf("list message channels: %w", err)
+	}
+	defer chRows.Close()
+	for chRows.Next() {
+		var c string
+		if err := chRows.Scan(&c); err != nil {
+			return nil, nil, err
+		}
+		channels = append(channels, c)
+	}
+	if err := chRows.Err(); err != nil {
+		return nil, nil, err
+	}
+	return sources, channels, nil
+}
+
 func escapeLikePattern(s string) string {
 	s = strings.ReplaceAll(s, `\`, `\\`)
 	s = strings.ReplaceAll(s, `%`, `\%`)

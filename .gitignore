@@ -21,3 +21,7 @@ roboluked
 roboluked.exe
 *.test
 *.log
+
+# Web dashboard build & deps
+/web/node_modules/
+/web/dist/

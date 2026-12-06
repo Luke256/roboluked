@@ -105,3 +105,29 @@ docker compose logs -f roboluked
 - `config.yaml` のトップレベル `channels:` に論理チャンネル（論理名 → `{frontend, channel_id}`）を定義し、`dispatcher.default_channel` / `approval_channel` / `system_log_channel` / `urgent_channel` で用途ごとの送信先を制御できます。
 - ジョブの `meta.json` に `allowed_channels` を指定すると、そのジョブが通知可能な論理チャンネルを制限でき、実行時に `channel` または `channels`（複数配列）で許可リスト内への動的切り替え・同時送信が行えます。
 - `traq.enabled: true` で traQ WebSocket Bot が起動し、`traq.llm_trigger_words` に一致する本人の発言（または `/` コマンド）のみ LLM / Core を呼び出します。非トリガーの本人発言は LLM を呼ばずに `core.db` へ記録され、`traq.markov.enabled: true` の場合は旧 `traQRoboLuke` 互換の `messages.db`（`core.db` とは分離）へ学習蓄積しつつ、気まぐれマルコフ投稿・他メンバー応答・「にゃ」自動ヘルスチェックが動作します。
+
+### 管理用ダッシュボード（SolidJS + Vite+ / Go 配信）
+
+- `web/` に SolidJS + Vite+ (`vp`) のフロントエンドプロジェクトを配置し、`Dockerfile` のマルチステージビルドで `/app/web/dist` として単一コンテナイメージに同梱します。
+- `data/config.yaml` で `dashboard.enabled: true`（既定ポート `:8081`、`static_dir: "./web/dist"`）を設定すると、`roboluked` が JSON API（`/api/*`）とビルド済み SPA を同一ポートで配信します（Tailscale / LAN 内限定での利用前提・認証なし）。
+- 主な機能:
+  - **概要**: 本日の LLM コール上限残量、トークン消費・キャッシュ率、時系列アクティビティ、Dispatcher（おやすみ時間・casual クールダウン）状態、直近エラー
+  - **Agent トレース**: `agent_traces` の検索・絞り込み、ステップごとの思考プロセス・ツール入出力 JSON・サブ LLM 呼び出し・System Prompt スナップショットの詳細確認
+  - **タイムライン**: Discord / traQ / ジョブ通知 / リマインダーの横断検索、前後コンテキスト表示、起点メッセージから該当 Agent トレースへの直接ジャンプ
+  - **管理操作**: ジョブの手動実行・一時停止・再開・ロールバック・アーカイブ・削除、スクリプト・下書き・`last_run.log` 閲覧、カスタムツール管理、承認リクエストの承認/却下、長期記憶（`memories`）およびリマインダーの作成・編集・削除
+- ローカルでフロント開発（HMR）を行う場合:
+
+```bash
+# ターミナル 1: Go API を管理専用モードで起動（Discord / traQ / Scheduler は接続しない）
+go run ./cmd/roboluked -config ./data/config.yaml -dashboard-only -dashboard-addr 127.0.0.1:8081
+
+# ターミナル 2: SolidJS + Vite+ 開発サーバー（/api を 127.0.0.1:8081 へプロキシ）
+cd web && vp dev
+```
+
+- ビルド済みバンドルを Go から直接配信して確認する場合:
+
+```bash
+cd web && pnpm run build
+cd .. && go run ./cmd/roboluked -config ./data/config.yaml -dashboard-only -dashboard-addr 127.0.0.1:8081
+```

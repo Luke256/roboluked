@@ -161,3 +161,114 @@ func (d *DB) PurgeExpiredMemories(ctx context.Context, now time.Time) (int64, er
 	}
 	return n, nil
 }
+
+// GetMemory fetches a single memory entry by ID.
+func (d *DB) GetMemory(ctx context.Context, id int64) (Memory, error) {
+	var (
+		m           Memory
+		sourceJobID sql.NullString
+		expiresAt   any
+		createdAt   any
+		updatedAt   any
+	)
+	err := d.sqlDB.QueryRowContext(ctx,
+		`SELECT id, category, content, source_job_id, expires_at, created_at, updated_at
+		 FROM memories
+		 WHERE id = ?`,
+		id,
+	).Scan(&m.ID, &m.Category, &m.Content, &sourceJobID, &expiresAt, &createdAt, &updatedAt)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return Memory{}, ErrNotFound
+		}
+		return Memory{}, fmt.Errorf("get memory %d: %w", id, err)
+	}
+	if sourceJobID.Valid {
+		v := sourceJobID.String
+		m.SourceJobID = &v
+	}
+	exp, err := scanNullableTime(expiresAt)
+	if err != nil {
+		return Memory{}, fmt.Errorf("parse memory expires_at: %w", err)
+	}
+	m.ExpiresAt = exp
+	ct, err := scanTime(createdAt)
+	if err != nil {
+		return Memory{}, fmt.Errorf("parse memory created_at: %w", err)
+	}
+	m.CreatedAt = ct
+	ut, err := scanTime(updatedAt)
+	if err != nil {
+		return Memory{}, fmt.Errorf("parse memory updated_at: %w", err)
+	}
+	m.UpdatedAt = ut
+	return m, nil
+}
+
+// ListMemories returns memories ordered newest first, optionally including expired entries.
+func (d *DB) ListMemories(ctx context.Context, includeExpired bool, now time.Time) ([]Memory, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if includeExpired {
+		rows, err = d.sqlDB.QueryContext(ctx,
+			`SELECT id, category, content, source_job_id, expires_at, created_at, updated_at
+			 FROM memories
+			 ORDER BY updated_at DESC, id DESC`,
+		)
+	} else {
+		rows, err = d.sqlDB.QueryContext(ctx,
+			`SELECT id, category, content, source_job_id, expires_at, created_at, updated_at
+			 FROM memories
+			 WHERE expires_at IS NULL OR expires_at > ?
+			 ORDER BY updated_at DESC, id DESC`,
+			formatTime(now),
+		)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("list memories: %w", err)
+	}
+	defer rows.Close()
+
+	var result []Memory
+	for rows.Next() {
+		var (
+			m           Memory
+			sourceJobID sql.NullString
+			expiresAt   any
+			createdAt   any
+			updatedAt   any
+		)
+		if err := rows.Scan(&m.ID, &m.Category, &m.Content, &sourceJobID, &expiresAt, &createdAt, &updatedAt); err != nil {
+			return nil, fmt.Errorf("scan memory: %w", err)
+		}
+		if sourceJobID.Valid {
+			v := sourceJobID.String
+			m.SourceJobID = &v
+		}
+		exp, err := scanNullableTime(expiresAt)
+		if err != nil {
+			return nil, fmt.Errorf("parse memory expires_at: %w", err)
+		}
+		m.ExpiresAt = exp
+		ct, err := scanTime(createdAt)
+		if err != nil {
+			return nil, fmt.Errorf("parse memory created_at: %w", err)
+		}
+		m.CreatedAt = ct
+		ut, err := scanTime(updatedAt)
+		if err != nil {
+			return nil, fmt.Errorf("parse memory updated_at: %w", err)
+		}
+		m.UpdatedAt = ut
+		result = append(result, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate memories: %w", err)
+	}
+	return result, nil
+}

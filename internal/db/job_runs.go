@@ -238,3 +238,45 @@ func (d *DB) CountCasualNotificationsSince(ctx context.Context, since time.Time)
 	}
 	return count, nil
 }
+
+// ListJobRunsSince returns all job runs at or after since ordered oldest first for dashboard metrics.
+func (d *DB) ListJobRunsSince(ctx context.Context, since time.Time) ([]JobRun, error) {
+	rows, err := d.sqlDB.QueryContext(ctx,
+		`SELECT id, job_id, trigger_type, exit_code, notified, priority, duration_ms, error_summary, ran_at
+		 FROM job_runs
+		 WHERE ran_at >= ?
+		 ORDER BY ran_at ASC, id ASC`,
+		formatTime(since),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list job_runs since: %w", err)
+	}
+	defer rows.Close()
+	return scanJobRuns(rows)
+}
+
+// LatestJobRunsByJob returns the single most recent JobRun for each job_id present in job_runs.
+func (d *DB) LatestJobRunsByJob(ctx context.Context) (map[string]JobRun, error) {
+	rows, err := d.sqlDB.QueryContext(ctx,
+		`SELECT jr.id, jr.job_id, jr.trigger_type, jr.exit_code, jr.notified, jr.priority, jr.duration_ms, jr.error_summary, jr.ran_at
+		 FROM job_runs jr
+		 INNER JOIN (
+			SELECT job_id, MAX(id) AS max_id
+			FROM job_runs
+			GROUP BY job_id
+		 ) latest ON jr.id = latest.max_id`,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("latest job_runs by job: %w", err)
+	}
+	defer rows.Close()
+	runs, err := scanJobRuns(rows)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]JobRun, len(runs))
+	for _, r := range runs {
+		out[r.JobID] = r
+	}
+	return out, nil
+}

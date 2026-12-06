@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"roboluked/internal/adapter/dashboard"
 	"roboluked/internal/adapter/discord"
 	"roboluked/internal/adapter/traq"
 	"roboluked/internal/adapter/webhook"
@@ -21,6 +22,9 @@ import (
 
 func main() {
 	configPath := flag.String("config", "./data/config.yaml", "path to config.yaml")
+	dashboardOnly := flag.Bool("dashboard-only", false, "run only the admin dashboard HTTP server without connecting chat frontends or scheduler")
+	dashboardAddr := flag.String("dashboard-addr", "", "override dashboard.listen_addr (e.g. 127.0.0.1:8081)")
+	dashboardStaticDir := flag.String("dashboard-static-dir", "", "override dashboard.static_dir (e.g. ./web/dist)")
 	flag.Parse()
 
 	cfg, err := config.Load(*configPath)
@@ -55,6 +59,45 @@ func main() {
 	engine, err := core.NewEngine(cfg, coreDB)
 	if err != nil {
 		log.Fatalf("init engine: %v", err)
+	}
+
+	if *dashboardOnly {
+		addr := cfg.Dashboard.ListenAddr
+		if *dashboardAddr != "" {
+			addr = *dashboardAddr
+		}
+		if addr == "" {
+			addr = ":8081"
+		}
+		staticDir := cfg.Dashboard.StaticDir
+		if *dashboardStaticDir != "" {
+			staticDir = *dashboardStaticDir
+		}
+		dashSrv, err := dashboard.NewServer(addr, staticDir, engine)
+		if err != nil {
+			log.Fatalf("init dashboard server: %v", err)
+		}
+		ln, err := dashSrv.Listen()
+		if err != nil {
+			log.Fatalf("listen dashboard server on %s: %v", addr, err)
+		}
+		log.Printf("dashboard-only server listening on %s (static=%s, timezone=%s, db=%s)", ln.Addr().String(), staticDir, cfg.Timezone, cfg.CoreDBPath())
+		dashErrCh := make(chan error, 1)
+		go func() {
+			if err := dashSrv.Serve(ln); err != nil {
+				dashErrCh <- err
+			}
+		}()
+		select {
+		case <-ctx.Done():
+			log.Printf("shutting down dashboard server...")
+		case err := <-dashErrCh:
+			log.Fatalf("dashboard server exited unexpectedly: %v", err)
+		}
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = dashSrv.Shutdown(shutdownCtx)
+		cancel()
+		return
 	}
 
 	// Wire unified Agent (multi-model router + shared daily call limit circuit breaker) when LLM_API_KEY is set.
@@ -172,6 +215,48 @@ func main() {
 		}()
 	}
 
+	// Start Dashboard HTTP server (bind synchronously so port conflicts fail startup immediately).
+	var dashSrv *dashboard.Server
+	dashErrCh := make(chan error, 1)
+	if cfg.Dashboard.Enabled || *dashboardAddr != "" {
+		addr := cfg.Dashboard.ListenAddr
+		if *dashboardAddr != "" {
+			addr = *dashboardAddr
+		}
+		staticDir := cfg.Dashboard.StaticDir
+		if *dashboardStaticDir != "" {
+			staticDir = *dashboardStaticDir
+		}
+		dashSrv, err = dashboard.NewServer(addr, staticDir, engine)
+		if err != nil {
+			if whSrv != nil {
+				shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				_ = whSrv.Shutdown(shutdownCtx)
+				cancel()
+			}
+			engine.Stop()
+			closeFrontends()
+			log.Fatalf("init dashboard server: %v", err)
+		}
+		ln, err := dashSrv.Listen()
+		if err != nil {
+			if whSrv != nil {
+				shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				_ = whSrv.Shutdown(shutdownCtx)
+				cancel()
+			}
+			engine.Stop()
+			closeFrontends()
+			log.Fatalf("listen dashboard server on %s: %v", addr, err)
+		}
+		log.Printf("dashboard server listening on %s", ln.Addr().String())
+		go func() {
+			if err := dashSrv.Serve(ln); err != nil {
+				dashErrCh <- err
+			}
+		}()
+	}
+
 	log.Printf("roboluked running (timezone=%s, db=%s)", cfg.Timezone, cfg.CoreDBPath())
 	var fatalErr error
 	select {
@@ -179,8 +264,15 @@ func main() {
 		log.Printf("shutting down roboluked...")
 	case fatalErr = <-webhookErrCh:
 		log.Printf("webhook server exited unexpectedly: %v", fatalErr)
+	case fatalErr = <-dashErrCh:
+		log.Printf("dashboard server exited unexpectedly: %v", fatalErr)
 	}
 
+	if dashSrv != nil {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = dashSrv.Shutdown(shutdownCtx)
+		cancel()
+	}
 	if whSrv != nil {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = whSrv.Shutdown(shutdownCtx)
@@ -190,6 +282,6 @@ func main() {
 	engine.Stop()
 
 	if fatalErr != nil {
-		log.Fatalf("roboluked terminated due to webhook error: %v", fatalErr)
+		log.Fatalf("roboluked terminated due to http server error: %v", fatalErr)
 	}
 }

@@ -15,6 +15,8 @@ services:
       TRAQ_BOT_ACCESS_TOKEN: ${TRAQ_BOT_ACCESS_TOKEN:-}
       LLM_API_KEY: ${LLM_API_KEY:-}
       WEBHOOK_TOKEN: ${WEBHOOK_TOKEN:-}
-    # Webhook (/events/:name) を外部公開する場合のみコメント解除してください
-    # ports:
+    # Webhook (:8080) や管理用ダッシュボード (:8081) を使う場合のみ必要なポートをコメント解除してください
+    # （管理用ダッシュボードは認証なしのため Tailscale / LAN 内限定での利用を推奨）
+    ports:
     #   - "8080:8080"
+      - "8081:8081"

@@ -327,3 +327,67 @@ func isInQuietHours(localNow time.Time, startStr, endStr string) (bool, error) {
 	// Overnight window (e.g. 23:00 -> 07:00).
 	return curMin >= startMin || curMin < endMin, nil
 }
+
+// DispatcherStatus summarizes current delivery sinks and casual notification guardrails.
+type DispatcherStatus struct {
+	RegisteredSinks       []string   `json:"registered_sinks"`
+	QuietHoursEnabled     bool       `json:"quiet_hours_enabled"`
+	QuietHoursActive      bool       `json:"quiet_hours_active"`
+	QuietHoursStart       string     `json:"quiet_hours_start"`
+	QuietHoursEnd         string     `json:"quiet_hours_end"`
+	CasualDailyCount      int        `json:"casual_daily_count"`
+	CasualDailyLimit      int        `json:"casual_daily_limit"`
+	CasualCooldownMinutes int        `json:"casual_cooldown_minutes"`
+	LastCasualAt          *time.Time `json:"last_casual_at,omitempty"`
+	SuppressedReason      string     `json:"suppressed_reason"`
+}
+
+// Status returns a live snapshot of registered sinks, quiet hours, and casual notification quota.
+func (d *Dispatcher) Status(ctx context.Context) (DispatcherStatus, error) {
+	sinks := d.snapshotSinks()
+	sinkNames := make([]string, 0, len(sinks))
+	for _, s := range sinks {
+		sinkNames = append(sinkNames, s.Name())
+	}
+
+	now := d.now()
+	st := DispatcherStatus{
+		RegisteredSinks:       sinkNames,
+		QuietHoursEnabled:     d.cfg.Dispatcher.QuietHours.Enabled,
+		QuietHoursStart:       d.cfg.Dispatcher.QuietHours.Start,
+		QuietHoursEnd:         d.cfg.Dispatcher.QuietHours.End,
+		CasualDailyLimit:      d.cfg.Dispatcher.CasualDailyLimit,
+		CasualCooldownMinutes: d.cfg.Dispatcher.CasualCooldownMinutes,
+	}
+
+	if d.cfg.Dispatcher.QuietHours.Enabled {
+		quiet, err := isInQuietHours(now.In(d.loc), d.cfg.Dispatcher.QuietHours.Start, d.cfg.Dispatcher.QuietHours.End)
+		if err != nil {
+			return st, err
+		}
+		st.QuietHoursActive = quiet
+	}
+
+	if d.db != nil {
+		lastSent, err := d.db.LastCasualNotificationTime(ctx)
+		if err != nil {
+			return st, err
+		}
+		st.LastCasualAt = lastSent
+
+		localNow := now.In(d.loc)
+		dayStart := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, d.loc).UTC()
+		count, err := d.db.CountCasualNotificationsSince(ctx, dayStart)
+		if err != nil {
+			return st, err
+		}
+		st.CasualDailyCount = count
+	}
+
+	reason, err := d.checkCasualSuppression(ctx)
+	if err != nil {
+		return st, err
+	}
+	st.SuppressedReason = reason
+	return st, nil
+}

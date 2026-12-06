@@ -11,3 +11,5 @@ uv-cache/
 *.test
 roboluked
 roboluked.exe
+web/node_modules/
+web/dist/

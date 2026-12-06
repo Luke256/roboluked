@@ -1,5 +1,17 @@
 # syntax=docker/dockerfile:1
 
+FROM --platform=$BUILDPLATFORM node:22-bookworm-slim AS web-builder
+
+WORKDIR /src/web
+
+RUN npm install -g pnpm@12.26.0
+
+COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml ./
+RUN pnpm install --frozen-lockfile
+
+COPY web/ ./
+RUN pnpm run build
+
 FROM --platform=$BUILDPLATFORM golang:1-bookworm AS builder
 
 ARG TARGETOS=linux
@@ -33,11 +45,12 @@ WORKDIR /app
 RUN mkdir -p /app/data /app/jobs /app/uv-cache /app/tools
 
 COPY --from=builder /out/roboluked /app/roboluked
+COPY --from=web-builder /src/web/dist /app/web/dist
 
 ENV TZ=Asia/Tokyo \
     UV_CACHE_DIR=/app/uv-cache
 
-EXPOSE 8080
+EXPOSE 8080 8081
 
 ENTRYPOINT ["/app/roboluked"]
 CMD ["-config", "/app/data/config.yaml"]

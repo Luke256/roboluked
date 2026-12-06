@@ -376,3 +376,28 @@ EMPTY_VAL=
 		t.Fatalf("expected empty keys for missing file, got %v", missingKeys)
 	}
 }
+
+func TestDashboardConfigValidation(t *testing.T) {
+	cfg := Default()
+	if cfg.Dashboard.Enabled || cfg.Dashboard.ListenAddr != ":8081" {
+		t.Fatalf("unexpected default dashboard config: %+v", cfg.Dashboard)
+	}
+
+	cfg.Dashboard.Enabled = true
+	cfg.Dashboard.ListenAddr = "   "
+	if err := cfg.Validate(); err == nil {
+		t.Fatalf("expected error for empty dashboard.listen_addr when enabled")
+	}
+
+	cfg.Dashboard.ListenAddr = ":8080"
+	cfg.Webhook.Enabled = true
+	cfg.Webhook.ListenAddr = ":8080"
+	if err := cfg.Validate(); err == nil {
+		t.Fatalf("expected error when dashboard.listen_addr collides with webhook.listen_addr")
+	}
+
+	cfg.Dashboard.ListenAddr = ":8081"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("expected valid config, got: %v", err)
+	}
+}

@@ -109,6 +109,7 @@ type Engine struct {
 	runner         ScriptRunnerFunc
 	toolRunner     ToolRunnerFunc
 	busyRetryDelay time.Duration
+	startedAt      time.Time
 
 	agentMu sync.RWMutex
 	agent   *Agent
@@ -169,6 +170,7 @@ func NewEngine(cfg *config.Config, coreDB *db.DB, opts ...EngineOption) (*Engine
 	for _, opt := range opts {
 		opt(e)
 	}
+	e.startedAt = e.now().UTC()
 
 	jm, err := NewJobManager(cfg, coreDB, e.now)
 	if err != nil {
@@ -201,6 +203,9 @@ func (e *Engine) CustomTools() *CustomToolManager { return e.customTools }
 func (e *Engine) Attachments() *AttachmentManager { return e.attachments }
 func (e *Engine) Scheduler() *Scheduler           { return e.scheduler }
 func (e *Engine) Dispatcher() *Dispatcher         { return e.dispatcher }
+func (e *Engine) Location() *time.Location        { return e.loc }
+func (e *Engine) Now() time.Time                  { return e.now() }
+func (e *Engine) StartedAt() time.Time            { return e.startedAt }
 
 // SetAgent attaches the unified Agent used for chat, mode="agent", and mode="llm_wrap".
 func (e *Engine) SetAgent(a *Agent) {
