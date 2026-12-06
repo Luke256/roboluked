@@ -170,6 +170,11 @@ func (jm *JobManager) SaveJob(meta JobMeta) (JobMeta, error) {
 		return JobMeta{}, err
 	}
 	meta.AllowedChannels = allowedChs
+	modelProfile, err := ValidateModelProfile(meta.ModelProfile, jm.cfg)
+	if err != nil {
+		return JobMeta{}, err
+	}
+	meta.ModelProfile = modelProfile
 	now := jm.now().In(jm.loc)
 	normalized, err := NormalizeTriggers(meta.Triggers, now, jm.loc)
 	if err != nil {
@@ -241,6 +246,11 @@ func (jm *JobManager) SaveDraft(jobID string, meta *JobMeta, script *string) err
 			return err
 		}
 		m.AllowedChannels = allowedChs
+		modelProfile, err := ValidateModelProfile(m.ModelProfile, jm.cfg)
+		if err != nil {
+			return err
+		}
+		m.ModelProfile = modelProfile
 		now := jm.now().In(jm.loc)
 		normalized, err := NormalizeTriggers(m.Triggers, now, jm.loc)
 		if err != nil {
@@ -416,6 +426,17 @@ func (jm *JobManager) SaveDraftPatch(jobID string, metaPatch map[string]any, scr
 				}
 				base.AllowedChannels = v
 				changedFields = append(changedFields, key)
+			case "model_profile":
+				if rawVal == nil {
+					base.ModelProfile = ""
+				} else {
+					var v string
+					if err := decodePatchField(key, rawVal, &v); err != nil {
+						return JobMeta{}, nil, err
+					}
+					base.ModelProfile = v
+				}
+				changedFields = append(changedFields, key)
 			case "timeout_seconds":
 				var v int
 				if err := decodePatchField(key, rawVal, &v); err != nil {
@@ -462,6 +483,11 @@ func (jm *JobManager) SaveDraftPatch(jobID string, metaPatch map[string]any, scr
 			return JobMeta{}, nil, err
 		}
 		base.AllowedChannels = allowedChs
+		modelProfile, err := ValidateModelProfile(base.ModelProfile, jm.cfg)
+		if err != nil {
+			return JobMeta{}, nil, err
+		}
+		base.ModelProfile = modelProfile
 
 		normalized, err := NormalizeTriggers(base.Triggers, now, jm.loc)
 		if err != nil {
@@ -663,6 +689,11 @@ func (jm *JobManager) PromoteDraft(ctx context.Context, requestID, resolvedBy st
 			return JobMeta{}, fmt.Errorf("validate draft allowed_channels: %w", err)
 		}
 		draftMeta.AllowedChannels = allowedChs
+		modelProfile, err := ValidateModelProfile(draftMeta.ModelProfile, jm.cfg)
+		if err != nil {
+			return JobMeta{}, fmt.Errorf("validate draft model_profile: %w", err)
+		}
+		draftMeta.ModelProfile = modelProfile
 		normalized, err := NormalizeTriggers(draftMeta.Triggers, now, jm.loc)
 		if err != nil {
 			return JobMeta{}, fmt.Errorf("normalize draft triggers: %w", err)
@@ -1290,6 +1321,9 @@ func (jm *JobManager) buildDraftChangeSummary(ctx context.Context, dir string, h
 				if len(draftMeta.AllowedChannels) > 0 {
 					summary.Changes = append(summary.Changes, "allowed_channels: "+strings.Join(draftMeta.AllowedChannels, ", "))
 				}
+				if draftMeta.ModelProfile != "" {
+					summary.Changes = append(summary.Changes, "model_profile: "+draftMeta.ModelProfile)
+				}
 				if draftMeta.UseDB {
 					summary.Changes = append(summary.Changes, "use_db: true")
 				}
@@ -1320,6 +1354,11 @@ func (jm *JobManager) buildDraftChangeSummary(ctx context.Context, dir string, h
 					summary.Changes = append(summary.Changes, fmt.Sprintf("allowed_channels: [%s] -> [%s]",
 						strings.Join(prodMeta.AllowedChannels, ", "),
 						strings.Join(draftMeta.AllowedChannels, ", ")))
+				}
+				if prodMeta.ModelProfile != draftMeta.ModelProfile {
+					summary.Changes = append(summary.Changes, fmt.Sprintf("model_profile: %s -> %s",
+						emptyFallback(prodMeta.ModelProfile, "既定"),
+						emptyFallback(draftMeta.ModelProfile, "既定")))
 				}
 				if prodMeta.UseDB != draftMeta.UseDB {
 					summary.Changes = append(summary.Changes, fmt.Sprintf("use_db: %t -> %t", prodMeta.UseDB, draftMeta.UseDB))

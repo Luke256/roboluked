@@ -516,4 +516,15 @@ func TestRouterSearchFallback(t *testing.T) {
 	if !strings.Contains(r3.Summary(), "search->search") {
 		t.Errorf("Summary() = %q, want search->search", r3.Summary())
 	}
+
+	got, err = r3.ForProfile("strong")
+	if err != nil || got.Profile != "strong" || got.Model != "strong-m" {
+		t.Fatalf("r3.ForProfile(strong) = (%+v, %v), want strong/strong-m", got, err)
+	}
+	if _, err := r3.ForProfile("unknown"); err == nil {
+		t.Errorf("expected error for unknown profile")
+	}
+	if _, err := r3.ForProfile(" "); err == nil {
+		t.Errorf("expected error for empty profile")
+	}
 }

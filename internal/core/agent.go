@@ -153,6 +153,35 @@ func (a *Agent) resolveTarget(mode string) (llm.ModelTarget, error) {
 	}, nil
 }
 
+func (a *Agent) resolveTargetForProfile(mode, profileOverride string) (llm.ModelTarget, error) {
+	p := strings.TrimSpace(profileOverride)
+	if p == "" {
+		return a.resolveTarget(mode)
+	}
+	if a.router != nil {
+		return a.router.ForProfile(p)
+	}
+	if a.client == nil {
+		return llm.ModelTarget{}, errors.New("llm client is not configured")
+	}
+	model := ""
+	provider := ""
+	if a.cfg != nil && len(a.cfg.LLM.Models) > 0 {
+		mc, ok := a.cfg.LLM.Models[p]
+		if !ok {
+			return llm.ModelTarget{}, fmt.Errorf("llm profile %q not configured", p)
+		}
+		provider = mc.Provider
+		model = mc.Model
+	}
+	return llm.ModelTarget{
+		Profile:  p,
+		Provider: provider,
+		Model:    model,
+		Client:   a.client,
+	}, nil
+}
+
 func (a *Agent) escalationTarget(mode, currentProfile string) *llm.ModelTarget {
 	if a.router == nil || mode == "llm_wrap" {
 		return nil
@@ -207,7 +236,7 @@ func (a *Agent) runInteractive(ctx context.Context, mode, userMessage string, ex
 // RunAutoJob executes the unified Agent autonomously for a job with mode: "agent",
 // strictly bounding tool-calling rounds by config llm.agent_max_steps_auto.
 func (a *Agent) RunAutoJob(ctx context.Context, job JobMeta, out *ScriptOutput) (Reply, error) {
-	target, err := a.resolveTarget("auto_job")
+	target, err := a.resolveTargetForProfile("auto_job", job.ModelProfile)
 	if err != nil {
 		return Reply{}, err
 	}
@@ -1068,6 +1097,7 @@ func (a *Agent) formatSystemPrompt(mode string, snap promptSnapshot, hasEscalati
 		b.WriteString("  - mode: \"direct\"（そのまま送信）/ \"llm_wrap\"（相棒口調で整形）/ \"agent\"（自律深掘り）\n")
 		b.WriteString("  - priority: \"casual\"（通常通知：おやすみ時間・クールダウン・日次上限の対象）/ \"urgent\"（即時送信：緊急通知やユーザー指定の時刻リマインドなど確実に届ける必要がある場合のみ使用）\n")
 		b.WriteString("- ジョブの送信先制御: meta.allowed_channels に送信を許可する論理チャンネル名のリストを指定できます（先頭が省略時の既定送信先になり、リスト外のチャンネルへの送信は Core がブロックします）。送信先を追加・変更したい場合は meta.allowed_channels を更新して承認を依頼してください。\n")
+		b.WriteString("- ジョブのモデル指定: mode: \"agent\" のジョブは既定で routes.auto_job（通常 fast）で動作します。巡回点検など高度な複合判断が必要なジョブのみ meta.model_profile（例: \"strong\"）を指定でき、承認時に確認されます。\n")
 		b.WriteString("\n## カスタムツール (tools) の作成・活用ルール\n")
 		b.WriteString("- 使い分け: 時間・イベントで自動起動するものや単発リマインドは「ジョブ」、会話中に繰り返し使える汎用的な道具（SQLite読み取り、PDF/CSV解析、集計・変換など）は「カスタムツール」として作成してください。\n")
 		b.WriteString("- 承認済みのカスタムツールは `tool_<tool_id>` としてすでにあなたのツール一覧に並んでいます。同じ機能を作り直さず、既存の `tool_<tool_id>` をそのまま呼び出して活用してください。\n")
@@ -1118,6 +1148,9 @@ func (a *Agent) formatSystemPrompt(mode string, snap promptSnapshot, hasEscalati
 				}
 				if len(j.AllowedChannels) > 0 {
 					fmt.Fprintf(&b, " allowed_channels=[%s]", strings.Join(j.AllowedChannels, ","))
+				}
+				if j.ModelProfile != "" {
+					fmt.Fprintf(&b, " model_profile=%s", j.ModelProfile)
 				}
 				if desc := strings.TrimSpace(j.Description); desc != "" {
 					fmt.Fprintf(&b, " — %s", truncateRunes(desc, 80))

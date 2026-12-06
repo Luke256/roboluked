@@ -90,6 +90,22 @@ func (r *Router) ForMode(mode string) (ModelTarget, error) {
 	return target, nil
 }
 
+// ForProfile resolves an explicitly named model profile (e.g. from a job's meta.model_profile).
+func (r *Router) ForProfile(profile string) (ModelTarget, error) {
+	if r == nil {
+		return ModelTarget{}, errors.New("llm router is nil")
+	}
+	p := strings.TrimSpace(profile)
+	if p == "" {
+		return ModelTarget{}, errors.New("llm profile name must not be empty")
+	}
+	target, ok := r.profiles[p]
+	if !ok {
+		return ModelTarget{}, fmt.Errorf("llm profile %q not configured", p)
+	}
+	return target, nil
+}
+
 // EscalateTarget returns the target profile for dynamic handoff when configured
 // and distinct from currentProfile.
 func (r *Router) EscalateTarget(currentProfile string) (ModelTarget, bool) {

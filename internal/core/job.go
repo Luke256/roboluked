@@ -51,6 +51,7 @@ type JobMeta struct {
 	EnvKeys                []string       `json:"env_keys"`
 	AttachmentIDs          []string       `json:"attachment_ids,omitempty"`
 	AllowedChannels        []string       `json:"allowed_channels,omitempty"`
+	ModelProfile           string         `json:"model_profile,omitempty"`
 	TimeoutSeconds         int            `json:"timeout_seconds"`
 	MaxConsecutiveFailures int            `json:"max_consecutive_failures"`
 	State                  JobState       `json:"state"`
@@ -147,6 +148,22 @@ func ValidateAllowedChannels(channels []string, cfg *config.Config) ([]string, e
 		out = append(out, ch)
 	}
 	return out, nil
+}
+
+// ValidateModelProfile normalizes and validates an optional per-job model profile override.
+// An empty value means "use the default auto_job route". When cfg defines llm.models,
+// any non-empty profile name must exist in cfg.LLM.Models.
+func ValidateModelProfile(profile string, cfg *config.Config) (string, error) {
+	p := strings.TrimSpace(profile)
+	if p == "" {
+		return "", nil
+	}
+	if cfg != nil && len(cfg.LLM.Models) > 0 {
+		if _, ok := cfg.LLM.Models[p]; !ok {
+			return "", fmt.Errorf("model_profile references unknown llm profile %q", p)
+		}
+	}
+	return p, nil
 }
 
 // ValidateJobStatus verifies that status is a recognized JobStatus value.

@@ -185,6 +185,9 @@ func (e *Engine) HandleCommand(ctx context.Context, text string) (bool, string, 
 			if len(j.AllowedChannels) > 0 {
 				fmt.Fprintf(&b, " channels=[%s]", strings.Join(j.AllowedChannels, ","))
 			}
+			if j.ModelProfile != "" {
+				fmt.Fprintf(&b, " model=%s", j.ModelProfile)
+			}
 			if j.State.ConsecutiveFailures > 0 {
 				fmt.Fprintf(&b, " failures=%d", j.State.ConsecutiveFailures)
 			}

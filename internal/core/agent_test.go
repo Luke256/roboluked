@@ -1568,3 +1568,116 @@ func TestAgentRunAutoJobTimelineIncludesSource(t *testing.T) {
 		t.Errorf("expected discord/channel source label in unified auto_job timeline, got:\n%s", userText)
 	}
 }
+
+func TestAgentRunAutoJobUsesJobModelProfileOverride(t *testing.T) {
+	cfg := setupTestEnv(t)
+	cfg.LLM.Models = map[string]config.LLMModelConfig{
+		"fast":   {Provider: "gemini", Model: "fast-model"},
+		"strong": {Provider: "gemini", Model: "strong-model"},
+	}
+	cfg.LLM.Routes.AutoJob = "fast"
+	cfg.LLM.Routes.Escalate = "strong"
+
+	eng, _ := newTestEngine(t, cfg)
+	ctx := context.Background()
+
+	fastMock := &scriptedLLM{
+		responses: []llm.GenerateResponse{
+			{ToolCalls: []llm.ToolCall{{ID: "f1", Name: ToolNameStaySilent}}},
+		},
+	}
+	strongMock := &scriptedLLM{
+		responses: []llm.GenerateResponse{
+			{ToolCalls: []llm.ToolCall{{ID: "s1", Name: ToolNameStaySilent}}},
+		},
+	}
+	router, err := llm.NewRouter(
+		map[string]llm.ModelTarget{
+			"fast":   {Provider: "gemini", Model: "fast-model", Client: fastMock},
+			"strong": {Provider: "gemini", Model: "strong-model", Client: strongMock},
+		},
+		map[string]string{"auto_job": "fast"},
+		"strong",
+	)
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	ag, err := NewAgentWithRouter(eng, router)
+	if err != nil {
+		t.Fatalf("NewAgentWithRouter: %v", err)
+	}
+
+	// 1. Without model_profile, auto_job uses default route ("fast") and exposes escalate_model.
+	if _, err := ag.RunAutoJob(ctx, JobMeta{ID: "light_job", Name: "軽量ジョブ"}, &ScriptOutput{Mode: "agent"}); err != nil {
+		t.Fatalf("RunAutoJob default: %v", err)
+	}
+	if len(fastMock.Requests()) != 1 || len(strongMock.Requests()) != 0 {
+		t.Fatalf("default auto_job calls: fast=%d strong=%d, want 1/0", len(fastMock.Requests()), len(strongMock.Requests()))
+	}
+	hasEscalate := false
+	for _, td := range fastMock.Requests()[0].Tools {
+		if td.Name == ToolNameEscalateModel {
+			hasEscalate = true
+		}
+	}
+	if !hasEscalate {
+		t.Errorf("expected escalate_model tool when auto_job runs on fast")
+	}
+
+	// 2. With model_profile: "strong", auto_job routes directly to strong without calling fast or exposing escalate_model.
+	if _, err := ag.RunAutoJob(ctx, JobMeta{ID: "heartbeat", Name: "自律巡回", ModelProfile: "strong"}, &ScriptOutput{Mode: "agent"}); err != nil {
+		t.Fatalf("RunAutoJob strong: %v", err)
+	}
+	if len(fastMock.Requests()) != 1 || len(strongMock.Requests()) != 1 {
+		t.Fatalf("override auto_job calls: fast=%d strong=%d, want 1/1", len(fastMock.Requests()), len(strongMock.Requests()))
+	}
+	for _, td := range strongMock.Requests()[0].Tools {
+		if td.Name == ToolNameEscalateModel {
+			t.Errorf("strong auto_job should not expose escalate_model to itself")
+		}
+	}
+
+	// 3. Unknown model_profile is rejected on SaveJob / SaveDraftPatch, while valid updates appear in approval summary.
+	if _, err := eng.Jobs().SaveJob(JobMeta{
+		ID:           "bad_profile",
+		Name:         "不正プロファイル",
+		Status:       JobStatusActive,
+		ModelProfile: "missing",
+	}); err == nil {
+		t.Fatalf("expected SaveJob to reject unknown model_profile")
+	}
+	if _, err := eng.Jobs().SaveJob(JobMeta{
+		ID:     "heartbeat",
+		Name:   "自律巡回",
+		Status: JobStatusActive,
+	}); err != nil {
+		t.Fatalf("SaveJob heartbeat: %v", err)
+	}
+	if _, _, err := eng.Jobs().SaveDraftPatch("heartbeat", map[string]any{"model_profile": "strong"}, nil, false); err != nil {
+		t.Fatalf("SaveDraftPatch model_profile: %v", err)
+	}
+	ap, err := eng.Jobs().CreateApprovalRequest(ctx, "heartbeat", "enable strong profile", "{}")
+	if err != nil {
+		t.Fatalf("CreateApprovalRequest: %v", err)
+	}
+	summary := ExtractDraftChangeSummary(ap.PayloadJSON)
+	if summary == nil {
+		t.Fatalf("expected DraftChangeSummary in approval payload")
+	}
+	foundSummary := false
+	for _, ch := range summary.Changes {
+		if strings.Contains(ch, "model_profile: 既定 -> strong") {
+			foundSummary = true
+		}
+	}
+	if !foundSummary {
+		t.Errorf("expected model_profile diff in draft summary, got %+v", summary.Changes)
+	}
+	promoted, err := eng.Jobs().PromoteDraft(ctx, ap.RequestID, "tester")
+	if err != nil {
+		t.Fatalf("PromoteDraft: %v", err)
+	}
+	if promoted.ModelProfile != "strong" {
+		t.Errorf("promoted.ModelProfile = %q, want strong", promoted.ModelProfile)
+	}
+}

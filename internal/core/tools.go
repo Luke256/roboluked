@@ -137,7 +137,7 @@ func NewStandardToolRegistry(eng *Engine, httpClient *http.Client, fetchMaxChars
 			"type": "object",
 			"properties": map[string]any{
 				"job_id":       map[string]any{"type": "string", "description": "Job ID (safe directory name)"},
-				"meta":         map[string]any{"type": "object", "description": "Optional meta.draft.json object or partial patch (name, description, status, triggers [{type:'once'|'schedule'|'event', after, at, on_approve, expr, name}], args, use_db, env_keys, attachment_ids, allowed_channels, timeout_seconds, max_consecutive_failures)"},
+				"meta":         map[string]any{"type": "object", "description": "Optional meta.draft.json object or partial patch (name, description, status, triggers [{type:'once'|'schedule'|'event', after, at, on_approve, expr, name}], args, use_db, env_keys, attachment_ids, allowed_channels, model_profile, timeout_seconds, max_consecutive_failures)"},
 				"script":       map[string]any{"type": "string", "description": "Optional PEP 723 Python script for script.draft.py. Reads JSON input from sys.stdin ({args, context:{trigger, dry_run, attachments}}) — NOT env vars; stdout must print a single JSON object (include notify:true to send notifications)."},
 				"replace_meta": map[string]any{"type": "boolean", "description": "If true, replace meta.draft.json instead of merging into existing job metadata (default false)"},
 			},
@@ -567,6 +567,7 @@ func toolListJobs(eng *Engine) (map[string]any, error) {
 			"env_keys":         meta.EnvKeys,
 			"attachment_ids":   meta.AttachmentIDs,
 			"allowed_channels": meta.AllowedChannels,
+			"model_profile":    meta.ModelProfile,
 			"state":            meta.State,
 			"has_draft":      hasDraft,
 		})
