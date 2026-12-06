@@ -408,3 +408,73 @@ func TestDashboardManagementMutations(t *testing.T) {
 		t.Fatalf("delete job status = %d: %s", rr.Code, rr.Body.String())
 	}
 }
+
+func TestDashboardCrossOriginProtection(t *testing.T) {
+	srv, eng, _, _ := setupTestDashboard(t)
+	h := srv.Handler()
+
+	if _, err := eng.Jobs().SaveJob(core.JobMeta{
+		ID:       "csrf_target",
+		Name:     "CSRF Target",
+		Status:   core.JobStatusActive,
+		Triggers: []core.Trigger{{Type: "schedule", Expr: "*/15 * * * *"}},
+	}); err != nil {
+		t.Fatalf("SaveJob: %v", err)
+	}
+
+	// Cross-site POST via Sec-Fetch-Site is rejected with 403 JSON and does not mutate state.
+	req := httptest.NewRequest(http.MethodPost, "http://pi.tailnet.ts.net:8081/api/jobs/csrf_target/pause", nil)
+	req.Header.Set("Sec-Fetch-Site", "cross-site")
+	req.Header.Set("Origin", "https://evil.example")
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("cross-site POST status = %d, want 403: %s", rr.Code, rr.Body.String())
+	}
+	if !strings.Contains(rr.Header().Get("Content-Type"), "application/json") || !strings.Contains(rr.Body.String(), "cross-origin request rejected") {
+		t.Fatalf("unexpected 403 response: ct=%q body=%s", rr.Header().Get("Content-Type"), rr.Body.String())
+	}
+	if m, _ := eng.Jobs().GetJob("csrf_target"); m.Status != core.JobStatusActive {
+		t.Fatalf("job status changed to %q despite CSRF rejection", m.Status)
+	}
+
+	// Cross-origin DELETE without Sec-Fetch-Site (Origin != Host fallback) is also rejected.
+	req = httptest.NewRequest(http.MethodDelete, "http://100.64.0.1:8081/api/jobs/csrf_target", nil)
+	req.Header.Set("Origin", "https://evil.example")
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("cross-origin DELETE status = %d, want 403: %s", rr.Code, rr.Body.String())
+	}
+
+	// Safe GET navigation from another site (e.g. clicking link from Discord/traQ) remains allowed.
+	req = httptest.NewRequest(http.MethodGet, "http://pi.tailnet.ts.net:8081/", nil)
+	req.Header.Set("Sec-Fetch-Site", "cross-site")
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("cross-site GET / status = %d, want 200", rr.Code)
+	}
+
+	// Same-origin POST via Sec-Fetch-Site succeeds.
+	req = httptest.NewRequest(http.MethodPost, "http://pi.tailnet.ts.net:8081/api/jobs/csrf_target/pause", nil)
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	req.Header.Set("Origin", "http://pi.tailnet.ts.net:8081")
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("same-origin POST status = %d, want 200: %s", rr.Code, rr.Body.String())
+	}
+	if m, _ := eng.Jobs().GetJob("csrf_target"); m.Status != core.JobStatusPaused {
+		t.Fatalf("job status = %q, want paused", m.Status)
+	}
+
+	// Same-origin POST without Sec-Fetch-Site (matching Origin and Host) succeeds.
+	req = httptest.NewRequest(http.MethodPost, "http://100.64.0.1:8081/api/jobs/csrf_target/resume", nil)
+	req.Header.Set("Origin", "http://100.64.0.1:8081")
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("matching Origin POST status = %d, want 200: %s", rr.Code, rr.Body.String())
+	}
+}

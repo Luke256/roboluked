@@ -106,7 +106,12 @@ func (s *Server) Handler() http.Handler {
 	// Static SPA assets from configured staticDir (e.g. ./web/dist or /app/web/dist)
 	mux.HandleFunc("GET /", s.handleStatic)
 
-	return mux
+	csrf := http.NewCrossOriginProtection()
+	csrf.SetDenyHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeError(w, http.StatusForbidden, "cross-origin request rejected")
+	}))
+
+	return csrf.Handler(mux)
 }
 
 func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
