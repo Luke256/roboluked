@@ -2,23 +2,28 @@
 
 ## 1. プロジェクト概要・前提環境
 
-Raspberry Pi 4 上で常駐し、日常の定点観測・情報収集・気配りを自律的に行う個人向けアシスタントを構築する。
-定型処理は LLM を呼ばない軽量な Python スクリプトに任せ、必要なときだけ統一された `Agent`（LLM）が起動して会話・深掘り・スクリプト生成を行う2層構造を採用する。
+Raspberry Pi 4 上で常駐し、日常の定点観測・情報収集・気配りを自律的に行う個人向けアシスタント（`roboluked`）の設計仕様書。
+定型処理は LLM を呼ばない軽量な Python スクリプト（`uv run` + PEP 723）に任せ、会話・深掘り・スクリプト生成が必要なときだけ統一された `Agent`（LLM）を起動する 2 層構造を採用している。
 
 ### 動作環境
 * **ハードウェア:** Raspberry Pi 4 (4GB RAM, ARM64) + USB SSD (512GB)
-* **デプロイ基盤:** Arcane（Docker Compose 管理）上に **1コンテナ** としてデプロイ
+* **デプロイ基盤:** Arcane（Docker Compose 管理）上に **1 コンテナ** としてデプロイ（Go バイナリ + `uv`/Python + ビルド済み管理ダッシュボード SPA を同梱）
 * **利用形態:** シングルユーザー（個人用、`session_id = "global"` 固定）
 
 ---
 
-## 2. 技術スタック・実装制約（厳守事項）
+## 2. 技術スタック・実装制約
 
-* **Core Engine:** Go（最新安定版）
-* **SQLite ドライバ:** CGO 不要の純 Go 実装（`modernc.org/sqlite`）を使用すること（ARM64 クロスビルドを容易にするため）。
-* **ジョブ実行環境:** Python + `uv`（PEP 723 インライン依存管理）。`UV_CACHE_DIR` を永続化する。
-* **アーキテクチャ方針:** モジュラーモノリス / ヘキサゴナル構成（Core とフロントエンドをインターフェースで分離）。ただし過度な抽象化は避け、スクリプト実行は Core 内の共通処理 `RunScript` に集約する。
-* **テスト:** 各マイルストーン完了時に `go test ./...` がすべて通る状態を維持する。
+* **Core Engine:** Go（`go.mod` 準拠、`CGO_ENABLED=0` で ARM64 クロスビルド可能）
+* **SQLite ドライバ:** CGO 不要の純 Go 実装（`modernc.org/sqlite`）
+* **ジョブ／カスタムツール実行環境:** Python + `uv`（PEP 723 インライン依存管理）。`UV_CACHE_DIR` を SSD へ永続化する
+* **チャットフロントエンド:**
+  * Discord（`github.com/bwmarrin/discordgo`）
+  * traQ（`github.com/traPtitech/traq-ws-bot` + `github.com/traPtitech/go-traq`、旧 `traQRoboLuke` 互換マルコフ連鎖用に `github.com/ikawaha/kagome/v2` + IPA 辞書を統合）
+* **管理用ダッシュボード:** SolidJS + Vite+（`web/`）でビルドした静的 SPA を Go の `dashboard` HTTP サーバーから同一ポートで配信
+* **LLM クライアント:** `internal/llm`（現在は Gemini generateContent REST API を実装。`serviceTier`・Google Search Grounding・`thoughtSignature` 保持・指数バックオフリトライ対応）
+* **アーキテクチャ方針:** モジュラーモノリス / ヘキサゴナル構成（Core とフロントエンドを `FrontendSink` 等のポートで分離）。スクリプト実行は Core 内の共通処理 `RunScript` / `RunToolScript`（内部共通関数 `runPythonSandbox`）に集約する
+* **テスト:** `go test ./...` が全パッケージでパスする状態を維持する
 
 ---
 
@@ -27,30 +32,33 @@ Raspberry Pi 4 上で常駐し、日常の定点観測・情報収集・気配�
 ```text
 ./
 ├── data/
-│   ├── config.yaml           # Core設定ファイル（シークレット以外の設定）
-│   ├── core.db               # Core専用SQLite（会話ログ・記憶・承認・実行履歴・添付キャッシュ）
-│   ├── job_secrets.env       # ジョブに貸し出してよい外部APIキー群（Core用とは分離）
-│   └── attachments/          # 受信添付ファイルの短期キャッシュ（TTL・件数上限で自動掃除）
-├── uv-cache/                 # uvのパッケージキャッシュ（SSD永続化）
+│   ├── config.yaml           # Core 設定ファイル（シークレット以外の設定）
+│   ├── core.db               # Core 専用 SQLite（会話ログ・記憶・承認・実行履歴・添付・トレース・リマインダー）
+│   ├── job_secrets.env       # ジョブ／カスタムツールへ貸し出す外部 API キー群（Core 用環境変数とは分離）
+│   ├── attachments/          # 受信添付ファイルの短期キャッシュ（TTL・件数上限で自動掃除）
+│   ├── traq_messages.db      # traQ マルコフ連鎖専用 SQLite（traq.markov.enabled 時のみ、core.db とは分離）
+│   └── stamps.txt            # kagome ユーザー辞書（任意、traq.markov.user_dict_path）
+├── uv-cache/                 # uv のパッケージ・Python キャッシュ（SSD 永続化）
+├── web/dist/                 # ビルド済み管理用ダッシュボード SPA（コンテナ内では /app/web/dist）
 ├── jobs/
 │   └── <job_id>/
 │       ├── meta.json         # 本番メタデータ（トリガー・権限・状態等）
 │       ├── meta.draft.json   # 変更案メタデータ（承認前）
-│       ├── meta.json.prev    # 直前の本番メタデータ（簡易ロールバック用）
-│       ├── script.py         # 本番スクリプト（PEP 723形式）
+│       ├── meta.json.prev    # 直前の本番メタデータ（ロールバック用）
+│       ├── script.py         # 本番スクリプト（PEP 723 形式）
 │       ├── script.draft.py   # 下書き・修正案（承認前）
 │       ├── script.py.prev    # 直前の本番スクリプト
-│       ├── data.db           # ジョブ専用SQLite（use_db: true のときのみ使用）
-│       └── last_run.log      # 直近の実行ログ（stdout / stderr）
+│       ├── data.db           # ジョブ専用 SQLite（use_db: true のときのみ使用）
+│       └── last_run.log      # 直近の本番実行ログ（stdout / stderr）
 └── tools/
     └── <tool_id>/
-        ├── meta.json         # 本番メタデータ（parameters JSON Schema・accepts_attachments・env_keys等）
+        ├── meta.json         # 本番メタデータ（parameters JSON Schema・accepts_attachments・env_keys 等）
         ├── meta.draft.json   # 変更案メタデータ（承認前）
         ├── meta.json.prev    # 直前の本番メタデータ（ロールバック用）
-        ├── script.py         # 本番スクリプト（PEP 723形式）
+        ├── script.py         # 本番スクリプト（PEP 723 形式）
         ├── script.draft.py   # 下書き・修正案（承認前）
         ├── script.py.prev    # 直前の本番スクリプト
-        └── last_run.log      # 直近の実行ログ（stdout / stderr）
+        └── last_run.log      # 直近の本番実行ログ（stdout / stderr）
 ```
 
 ---
@@ -58,30 +66,44 @@ Raspberry Pi 4 上で常駐し、日常の定点観測・情報収集・気配�
 ## 4. システムアーキテクチャ
 
 ```text
-[Discord / Web UI / Webhook]
+[Discord / traQ / Webhook / Admin Dashboard (Web UI & API)]
    │  ▲
-   │  └── FrontendSink (通知・承認リクエスト配信 / Dispatcher経由)
+   │  └── FrontendSink (通知・承認リクエスト配信 / Dispatcher 経由)
    ▼
-CoreAPI (Engine)
-   ├── 定型コマンド (/jobs, /pause, /run, 承認操作等) ──▶ Coreが直接処理（LLM不使用）
-   ├── 会話・自律深掘り ────────────────────────────────▶ 統一 Agent (LLM + ToolRegistry)
-   └── トリガー発火 (schedule / once / event / next_run) ──▶ RunScript(ctx, job, input)
-                                                               └── uv run script.py
+Core Engine (`internal/core`)
+   ├── 定型コマンド (/jobs, /pause, /run, /tools, /reminders, 承認操作等) ──▶ Core が直接処理（LLM 不使用）
+   ├── 会話・自律深掘り・整形 ──────────────────────────────────────────────▶ 統一 Agent (LLM Router + ToolRegistry)
+   ├── リマインダータイマー ────────────────────────────────────────────────▶ Dispatcher 経由で直接通知（LLM 不使用）
+   ├── カスタムツール呼び出し (`tool_<id>`) ────────────────────────────────▶ RunToolScript(ctx, tool, input)
+   └── ジョブ発火 (schedule / once / event / next_run / manual) ───────────▶ RunScript(ctx, job, input)
+                                                                                 └── uv run --no-project --quiet script.py
 ```
 
 ### 主要コンポーネント
-* **`Engine` (`CoreAPI`):** フロントエンドからの唯一の入口。コマンド処理・会話・承認・イベント発火（`EmitEvent`）の調整。
-* **`Agent`:** チャット起動・ジョブ起動（`mode: "agent"`）で共通の単一実体。記憶参照、プロンプト構築、Tool Calling ループを担当。
-* **`JobManager`:** ジョブのライフサイクル管理、ドラフト昇格、`approvals` の冪等性管理、連続失敗カウント。
-* **`Scheduler`:** `schedule`（cron / `@every`）、`once`、`next_run` の発火管理と多重起動防止。
-* **`RunScript`:** 環境変数隔離、タイムアウト・出力サイズ制限（最大1MB）、ドライラン用 `data.db` 一時コピー、`stdin`/`stdout` JSON 変換。
-* **`Dispatcher`:** 複数 `FrontendSink` への配信、抽象チャンネル解決、おやすみ時間帯・クールダウン制御。
+* **`Engine` (`internal/core`):** フロントエンドからの唯一の入口。定型コマンド、会話受付、承認、イベント発火（`EmitEvent`）、ジョブ／カスタムツール実行、リマインダータイマーの調整。
+* **`Agent`:** 対話（`chat` / `ambient_chat`）・自律ジョブ（`auto_job`）・整形（`llm_wrap`）・検索サブ呼び出し（`search`）を担う統一実体。記憶参照、継続チャットセッションキャッシュ、プロンプト構築、Tool Calling ループ、モデル動的エスカレーション、実行トレース記録（`agent_traces`）を担当。
+* **`JobManager`:** ジョブ（`jobs/<id>/`）のライフサイクル管理、ドラフト保存・ハッシュ検証・昇格、`approvals` の原子的更新、`.prev` ロールバック、連続失敗カウント。
+* **`CustomToolManager`:** カスタムツール（`tools/<id>/`）のライフサイクル管理、JSON Schema 検証、ドラフト昇格（`approvals.job_id = "tool:<tool_id>"`）、有効化／無効化、`.prev` ロールバック。
+* **`AttachmentManager`:** 受信添付ファイルのストリーミング保存（SHA-256 計算・サイズ上限・TTL/件数上限クリーンアップ）、バイナリ判定、テキスト部分読み取り。
+* **`Scheduler`:** `schedule`（cron / `@every`）、`once`、`state.next_run_at` の発火管理。ジョブ単位の多重起動防止は `Engine` の `running` マップで行う。
+* **`RunScript` / `RunToolScript`:** 環境変数ホワイトリスト隔離、タイムアウト・プロセスグループ強制終了、出力サイズ制限（最大 1MB）、ドライラン用 `data.db` SQLite Backup API スナップショット、添付ファイルの使い捨て一時コピー配置、`stdin`/`stdout` JSON 変換。
+* **`Dispatcher`:** 複数 `FrontendSink` への配信、論理チャンネル解決、おやすみ時間帯・クールダウン・日次上限制御（`Engine` 側 `casualDispatchMu` と連携して並列 `casual` 通知のレースを防止）。
+
+### CLI 起動モード（`cmd/roboluked`）
+* `-config <path>`: 設定ファイルパス（既定 `./data/config.yaml`、未存在時はデフォルト設定で起動）
+* `-dashboard-only`: チャットフロントエンド・スケジューラ・Webhook を起動せず、管理用ダッシュボード HTTP サーバーのみ起動
+* `-dashboard-addr <addr>`: `dashboard.listen_addr` を上書き（例: `127.0.0.1:8081`）
+* `-dashboard-static-dir <dir>`: `dashboard.static_dir` を上書き（例: `./web/dist`）
 
 ---
 
 ## 5. 設定ファイル仕様（`./data/config.yaml`）
 
-Core 自身のシークレット（`DISCORD_BOT_TOKEN`, `LLM_API_KEY`, `WEBHOOK_TOKEN`）は環境変数から読み込む。
+Core 自身のシークレットは環境変数から読み込む（`config.yaml` には記載しない）：
+* `DISCORD_BOT_TOKEN`: Discord Bot トークン（`discord.enabled: true` 時に必須）
+* `TRAQ_BOT_ACCESS_TOKEN`: traQ WebSocket Bot アクセストークン（`traq.enabled: true` 時に必須）
+* `LLM_API_KEY`: Gemini API キー（未設定時は Agent のみ無効化し、定型コマンドと `direct` ジョブは稼働）
+* `WEBHOOK_TOKEN`: Webhook 認証トークン（`webhook.enabled: true` 時に必須）
 
 ```yaml
 timezone: "Asia/Tokyo"
@@ -89,42 +111,48 @@ timezone: "Asia/Tokyo"
 paths:
   data_dir: "./data"
   jobs_dir: "./jobs"
-  tools_dir: "./tools"
+  tools_dir: "./tools"              # 省略時は data_dir の親配下の ./tools
   uv_cache_dir: "./uv-cache"
   job_secrets_file: "./data/job_secrets.env"
 
 llm:
-  daily_call_limit: 100         # APIコスト暴走防止のサーキットブレーカー（全モデル合算）
-  agent_max_steps_chat: 20      # チャット時の最大ツール実行ラウンド数（並列ツール呼び出しは1ラウンド）
-  agent_max_steps_auto: 5       # 自律起動(mode: "agent")時の最大ツール実行ラウンド数
-  models:                       # 名前付きモデルプロファイル
+  daily_call_limit: 100             # 1 日の最大呼び出し回数（全モデル合算、0 以下で無制限）
+  agent_max_steps_chat: 20          # チャット時の最大ツール実行ラウンド数（並列ツール呼び出しは 1 ラウンド）
+  agent_max_steps_auto: 5           # 自律起動 (mode: "agent") 時の最大ツール実行ラウンド数
+  models:                           # 名前付きモデルプロファイル（現在 provider は "gemini" のみ）
     fast:
       provider: "gemini"
       model: "gemini-3.5-flash-lite"
     strong:
       provider: "gemini"
-      model: "gemini-3.8-flash"
-  routes:                       # 用途別割り当て（省略した用途はすべて "fast"、escalate は省略時無効）
+      model: "gemini-4-hydrogen"
+    strong_flex:                    # 任意: 応答速度を問わない自律ジョブ向け
+      provider: "gemini"
+      model: "gemini-4-hydrogen"
+      service_tier: "flex"          # "standard" (既定) | "flex" (タイムアウト 5 分に自動延長) | "priority"
+  routes:                           # 用途別割り当て（省略時は "fast"、escalate は省略時無効）
     chat: "fast"
     ambient_chat: "fast"
     auto_job: "fast"
     llm_wrap: "fast"
-    search: "fast"              # web_search ツールの Google 検索用モデル
-    escalate: "strong"          # 複雑な相談・コード生成時の動的ハンドオフ先
+    search: "fast"                  # web_search ツールの Google 検索用モデル
+    escalate: "strong"              # 複雑な相談・コード生成時の動的ハンドオフ先
 
 bot:
-  names: ["相棒", "アシスタント"] # メンション以外に反応する呼び名
-  history_limit: 30             # 現在のフロントエンドからプロンプトに含める直近メッセージ件数
-  cross_frontend_history_limit: 10 # 他フロントエンドから参考枠として含める直近メッセージ件数
-  history_max_age_hours: 24     # プロンプトに含めるメッセージの最大経過時間
+  names: ["ろぼるーく", "るーく"]   # メンション以外に反応する呼び名（既定: ["相棒", "アシスタント"]）
+  history_limit: 30                 # 現在のフロントエンドからプロンプトに含める直近メッセージ件数
+  cross_frontend_history_limit: 10  # 他フロントエンドから参考枠として含める直近メッセージ件数（0 で無効）
+  history_max_age_hours: 24         # プロンプトに含めるメッセージの最大経過時間
+  chat_session_ttl_minutes: 5       # 暗黙キャッシュ向け継続チャットセッションの TTL（0 で無効）
+  chat_session_max_turns: 10        # 継続チャットセッションの最大連続ターン数
 
-channels:                       # 論理チャンネル定義（フロントエンド＋実チャンネルID＋Discord用受信設定）
+channels:                           # 論理チャンネル定義（単一ターゲットまたは targets 配列で複数配信可）
   discord_main:
     description: "Discord メイン"
     frontend: discord
     channel_id: "123456789012345678"
-    listen: true
-    always_respond: false
+    listen: true                    # 会話受付（always_respond: true なら自動有効）
+    always_respond: false           # true ならメンション無しでも Agent が reply/react/silent を判断
   traq_times:
     description: "traQ 分報"
     frontend: traq
@@ -134,54 +162,89 @@ channels:                       # 論理チャンネル定義（フロントエ�
     frontend: discord
     channel_id: "123456789012345678"
     listen: false
+  ops_log:
+    description: "定期ログ・システム異常通知"
+    frontend: discord
+    channel_id: "123456789012345678"
+    listen: false
+  # broadcast_example:              # targets を使うと複数フロント／チャンネルへ同時配信可能
+  #   targets:
+  #     - frontend: discord
+  #       channel_id: "123456789012345678"
+  #     - frontend: traq
+  #       channel_id: "00000000-0000-0000-0000-000000000000"
 
 dispatcher:
   quiet_hours:
     enabled: true
     start: "23:00"
     end: "07:00"
-  casual_cooldown_minutes: 120  # casual通知間の最小間隔
-  casual_daily_limit: 5         # casual通知の1日上限
-  default_channel: "discord_main"
-  approval_channel: "approval"
-  system_log_channel: "discord_main"
+  casual_cooldown_minutes: 120      # casual 通知間の最小間隔（分）
+  casual_daily_limit: 5             # casual 通知の 1 日上限
+  default_channel: "discord_main"   # 未指定時の既定論理チャンネル
+  approval_channel: "approval"      # 承認リクエストの固定送信先
+  system_log_channel: "ops_log"     # broken・期限切れ once・不正チャンネル遮断等のシステム通知先
+  urgent_channel: "ops_log"         # urgent 通知の既定先
 
 discord:
   enabled: true
-  allowed_user_ids: []
+  allowed_user_ids: []              # 操作・会話・承認を許可する Discord ユーザー ID
 
 traq:
   enabled: false
   origin: "wss://q.trap.jp"
-  allowed_user_ids: []
-  llm_trigger_words: []
+  allowed_user_ids: []              # 本人（LLM 起動・コマンド・記憶対象）の traQ ユーザー UUID
+  llm_trigger_words: []             # 本人が traQ で LLM を起動する特定ワード
+  allow_direct_messages: true
+  startup_channel_id: ""            # 起動／終了挨拶・ヘルスチェック送信先（任意）
+  startup_message: ":okita-nya:"
+  shutdown_message: ":zzz:"
   markov:
-    enabled: false
+    enabled: false                  # 旧 traQRoboLuke 互換のマルコフ学習・気まぐれ投稿・にゃーん応答
     messages_db_path: "./data/traq_messages.db"
+    user_dict_path: "./data/stamps.txt"
+    owner_user_id: ""               # 省略時は allowed_user_ids[0]
+    health_check_channel_id: ""     # 省略時は startup_channel_id（未設定時は発言元チャンネル）
+    calling_triggers: ["ろぼるーく", "@BOT_roboluke"]
+    random_reply_percent: 10
+    max_tokens: 50
+    meow_enabled: true
 
 webhook:
-  enabled: true
+  enabled: false
   listen_addr: ":8080"
-  event_debounce_seconds: 60    # 同一イベント連打防止
+  event_debounce_seconds: 60        # 同一イベント連打防止
+
+dashboard:
+  enabled: false
+  listen_addr: ":8081"
+  static_dir: "./web/dist"
 
 runner:
   default_timeout_seconds: 60
-  max_output_bytes: 1048576     # stdout/stderr の読み取り上限 (1MB)
-  min_next_run_seconds: 60      # next_run の最短間隔下限
-  fallback_retry_minutes: 60    # 自己スケジュール型ジョブ異常終了時の再予約間隔
-  max_event_depth: 3            # emit_events の連鎖ループ防止
+  max_output_bytes: 1048576         # stdout/stderr の読み取り上限 (1MB)
+  min_next_run_seconds: 60          # next_run の最短間隔下限
+  fallback_retry_minutes: 60        # 自己スケジュール型ジョブ異常終了時の再予約間隔
+  max_event_depth: 3                # emit_events の連鎖ループ防止
 
 attachments:
-  max_file_size_bytes: 26214400 # 1ファイル上限 (25MB)
-  max_per_message: 5            # 1メッセージあたりの最大添付数
-  ttl_hours: 24                 # 短期キャッシュ保持時間
-  max_cached_files: 20          # 短期キャッシュ最大保持件数
-  read_max_chars: 8000          # read_attachment 1回あたりの最大読み取り文字数
+  dir: ""                           # 省略時は <data_dir>/attachments
+  max_file_size_bytes: 26214400     # 1 ファイル上限 (25MB)
+  max_per_message: 5                # 1 メッセージあたりの最大添付数
+  ttl_hours: 24                     # 短期キャッシュ保持時間
+  max_cached_files: 20              # 短期キャッシュ最大保持件数
+  read_max_chars: 8000              # read_attachment 1 回あたりの最大読み取り文字数
+
+agent_trace:
+  enabled: true                     # agent_traces テーブルへの記録有無
+  max_records: 500                  # 最大保持件数（0 で上限なし）
+  retention_days: 30                # 保持日数（0 で期限なし）
+  max_field_chars: 16000            # 1 ステップ内のテキスト／ツール入出力の最大保存文字数
 ```
 
 ---
 
-## 6. ジョブ仕様（`meta.json`）
+## 6. ジョブ仕様（`jobs/<job_id>/meta.json`）
 
 ### スキーマ例
 ```json
@@ -200,7 +263,9 @@ attachments:
   },
   "use_db": false,
   "env_keys": ["WEATHER_API_KEY"],
+  "attachment_ids": [],
   "allowed_channels": ["discord_main", "traq_times"],
+  "model_profile": "strong_flex",
   "timeout_seconds": 30,
   "max_consecutive_failures": 3,
   "state": {
@@ -213,56 +278,114 @@ attachments:
 }
 ```
 
+* `allowed_channels`（任意）: 指定した論理チャンネル以外への通知要求をブロックし、`system_log_channel` へ警告通知する。
+* `model_profile`（任意）: `mode: "agent"` で起動する際に `llm.routes.auto_job` の代わりに使う名前付きモデルプロファイル（`llm.models` に定義済みであること）。
+* `attachment_ids`（任意）: ジョブが参照するキャッシュ済み添付ファイル ID 配列。`dry_run` では実ファイルを渡さず、承認後の本番実行時のみ `runTmpDir/attachments/` へ使い捨てコピーを配置して `context.attachments` で渡す。
+
 ### ステータス遷移
 * `draft`: 下書き作成直後（未承認・実行されない）
 * `active`: 稼働中
 * `paused`: 一時停止
-* `broken`: 連続失敗上限に到達し自動停止
+* `broken`: 連続失敗上限（既定 3 回）に到達し自動停止
 * `archived`: 単発（`once`）完了後または廃止
 
 ### トリガー仕様（`triggers` 配列）
-* **`schedule`**: `expr` に cron 式（`"0 7 * * *"`）またはインターバル（`"@every 30m"`）を指定。
-* **`once`**: 登録時は `after`（例：`"30m"`）、`at`（ISO8601）、または `on_approve: true`（承認直後に即時実行）を受け付け、本番昇格時に必ず絶対時刻 `at` へ変換して記録する。`once` のみのジョブは実行成功後に自動削除される（実行履歴は `core.db` の `job_runs` / `messages` に残り、失敗時のみ原因確認・修正のためディレクトリを保持する）。
-  * **再起動時の期限切れ `once`:** 予定時刻を過ぎていた場合、遅延1時間以内なら即実行、それ以上なら遅延通知のみ出して自動削除（起動時に既存の `archived` な `once` 専用ジョブも自動掃除）。
-* **`attachment_ids`（任意）**: ジョブが参照を要求するキャッシュ済み添付ファイル ID 配列。`dry_run` では実ファイルを渡さず、承認後の本番実行時のみ `runTmpDir/attachments/` へ読み取り専用コピーを配置して `context.attachments` で渡す。
-* **`event`**: `name`（例：`"home.arrived"`）を指定。Webhook または他ジョブの `emit_events` で発火。
+* **`schedule`**: `expr` に 5 フィールド cron 式（`"0 7 * * *"`）、ディスクリプタ（`@daily` 等）、またはインターバル（`"@every 30m"`）を指定。
+* **`once`**: 登録時は `after`（例: `"30m"`）、`at`（RFC3339）、または `on_approve: true`（承認直後に即時実行）のいずれか 1 つを指定し、本番昇格時に必ず絶対時刻 `at` へ変換して記録する。`once` のみのジョブは実行成功後にディレクトリごと自動削除される（実行履歴は `core.db` の `job_runs` / `messages` に残り、失敗時のみ原因確認・修正のため保持）。
+  * **再起動時の期限切れ `once`:** 予定時刻を過ぎていた場合、遅延 1 時間以内なら即実行、それ以上なら遅延通知を出して自動削除（起動時に既存の `archived` な `once` 専用ジョブも自動掃除）。
+* **`event`**: `name`（例: `"home.arrived"`）を指定。Webhook または他ジョブの `emit_events` で発火。
 
-### ドラフト昇格（承認時）
-1. `approvals` テーブルで `status == 'pending'` を確認し、原子的（トランザクション）に `approved` へ更新（複数フロントからの二重承認を防止）。
-2. 既存の `script.py` / `meta.json` があれば `*.prev` へ退避。
-3. `script.draft.py` / `meta.draft.json` を本番ファイルへリネームし、スケジューラへ反映。
+### ドラフト昇格・破棄・ロールバック
+1. 承認依頼時に `script.draft.py` / `meta.draft.json` の SHA-256 ハッシュと変更サマリを `approvals.payload_json` に保存する。
+2. 承認時は `approvals` テーブルで `status == 'pending'` を確認しつつハッシュ一致を検証（改変されていたら `ErrDraftChanged` で拒否）し、トランザクションで原子的に `approved` へ更新して二重承認を防止する。
+3. 既存の `script.py` / `meta.json` があれば `*.prev` へ退避し、ドラフトファイルを本番へ昇格して `Scheduler` へ反映する。
+4. `discard_draft`（またはダッシュボードの破棄操作）でドラフトファイルを削除し、紐づく `pending` 承認を `revised` へ更新する。
+5. `rollback` で `*.prev` から直前の本番状態へ復元する。
 
 ---
 
-## 7. ジョブ実行プロトコル（`RunScript`）
+## 7. カスタムツール仕様（`tools/<tool_id>/meta.json`）
 
-### 入力（Core → ジョブ）
-* **環境変数（ホワイトリスト方式）:** 親プロセス（Core）の環境変数は一切継承しない。以下のみ渡す。
-  * 最小実行環境: `PATH`, `TZ`, `UV_CACHE_DIR`, `HOME`（一時ディレクトリ等）
-  * Core 自動注入: `JOB_ID`, `JOB_DB_PATH`（`use_db: true` の場合のみ）
-  * 許可シークレット: `meta.json` の `env_keys` に列挙されたキーのみ `job_secrets.env` から抽出して注入
-* **ドライラン時の DB 保護:** `dry_run: true` かつ `use_db: true` の場合、本番 `data.db` を一時ファイルへコピーし、そのパスを `JOB_DB_PATH` として渡す。実行後に一時ファイルを破棄する。
+Agent が対話・自律処理中に直接呼び出せる再利用可能な Python ツール。承認済みかつ `status == "active"` のカスタムツールは、自動的に `tool_<tool_id>` という Function Calling ツールとして LLM に公開される。
+
+### スキーマ例
+```json
+{
+  "id": "sqlite_query",
+  "name": "SQLite 読み取りクエリ",
+  "description": "添付された SQLite DB に読み取り専用クエリを実行して結果を返す",
+  "status": "active",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "query": { "type": "string", "description": "SELECT 文" }
+    },
+    "required": ["query"]
+  },
+  "accepts_attachments": true,
+  "env_keys": [],
+  "timeout_seconds": 30,
+  "created_at": "2026-12-05T12:00:00+09:00",
+  "updated_at": "2026-12-05T12:00:00+09:00"
+}
+```
+
+* **`id` 制約:** `^[a-z][a-z0-9_]{0,47}$`（安全なディレクトリ名かつ LLM 関数名サフィックス）。
+* **ステータス:** `draft` / `active` / `disabled`。
+* **承認・ライフサイクル:** ジョブと同じドラフト → `dry_run_tool` → `request_tool_approval` → 承認昇格・`*.prev` ロールバックの仕組みを持つ。`approvals.job_id` には `"tool:<tool_id>"` を格納してジョブと区別する。
+* **`accepts_attachments`:** `true` のツールのみ呼び出し時の `attachment_ids` 引数を受け付け、本番実行時に一時コピーした添付ファイルのパスを `context.attachments` として渡す。
+
+---
+
+## 8. スクリプト実行プロトコル（`RunScript` / `RunToolScript`）
+
+ジョブ（`RunScript`）とカスタムツール（`RunToolScript`）は共通の `runPythonSandbox` 経由で `uv run --no-project --quiet <script>` を実行する。
+
+### 入力（Core → スクリプト）
+* **環境変数（ホワイトリスト方式）:** 親プロセス（Core）の環境変数は継承しない。以下のみ渡す。
+  * 最小実行環境: `PATH`, `TZ`, `UV_CACHE_DIR`, `UV_PYTHON_INSTALL_DIR`（`<uv_cache_dir>/python`）, `HOME`（実行ごとの一時ディレクトリ）
+  * Windows のみ追加: `USERPROFILE`, `TEMP`, `TMP`, `SYSTEMROOT`
+  * Core 自動注入: ジョブは `JOB_ID`（および `use_db: true` 時のみ `JOB_DB_PATH`）、カスタムツールは `TOOL_ID`
+  * 許可シークレット: `meta.json` の `env_keys` に列挙されたキーのみ `job_secrets.env` から抽出して注入（予約済みシステム変数名は拒否）
+* **作業ディレクトリ:** 本番は `<jobs|tools>/<id>/`、`dry_run` は実行ごとの一時ディレクトリ。
+* **ドライラン時の保護:**
+  * `use_db: true` の場合、本番 `data.db` を SQLite Backup API で一時ディレクトリへスナップショット複製し、そのパスを `JOB_DB_PATH` として渡す（終了後に破棄）。
+  * `attachment_ids` があっても `dry_run` では実ファイルをステージせず、`available: false`・`path: ""` のメタ情報のみ渡す。本番実行時のみ `runTmpDir/attachments/<id>/<filename>` へ使い捨てコピー（`0o600`、SQLite WAL 添付にも対応しつつ `data/attachments/` 本体から隔離）を配置する。
+* **タイムアウト・出力制限:** タイムアウト超過時はプロセスグループごと強制終了する。`stdout` / `stderr` はそれぞれ `runner.max_output_bytes`（既定 1MB）で打ち切り、本番実行時のみ `last_run.log` へ保存する。
 * **`stdin`（JSON）:**
-  ```json
-  {
-    "args": { "city": "Tokyo", "threshold": 50 },
-    "context": {
-      "trigger": "schedule",
-      "event_name": "",
-      "event_payload": null,
-      "dry_run": false
+  * ジョブ:
+    ```json
+    {
+      "args": { "city": "Tokyo", "threshold": 50 },
+      "context": {
+        "trigger": "schedule",
+        "event_name": "",
+        "event_payload": null,
+        "dry_run": false,
+        "attachments": []
+      }
     }
-  }
-  ```
+    ```
+  * カスタムツール:
+    ```json
+    {
+      "args": { "query": "SELECT COUNT(*) FROM items" },
+      "context": {
+        "dry_run": false,
+        "attachments": []
+      }
+    }
+    ```
 
-### 出力（ジョブ → Core）
-* **正常終了（`exit 0`）:** `stdout` に以下の JSON のみを出力する（デバッグログは `stderr` へ）。
+### 出力（スクリプト → Core）
+* **ジョブ正常終了（`exit 0`）:** `stdout` に以下の JSON オブジェクトのみを出力する（デバッグログは `stderr` へ）。
   ```json
   {
     "notify": true,
     "mode": "direct",
     "priority": "casual",
-    "channel": "default",
+    "channel": "discord_main",
+    "channels": ["discord_main", "traq_times"],
     "message": "夕方から雨予報（70%）だよ。",
     "data": { "rain_prob": 70 },
     "memory_note": {
@@ -276,22 +399,31 @@ attachments:
   }
   ```
   * `mode`:
-    * `"direct"`: `message` をそのまま送信（LLM不使用）。送信と同時に `messages` テーブルへ `role='job_notification'` として記録。
-    * `"llm_wrap"`: `data` を LLM に渡して相棒口調に整形して送信。
-    * `"agent"`: 統一 `Agent` を自律起動（最大ステップ数制限あり、不要なら `silent` 終了可）。
-  * `next_run`: 指定があれば `after` / `at` を絶対時刻へ変換して `meta.json` の `state.next_run_at` に永続化し、スケジューラへ予約（`min_next_run_seconds` 未満は切り上げ）。
-* **異常終了（`exit != 0`）:** `stderr` を `last_run.log` と `job_runs` に記録し、`consecutive_failures` を加算。上限到達で `broken` にして `urgent` 通知。自己スケジュール型ジョブが `broken` 未満で落ちた場合は `fallback_retry_minutes` 後に再予約。
+    * `"direct"`（既定）: `message`（未指定なら `data` の JSON）をそのまま送信（LLM 不使用）。送信成功時に `messages` へ `role='job_notification'` として記録。
+    * `"llm_wrap"`: `data` / `message` を LLM に渡して相棒口調に整形して送信（失敗時は生メッセージへフォールバック）。
+    * `"agent"`: 統一 `Agent` を自律起動（`agent_max_steps_auto` 制限あり、不要なら `stay_silent` で無通知終了可）。
+  * `channel` / `channels`: 単一または複数の論理チャンネルを指定可能（`allowed_channels` で制限）。
+  * `next_run`: `after` / `at` を絶対時刻へ変換して `meta.json` の `state.next_run_at` に永続化し、スケジューラへ予約（`min_next_run_seconds` 未満は切り上げ）。
+* **ジョブ異常終了（`exit != 0`）:** `stderr` を `last_run.log` と `job_runs` に記録し、`consecutive_failures` を加算。上限到達で `broken` にして `urgent` 通知。自己スケジュール型ジョブが `broken` 未満で落ちた場合は `fallback_retry_minutes` 後に再予約。
+* **カスタムツール正常終了（`exit 0`）:** `stdout` の任意の JSON オブジェクトをそのまま LLM のツール結果として返す（通知配信やスケジュール変更は行わない）。
 
 ---
 
-## 8. 統一 Agent・チャット・通知の振る舞い
+## 9. 統一 Agent・チャット・通知の振る舞い
 
 ### チャットの振り分け
-1. **定型コマンド（`/jobs`, `/pause <id>`, `/resume <id>`, `/archive <id>`, `/delete <id>`, `/rollback <id>`, `/run <id>`, `/tools`, `/tool <disable|enable|rollback|delete> <id>`, `/reminders`, `/reminder cancel <id>`, 承認ボタン）:** Core が直接処理（LLM 障害時の緊急停止弁）。
-2. **メンション または `bot.names` を含む発言:** `messages` に保存後、`Agent` を起動して応答。
-3. **それ以外の通常発言:** LLM は呼ばず、`messages` テーブルに静かに記録してスルー。
+1. **定型コマンド（LLM 不使用・常時反応チャンネルでも Agent に流さない）:**
+   * `/jobs`
+   * `/pause <id>`, `/resume <id>`, `/archive <id>`, `/delete <id>`, `/rollback <id>`, `/run <id>`
+   * `/tools`, `/tool <disable|enable|rollback|delete> <id>`
+   * `/reminders`, `/reminder cancel <id>`
+   * 承認ボタン操作（Approve / Reject）
+2. **Agent 起動条件:**
+   * **Discord:** `allowed_user_ids` に含まれるユーザーからのメンションまたは `bot.names` を含む発言（`chat` モード）。`channels.<name>.always_respond: true` のチャンネルではメンション無し発言も `ambient_chat` モードで評価する。
+   * **traQ:** `allowed_user_ids` の本人による `traq.llm_trigger_words` 一致発言（または DM 許可時）。
+3. **それ以外の本人発言:** LLM は呼ばず、`messages` テーブルへサイレント記録する。同一チャンネルの第三者・他 Bot 発言は `core.db` へ永続化せず、メモリ内の短期チャンネルコンテキスト（最大 20 件）としてのみ参照する。
 
-### Agent の応答アクション
+### Agent の応答アクション・ターン内フィードバック・モデル移譲
 ```go
 type Reply struct {
     Action   string // "reply", "react", "silent"
@@ -299,60 +431,84 @@ type Reply struct {
     Reaction string // Action == "react" のとき（例: "👍"）
 }
 ```
-* 通常返信（`reply`）は JSON で包まず通常のプレーンテキストとして返す。
-* リアクションのみ（`react`）および沈黙終了（`silent`）はそれぞれ終端ツール `react_message` / `stay_silent` を呼び出して表現する（`auto_job` では `stay_silent` のみ提供）。
-* **ターン内フィードバック（`OnWorking` / `OnInterimMessage`、`notify_progress`）:** 即答・`react_message`・`stay_silent` ではフロントエンドへ余計な表示を出さず、実作業（通常ツール実行・`escalate_model`・`/run`）に入ったタイミングで Core から `OnWorking` を発火する（Discord アダプタは完了まで `ChannelTyping` を維持）。時間がかかりそうな処理では、非終端ツール `notify_progress`（対話モードのみ提供・他ツールや `escalate_model` と並列呼び出し可、1ステップ最大1通）を通じて `OnInterimMessage` で「これから何をするか」の一言を即座に届けられる（途中発話は `messages` テーブルには保存しない）。
-* **マルチモデル・動的ハンドオフ（`escalate_model`）:** `llm.routes.escalate` が初期ルートと異なるプロファイルを指している場合、初期モデル（例: `fast`）には `escalate_model` ツールが付与される。ジョブ/カスタムツールの新規作成・修正や複雑な推論が必要な場面では初期モデルが1ターン1回限り上位モデルへ引き継ぐ（1ステップ目なら初期入力からクリーン再実行、ツール実行後なら結果要約を引き継いで続行。送信済みの `notify_progress` があれば引き継ぎ先プロンプトへ明示して重複発話を防ぐ）。
-* **Implicit Context Caching 最適化:** `systemInstruction` は完全固定ルール → 半固定情報（登録済みジョブ・記憶）の順で構成し、`chat` と `ambient_chat` で共通化する。現在時刻・直近タイムライン・チャンネル直近ログ・常時反応フラグなどの毎ターン変動する文脈は `contents`（ユーザーメッセージ側）に配置する。上限到達時の最終まとめステップでも直前と同じ `Tools` 定義を維持してキャッシュヒットを保つ。
+* 通常返信（`reply`）はプレーンテキストで返し、リアクションのみ（`react`）と沈黙終了（`silent`）は終端ツール `react_message` / `stay_silent` で表現する（`auto_job` は `stay_silent` のみ）。
+* **ターン内フィードバック（`OnWorking` / `OnInterimMessage`、`notify_progress`）:** 実作業（通常ツール実行・`escalate_model`・`/run`）に入ったタイミングで `OnWorking` を発火（Discord は完了まで `ChannelTyping` を継続）。時間がかかる処理では非終端ツール `notify_progress`（対話モード限定・他ツールと並列可・1 ステップ最大 1 通）で途中経過を送信できる（途中発話は `messages` に保存しない）。
+* **マルチモデル・動的ハンドオフ（`escalate_model`）:** `llm.routes.escalate` が初期ルートと異なるモデルを指す場合、初期モデルへ `escalate_model` を付与する（同時にジョブ／カスタムツール作成系ツールは初期モデルから隠し、必要時に上位モデルへ移譲させる）。1 ターン 1 回限り上位モデルへ引き継ぐ。
+* **Implicit Context Caching 最適化 & 継続チャットセッション（`chatCacheSession`）:**
+  * `systemInstruction` は完全固定ルール → 半固定情報（登録済みジョブ・記憶）の順で構成し、`chat` と `ambient_chat` で共通化する。変動する現在時刻・タイムライン・チャンネル直近ログは `contents` 側に配置し、上限到達時の最終まとめステップでも直前と同じ `Tools` 定義を維持する。
+  * さらに `bot.chat_session_ttl_minutes` / `bot.chat_session_max_turns` の範囲内で、同一システムプロンプト・同一モデルの対話履歴をメモリに保持し、連続ターンでは差分タイムライン／差分チャンネルコンテキストのみを追記することで Prefix キャッシュヒット率を高める（エスカレーション発生時や上限到達時・非 `reply` 終了時はセッションを破棄）。
 
-### Agent に提供する標準ツール（ToolRegistry）
-* `list_jobs` / `read_job`: ジョブ一覧・コード・ログの参照
-* `list_available_secrets`: `job_secrets.env` に登録されている**キー名のみ**を取得（値は非公開）
-* `save_draft`: `script.draft.py` と `meta.draft.json` の保存
-* `dry_run`: ドラフト（または本番）のテスト実行と結果取得
-* `request_approval`: 人間へ承認リクエストを送信（`approvals` 登録＋フロント通知）
-* `save_memory` / `delete_memory`: `memories` テーブルへの長期記憶（`preference` / `fact`）の読み書き
-* `fetch_url`: 読み取り専用の Web ページ取得（ニュース深掘り用）
-* `web_search`: Gemini の Google Search Grounding を独立サブ呼び出しで実行し、最新情報の要約と出典 URL を返す（`llm.routes.search` を使用、モデル移譲状態に関係なく複数回呼び出し可）
-* `create_reminder` / `list_reminders` / `cancel_reminder`: コード実行を伴わない単発通知リマインダーの登録・確認・取消（承認不要、Core タイマーから直接配信）
-* `list_attachments`: 短期キャッシュ中の有効な添付ファイル一覧（メタ情報のみ）を取得
-* `read_attachment`: テキスト系添付ファイルの読み取り専用・部分取得（`offset` / `max_chars` 上限あり、バイナリは自動判定して拒否）
-* `search_messages`: `core.db` の過去会話・通知履歴を検索／期間閲覧（`around_id` による前後文脈取得対応）
-* `list_agent_traces` / `read_agent_trace`: 自身の `agent_traces`（ターン種別・エラー・ツール往復・所要時間・トークン数）を絞り込み閲覧し、ステップ詳細を確認（読み取り専用・自己診断／巡回点検用）
-* `list_job_runs`: 全ジョブ横断（または指定ジョブ）の `job_runs` 実行履歴・失敗件数・通知実績サマリを取得（読み取り専用）
-* `list_tools` / `read_tool` / `save_tool_draft` / `discard_tool_draft` / `dry_run_tool` / `request_tool_approval`: 再利用可能なカスタムツール（`tools/<tool_id>/`）の作成・更新・検証・承認依頼
-* `tool_<tool_id>`（動的登録）: 承認済みかつ `status == "active"` のカスタムツールを LLM の Function Calling ツールとして直接公開。`stdin` JSON（`{"args": {...}, "context": {"dry_run": false, "attachments": [...]}}`）で入力を受け、`stdout` の任意 JSON オブジェクトをそのままツール結果として返す（`accepts_attachments: true` のツールのみ `attachment_ids` 受け渡し可）。
+### Agent に提供する標準ツール（`ToolRegistry`）
+* **ジョブ管理:** `list_jobs`, `read_job`, `list_available_secrets`（キー名のみ、値は非公開）, `save_draft`, `discard_draft`, `dry_run`, `request_approval`
+* **カスタムツール管理・実行:** `list_tools`, `read_tool`, `save_tool_draft`, `discard_tool_draft`, `dry_run_tool`, `request_tool_approval`, および承認済み有効ツールの動的登録 `tool_<tool_id>`
+* **記憶・履歴・リマインダー:** `save_memory`, `delete_memory`, `search_messages`, `create_reminder`, `list_reminders`, `cancel_reminder`
+* **情報取得・添付:** `fetch_url`（SSRF 対策付き読み取り専用 HTTP GET）, `web_search`（`llm.routes.search` による Google Search Grounding 独立サブ呼び出し）, `list_attachments`, `read_attachment`（テキスト部分読み取り・バイナリ拒否）
+* **自己診断（読み取り専用）:** `list_agent_traces`, `read_agent_trace`, `list_job_runs`
+* **ターン制御（モード別自動付与）:** `react_message`, `stay_silent`, `notify_progress`, `escalate_model`
 
 ### 添付ファイルの取り扱いと承認プレビュー
-* **短期キャッシュ:** Discord 添付ファイルは受信時に即時ダウンロードして `data/attachments/` に保存し、会話履歴やプロンプトにはメタ情報（ID・ファイル名・サイズ・種別）のみ記録する（本文は自動展開しない）。
+* **短期キャッシュ:** Discord / traQ の添付ファイルは受信時に即時ダウンロードして `data/attachments/` に保存し、履歴やプロンプトにはメタ情報（ID・ファイル名・サイズ・種別）のみ記録する。
 * **テキスト系:** `read_attachment` で必要な文字数だけ安全に読み取る。
-* **バイナリ・特殊形式（SQLite / PDF / Excel 等）や大型ファイル集計:** Agent が `attachment_ids` と `triggers: [{"type":"once","on_approve":true}]` を指定した一度限りの解析ジョブを作成し、`request_approval` で人間の承認を求める。
-* **承認カード（Discord）:** 変更概要・参照する添付ファイルに加え、実行されるスクリプト本文（2000文字制限内でコードブロック表示）を提示し、承認後にのみ実ファイルコピーを渡して実行・`mode: "agent"` で結果をフィードバック後、自動削除する（失敗時のみ修正用に残す）。
+* **バイナリ・大型ファイル解析:** Agent が `attachment_ids` と `triggers: [{"type":"once","on_approve":true}]` を指定した一度限りの解析ジョブ（または `accepts_attachments: true` のカスタムツール）を作成し、`request_approval` で人間の承認を求める。
+* **承認カード（Discord）:** 変更概要・参照する添付ファイルに加え、実行されるスクリプト本文（2000 文字制限内でコードブロック表示）を提示し、承認後にのみ実ファイル一時コピーを渡して実行する。
 
 ### 通知制御（`Dispatcher`）
-* `priority: "urgent"` は常時即座に送信。
-* `priority: "casual"` は `quiet_hours` 内、または `job_runs` 上の直近 `casual` 通知から `casual_cooldown_minutes` 未満、または当日上限超過の場合は破棄（ログのみ残す）。
+* `priority: "urgent"` は常時即座に送信する。
+* `priority: "casual"` は `quiet_hours` 内、直近の配信済み `casual` 通知（`job_runs`）から `casual_cooldown_minutes` 未満、または当日上限（`casual_daily_limit`）超過の場合は破棄しログのみ残す。複数ジョブの同時通知によるレースを防ぐため、`casual` 通知の評価〜`job_runs` 記録は `Engine.casualDispatchMu` で直列化する。
 
 ---
 
-## 9. データベース設計（`./data/core.db`）
+## 10. マルチフロントエンド・Webhook・管理用ダッシュボード
 
-接続時に必ず以下を実行する：
+### Discord アダプタ（`internal/adapter/discord`）
+* `channels:` の `listen` / `always_respond` に従って受信制御。
+* 2000 文字超のメッセージ自動分割、承認カード＋ボタン UI（`approval:approve:<id>` / `approval:reject:<id>`）、作業中 `ChannelTyping` 維持、添付ダウンロード（許可ホスト検証・サイズ上限あり）。
+
+### traQ アダプタ + 旧 `traQRoboLuke` 統合（`internal/adapter/traq`）
+* `traq-ws-bot` による WebSocket 受信および `go-traq` によるメッセージ投稿・スタンプ付与・ファイル取得。
+* 本人の `llm_trigger_words` 一致発言や `/` コマンドのみ Core/Agent を起動し、非トリガーの本人発言は `core.db` へサイレント記録。
+* `traq.markov.enabled: true` の場合、`core.db` とは分離した `traq_messages.db` に学習蓄積し、`kagome` IPA 辞書 + 任意ユーザー辞書（`stamps.txt`）による 2-gram マルコフ生成、チャンネル別投稿時刻分布に基づく気まぐれ投稿、呼びかけ応答、「にゃ」応答＋本人向け自動ヘルスチェックを実行する。
+
+### Webhook サーバー（`internal/adapter/webhook`）
+* `GET /healthz`: ヘルスチェック
+* `POST /events/{name}`: 外部イベントを `Engine.EmitEvent` へ投入。`Authorization: Bearer <token>` または `X-Webhook-Token: <token>` による定数時間比較認証が必須（`WEBHOOK_TOKEN` 未設定時は起動拒否）。ボディ上限 1MiB。デバウンス超過・連鎖深度超過は HTTP 429 を返す。
+
+### 管理用ダッシュボード（`internal/adapter/dashboard` + `web/`）
+* Tailscale / LAN 内限定利用を前提とした管理 UI（認証なし、`http.NewCrossOriginProtection()` による CSRF 保護のみ）。
+* JSON API と `static_dir`（ビルド済み SPA）を同一ポート（既定 `:8081`）で配信。シークレット値は `Engine.RedactString` / `RedactAny` でマスクして返す。
+* 主なエンドポイント:
+  * **監視・閲覧:** `GET /healthz`, `GET /api/overview`, `GET /api/config`, `GET /api/traces`, `GET /api/traces/{id}`, `GET /api/timeline`, `GET /api/job-runs`, `GET /api/attachments`
+  * **ジョブ管理:** `GET /api/jobs`, `GET /api/jobs/{id}`, `POST /api/jobs/{id}/{run|pause|resume|archive|rollback|discard-draft}`, `DELETE /api/jobs/{id}`
+  * **カスタムツール管理:** `GET /api/tools`, `GET /api/tools/{id}`, `POST /api/tools/{id}/{enable|disable|rollback|discard-draft}`, `DELETE /api/tools/{id}`
+  * **承認・記憶・リマインダー:** `GET /api/approvals`, `POST /api/approvals/{request_id}/{approve|reject}`, `GET/POST /api/memories`, `PUT/DELETE /api/memories/{id}`, `GET/POST /api/reminders`, `POST /api/reminders/{id}/cancel`
+
+---
+
+## 11. データベース設計
+
+### Core SQLite（`./data/core.db`）
+接続時に単一コネクションプール（`SetMaxOpenConns(1)`）とし、以下の PRAGMA と連番マイグレーション（`schema_migrations`、現在 v1〜v6）を適用する：
 ```sql
 PRAGMA journal_mode = WAL;
 PRAGMA busy_timeout = 5000;
 PRAGMA foreign_keys = ON;
 ```
 
-### テーブル定義
 ```sql
--- 1. 統合タイムライン（短期記憶：会話とジョブ通知を1本化）
+-- マイグレーション管理
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version    INTEGER PRIMARY KEY,
+    name       TEXT NOT NULL,
+    applied_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+-- 1. 統合タイムライン（短期記憶：会話とジョブ・リマインダー通知を 1 本化）
 CREATE TABLE IF NOT EXISTS messages (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id  TEXT NOT NULL DEFAULT 'global',
     role        TEXT NOT NULL,                  -- 'user', 'assistant', 'job_notification'
     source      TEXT NOT NULL,                  -- 'discord', 'traq', 'web', 'job', 'reminder'
-    channel     TEXT NOT NULL DEFAULT '',       -- 論理チャンネル名（任意）
+    channel     TEXT NOT NULL DEFAULT '',       -- 論理チャンネル名（v5 で追加）
     job_id      TEXT,
     content     TEXT NOT NULL,
     created_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -360,13 +516,13 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS idx_messages_session_time ON messages(session_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_session_source_time ON messages(session_id, source, created_at DESC);
 
--- 2. 相棒の記憶（長期記憶＋有効期限付きの静かな記録）
+-- 2. 相棒の記憶（長期記憶＋有効期限付きの静かな記録、通常読み出し時に期限切れを自動パージ）
 CREATE TABLE IF NOT EXISTS memories (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     category      TEXT NOT NULL,                -- 'preference', 'fact', 'job_note'
     content       TEXT NOT NULL,
     source_job_id TEXT,
-    expires_at    DATETIME,                     -- NULLなら永続
+    expires_at    DATETIME,                     -- NULL なら永続
     created_at    DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at    DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
@@ -375,7 +531,7 @@ CREATE INDEX IF NOT EXISTS idx_memories_active ON memories(expires_at);
 -- 3. 承認リクエスト管理（複数フロント間の冪等性担保）
 CREATE TABLE IF NOT EXISTS approvals (
     request_id   TEXT PRIMARY KEY,
-    job_id       TEXT NOT NULL,
+    job_id       TEXT NOT NULL,                 -- ジョブ ID またはカスタムツール用の "tool:<tool_id>"
     status       TEXT NOT NULL,                 -- 'pending', 'approved', 'rejected', 'revised'
     summary      TEXT NOT NULL,
     payload_json TEXT NOT NULL,
@@ -399,7 +555,7 @@ CREATE TABLE IF NOT EXISTS job_runs (
 CREATE INDEX IF NOT EXISTS idx_job_runs_job_time ON job_runs(job_id, ran_at DESC);
 CREATE INDEX IF NOT EXISTS idx_job_runs_notified ON job_runs(notified, priority, ran_at DESC);
 
--- 5. 添付ファイル短期キャッシュ（TTL・件数上限で自動掃除）
+-- 5. 添付ファイル短期キャッシュ（v2、TTL・件数上限で自動掃除）
 CREATE TABLE IF NOT EXISTS attachments (
     id           TEXT PRIMARY KEY,
     source       TEXT NOT NULL,
@@ -413,37 +569,68 @@ CREATE TABLE IF NOT EXISTS attachments (
 );
 CREATE INDEX IF NOT EXISTS idx_attachments_expires ON attachments(expires_at);
 CREATE INDEX IF NOT EXISTS idx_attachments_created ON attachments(created_at DESC);
+
+-- 6. エージェント実行トレース（v3 / v6、max_records・retention_days で自動剪定）
+CREATE TABLE IF NOT EXISTS agent_traces (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    mode               TEXT NOT NULL,           -- 'chat', 'ambient_chat', 'auto_job', 'llm_wrap'
+    trigger_message_id INTEGER,
+    job_id             TEXT,
+    model              TEXT NOT NULL,
+    system_prompt      TEXT NOT NULL,
+    user_input         TEXT NOT NULL,
+    turn_input         TEXT NOT NULL DEFAULT '', -- 実際に送信したターン入力（v6 で追加）
+    steps_json         TEXT NOT NULL,
+    llm_calls          INTEGER NOT NULL DEFAULT 0,
+    tool_calls         INTEGER NOT NULL DEFAULT 0,
+    final_action       TEXT NOT NULL,           -- 'reply', 'react', 'silent', 'error'
+    final_text         TEXT NOT NULL DEFAULT '',
+    error_text         TEXT,
+    prompt_tokens      INTEGER NOT NULL DEFAULT 0,
+    output_tokens      INTEGER NOT NULL DEFAULT 0,
+    thought_tokens     INTEGER NOT NULL DEFAULT 0,
+    cached_tokens      INTEGER NOT NULL DEFAULT 0,
+    total_tokens       INTEGER NOT NULL DEFAULT 0,
+    duration_ms        INTEGER NOT NULL DEFAULT 0,
+    created_at         DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_agent_traces_created ON agent_traces(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_agent_traces_mode_created ON agent_traces(mode, created_at DESC);
+
+-- 7. コード無し単発リマインダー（v4、承認不要で登録・時刻発火）
+CREATE TABLE IF NOT EXISTS reminders (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    message    TEXT NOT NULL,
+    priority   TEXT NOT NULL DEFAULT 'urgent',
+    channel    TEXT NOT NULL DEFAULT 'default',
+    remind_at  DATETIME NOT NULL,
+    status     TEXT NOT NULL DEFAULT 'pending', -- 'pending', 'fired', 'canceled'
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    fired_at   DATETIME
+);
+CREATE INDEX IF NOT EXISTS idx_reminders_status_time ON reminders(status, remind_at ASC);
+```
+
+### traQ マルコフ専用 SQLite（`./data/traq_messages.db`）
+`traq.markov.enabled: true` の場合のみオープンする独立 DB（旧 `traQRoboLuke` スキーマ互換）：
+```sql
+CREATE TABLE IF NOT EXISTS message_records (
+    id      TEXT PRIMARY KEY,
+    message TEXT
+);
+
+CREATE TABLE IF NOT EXISTS message_time_samples (
+    message_id TEXT PRIMARY KEY,
+    channel_id TEXT NOT NULL,
+    sent_at    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_message_time_channel_sent
+    ON message_time_samples(channel_id, sent_at DESC);
 ```
 
 ---
 
-## 10. 実装マイルストーン（段階的開発計画）
+## 12. 既知の設計課題・今後の改善候補
 
-各ステップの完了条件を満たし、`go test ./...` がすべてパスしてから次のステップへ進むこと。
-
-### Step 1: 基盤・DB・`RunScript`
-* **実装内容:**
-  * Go モジュール初期化、ディレクトリ構成の構築、`config.yaml` ローダー。
-  * `core.db` の初期化・マイグレーション・リポジトリ層（`messages`, `memories`, `approvals`, `job_runs`）。
-  * `RunScript`（環境変数ホワイトリスト隔離、タイムアウト、1MB出力上限、`stdin`/`stdout` JSON パース、ドライラン時の `data.db` 一時コピー）。
-* **完了条件:** ダミーの Python スクリプト（PEP 723 + `sqlite3` 使用）を用いた `RunScript` の単体テスト（正常・異常・タイムアウト・ドライラン保護・環境変数隔離）がすべてパスすること。
-
-### Step 2: `JobManager`・`Scheduler`・`Dispatcher`・Webhook
-* **実装内容:**
-  * `meta.json` の読み書き、ドラフト昇格（`*.prev` 退避）、`approvals` の原子的更新。
-  * `Scheduler`（`schedule` / `once` / `next_run` の永続化と再起動復元、期限切れ `once` 処理、多重起動防止）。
-  * `Engine.EmitEvent`（デバウンス、`max_event_depth` 制限）と Webhook HTTP サーバー（`/events/:name`）。
-  * `Dispatcher`（`FrontendSink` インターフェース、おやすみ時間・クールダウン・日次上限判定）。
-* **完了条件:** モック `FrontendSink` を使った結合テストで、定期実行・単発実行・イベント連鎖・承認昇格・クールダウン制御が動作すること。
-
-### Step 3: 統一 `Agent`・Discord アダプター（Phase 1 MVP 完成）
-* **実装内容:**
-  * LLM クライアント（Tool Calling 対応、日次上限サーキットブレーカー）と統一 `Agent`（チャット起動・`mode: "agent"` 自律起動、`reply`/`react`/`silent` 応答、標準ツール群）。
-  * Discord アダプター（定型コマンド `/jobs`, `/pause`, `/resume`, `/run`、メンション/名前判定、無反応ログのサイレント記録、承認ボタン UI）。
-* **完了条件:** モック LLM による Agent ツール実行テストが通り、実機の Discord Bot トークンと LLM API キーを設定すれば会話・ジョブ生成・ドライラン・承認・通知が一通り動作すること。
-
-### Step 4: コンテナ化（Pi 4 / Arcane 向け）
-* **実装内容:**
-  * マルチステージビルドの `Dockerfile`（Go バイナリビルド + 軽量 Debian/Ubuntu ベースに `uv` 同居、ARM64 対応）。
-  * Arcane 用 `compose.yaml`（`./data`, `./jobs`, `./uv-cache` のボリュームマウント、環境変数定義）と `config.yaml.example`。
-* **完了条件:** コンテナビルドが通り、コンテナ内から `uv run` でサンプルジョブが正常実行できること。
+* **スクリプト実行のセキュリティ強化:** 現状の `runPythonSandbox` は環境変数ホワイトリスト隔離にとどまり、OS ユーザー／ファイルシステム隔離が未実装。また `dry_run` 時にも `env_keys` のシークレットが渡される点・コンテナが `root` 実行である点の改善が望ましい。
+* **コードの責務分割・重複解消:** 肥大化した主要ファイル（`agent.go`, `job_manager.go`, `tools.go`, `engine.go`, 各アダプタ）の分割と、`JobManager` / `CustomToolManager` 間のドラフト・承認・ロールバック処理の共通化。
