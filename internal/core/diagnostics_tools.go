@@ -537,7 +537,27 @@ func formatTraceStepsForTool(stepsJSON string, includeThoughts bool, maxChars in
 					r["result"] = truncateTraceValue(tr.Result, maxChars)
 				}
 				if len(tr.SubLLMCalls) > 0 {
-					r["sub_llm_calls"] = tr.SubLLMCalls
+					subCalls := make([]map[string]any, 0, len(tr.SubLLMCalls))
+					for _, sc := range tr.SubLLMCalls {
+						entry := map[string]any{}
+						if sc.Profile != "" {
+							entry["profile"] = sc.Profile
+						}
+						if sc.Model != "" {
+							entry["model"] = sc.Model
+						}
+						if sc.DurationMS > 0 {
+							entry["duration_ms"] = sc.DurationMS
+						}
+						if sc.Usage != nil {
+							entry["usage"] = sc.Usage
+						}
+						if strings.TrimSpace(sc.Error) != "" {
+							entry["error"] = truncateRunes(sc.Error, maxChars)
+						}
+						subCalls = append(subCalls, entry)
+					}
+					r["sub_llm_calls"] = subCalls
 				}
 				results = append(results, r)
 			}

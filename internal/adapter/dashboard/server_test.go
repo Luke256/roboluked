@@ -174,7 +174,8 @@ func TestDashboardObservabilityAndRedaction(t *testing.T) {
 		Model:            "gemini-3.5-flash-lite -> gemini-4-hydrogen",
 		SystemPrompt:     "sys prompt with super_secret_token_999",
 		UserInput:        "天気チェックして super_secret_token_999",
-		StepsJSON:        `[{"step":1,"profile":"fast","model":"gemini-3.5-flash-lite","duration_ms":300,"tool_calls":[{"name":"web_search","args":{"q":"tokyo"}}],"tool_results":[{"name":"web_search","duration_ms":200,"result":{"key":"super_secret_token_999"}}]}]`,
+		TurnInput:        "現在時刻: 2026-12-06T12:00:00+09:00\n\n## 直近のタイムライン (messages)\n- [12/06 11:50 traq user] テスト発言 super_secret_token_999\n\n## 今回の入力\n天気チェックして",
+		StepsJSON:        `[{"step":1,"profile":"fast","model":"gemini-3.5-flash-lite","duration_ms":300,"tools":["web_search","stay_silent"],"tool_calls":[{"name":"web_search","args":{"q":"tokyo"}}],"tool_results":[{"name":"web_search","duration_ms":200,"result":{"key":"super_secret_token_999"}}]}]`,
 		LLMCalls:         2,
 		ToolCalls:        1,
 		FinalAction:      "reply",
@@ -254,6 +255,13 @@ func TestDashboardObservabilityAndRedaction(t *testing.T) {
 	}
 	if !strings.Contains(rr.Body.String(), "[REDACTED]") {
 		t.Fatalf("expected [REDACTED] marker in trace detail")
+	}
+	var trDetail map[string]any
+	if err := json.Unmarshal(rr.Body.Bytes(), &trDetail); err != nil {
+		t.Fatalf("unmarshal trace detail: %v", err)
+	}
+	if ti, _ := trDetail["turn_input"].(string); !strings.Contains(ti, "## 直近のタイムライン (messages)") || strings.Contains(ti, "super_secret_token_999") {
+		t.Fatalf("expected redacted turn_input in trace detail, got %q", ti)
 	}
 
 	// 4. Timeline cross-links trigger_message_id -> trace_ids.

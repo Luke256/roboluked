@@ -65,11 +65,20 @@ export interface TraceToolCall {
   args?: unknown;
 }
 
+export interface TraceGroundingSource {
+  title?: string;
+  url?: string;
+}
+
 export interface TraceSubLLMCall {
   profile?: string;
   model?: string;
   duration_ms?: number;
   usage?: TraceUsage;
+  system_prompt?: string;
+  user_prompt?: string;
+  response_text?: string;
+  sources?: TraceGroundingSource[];
   error?: string;
 }
 
@@ -89,6 +98,9 @@ export interface TraceStep {
   final_synth?: boolean;
   duration_ms: number;
   usage?: TraceUsage;
+  system_prompt?: string;
+  user_message?: string;
+  tools?: string[];
   thoughts?: string;
   model_text?: string;
   tool_calls?: TraceToolCall[];
@@ -124,6 +136,7 @@ export interface TraceDetail {
   final_text: string;
   error_text?: string | null;
   user_input: string;
+  turn_input?: string;
   system_prompt: string;
   prompt_tokens: number;
   output_tokens: number;

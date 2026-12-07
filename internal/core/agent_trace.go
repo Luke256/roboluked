@@ -17,17 +17,20 @@ const defaultTraceMaxFieldChars = 16000
 
 // TraceStep captures a single LLM Generate call and any tool executions that followed it.
 type TraceStep struct {
-	Step        int               `json:"step"`
-	Profile     string            `json:"profile,omitempty"`
-	Model       string            `json:"model,omitempty"`
-	FinalSynth  bool              `json:"final_synth,omitempty"`
-	DurationMS  int64             `json:"duration_ms"`
-	Usage       *llm.Usage        `json:"usage,omitempty"`
-	Thoughts    string            `json:"thoughts,omitempty"`
-	ModelText   string            `json:"model_text,omitempty"`
-	ToolCalls   []TraceToolCall   `json:"tool_calls,omitempty"`
-	ToolResults []TraceToolResult `json:"tool_results,omitempty"`
-	Error       string            `json:"error,omitempty"`
+	Step         int               `json:"step"`
+	Profile      string            `json:"profile,omitempty"`
+	Model        string            `json:"model,omitempty"`
+	FinalSynth   bool              `json:"final_synth,omitempty"`
+	DurationMS   int64             `json:"duration_ms"`
+	Usage        *llm.Usage        `json:"usage,omitempty"`
+	SystemPrompt string            `json:"system_prompt,omitempty"`
+	UserMessage  string            `json:"user_message,omitempty"`
+	Tools        []string          `json:"tools,omitempty"`
+	Thoughts     string            `json:"thoughts,omitempty"`
+	ModelText    string            `json:"model_text,omitempty"`
+	ToolCalls    []TraceToolCall   `json:"tool_calls,omitempty"`
+	ToolResults  []TraceToolResult `json:"tool_results,omitempty"`
+	Error        string            `json:"error,omitempty"`
 }
 
 // TraceToolCall captures one tool invocation requested by the model.
@@ -37,13 +40,17 @@ type TraceToolCall struct {
 }
 
 // TraceSubLLMCall captures a standalone LLM Generate sub-call invoked inside a tool
-// (e.g., web_search grounded generation) so its model and token usage are recorded.
+// (e.g., web_search grounded generation) so its model, prompt/response, and token usage are recorded.
 type TraceSubLLMCall struct {
-	Profile    string     `json:"profile,omitempty"`
-	Model      string     `json:"model,omitempty"`
-	DurationMS int64      `json:"duration_ms,omitempty"`
-	Usage      *llm.Usage `json:"usage,omitempty"`
-	Error      string     `json:"error,omitempty"`
+	Profile      string                `json:"profile,omitempty"`
+	Model        string                `json:"model,omitempty"`
+	DurationMS   int64                 `json:"duration_ms,omitempty"`
+	Usage        *llm.Usage            `json:"usage,omitempty"`
+	SystemPrompt string                `json:"system_prompt,omitempty"`
+	UserPrompt   string                `json:"user_prompt,omitempty"`
+	ResponseText string                `json:"response_text,omitempty"`
+	Sources      []llm.GroundingSource `json:"sources,omitempty"`
+	Error        string                `json:"error,omitempty"`
 }
 
 // TraceToolResult captures the outcome and timing of executing a single tool call.
@@ -102,6 +109,7 @@ type traceRecorder struct {
 	model            string
 	systemPrompt     string
 	userInput        string
+	turnInput        string
 	maxFieldChars    int
 
 	steps         []TraceStep
@@ -115,13 +123,17 @@ type traceRecorder struct {
 	totalTokens   int
 }
 
-func (a *Agent) newTraceRecorder(mode string, triggerMessageID int64, jobID, initialModel, systemPrompt, userInput string) *traceRecorder {
-	maxChars := defaultTraceMaxFieldChars
+func (a *Agent) traceMaxFieldChars() int {
+	if a != nil && a.cfg != nil && a.cfg.AgentTrace.MaxFieldChars > 0 {
+		return a.cfg.AgentTrace.MaxFieldChars
+	}
+	return defaultTraceMaxFieldChars
+}
+
+func (a *Agent) newTraceRecorder(mode string, triggerMessageID int64, jobID, initialModel, systemPrompt, userInput, turnInput string) *traceRecorder {
+	maxChars := a.traceMaxFieldChars()
 	model := strings.TrimSpace(initialModel)
 	if a.cfg != nil {
-		if a.cfg.AgentTrace.MaxFieldChars > 0 {
-			maxChars = a.cfg.AgentTrace.MaxFieldChars
-		}
 		if model == "" {
 			if _, mc, ok := a.cfg.LLM.ModelForRoute(mode); ok {
 				model = mc.Model
@@ -136,6 +148,7 @@ func (a *Agent) newTraceRecorder(mode string, triggerMessageID int64, jobID, ini
 		model:         model,
 		systemPrompt:  systemPrompt,
 		userInput:     userInput,
+		turnInput:     turnInput,
 		maxFieldChars: maxChars,
 	}
 	if triggerMessageID > 0 {
@@ -229,6 +242,7 @@ func (r *traceRecorder) finish(ctx context.Context, reply Reply, runErr error) {
 		Model:            traceModel,
 		SystemPrompt:     r.systemPrompt,
 		UserInput:        truncateTraceText(r.userInput, r.maxFieldChars),
+		TurnInput:        r.turnInput,
 		StepsJSON:        stepsJSON,
 		LLMCalls:         r.llmCalls,
 		ToolCalls:        r.toolCalls,
@@ -263,6 +277,19 @@ func (r *traceRecorder) finish(ctx context.Context, reply Reply, runErr error) {
 			log.Printf("agent: prune traces failed: %v", err)
 		}
 	}
+}
+
+func toolDefNames(defs []llm.ToolDef) []string {
+	if len(defs) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(defs))
+	for _, d := range defs {
+		if d.Name != "" {
+			names = append(names, d.Name)
+		}
+	}
+	return names
 }
 
 func truncateTraceText(s string, maxChars int) string {

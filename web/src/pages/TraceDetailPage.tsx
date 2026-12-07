@@ -5,6 +5,34 @@ import { StatusBadge } from "../components/Badges.tsx";
 import { AppContext } from "../lib/appState.tsx";
 import { fmtDuration, fmtJSON, fmtNum, fmtTime } from "../lib/format.ts";
 
+function countSectionEntries(text: string, header: string): number {
+  const idx = text.indexOf(header);
+  if (idx < 0) return 0;
+  const rest = text.slice(idx + header.length);
+  const nextSection = rest.indexOf("\n## ");
+  const body = nextSection >= 0 ? rest.slice(0, nextSection) : rest;
+  let count = 0;
+  for (const line of body.split("\n")) {
+    if (line.startsWith("- [")) count++;
+  }
+  return count;
+}
+
+function summarizeTurnInput(text: string): {
+  timelineCount: number;
+  crossFrontendCount: number;
+  channelContextCount: number;
+} {
+  return {
+    timelineCount: countSectionEntries(text, "## 直近のタイムライン (messages)"),
+    crossFrontendCount: countSectionEntries(text, "## 他フロントエンドの直近ログ（参考）"),
+    channelContextCount: countSectionEntries(
+      text,
+      "## このチャンネルの直近ログ（参考用・第三者の発言を含む）",
+    ),
+  };
+}
+
 function formatStepUsage(u?: TraceUsage): string {
   if (!u) return "";
   const p = u.PromptTokens ?? u.prompt_tokens ?? 0;
@@ -220,6 +248,61 @@ export function TraceDetailPage(props: { traceID: string }) {
                   </div>
                 </div>
 
+                <div class="card" style={{ "margin-bottom": "16px" }}>
+                  <Show
+                    when={(tr().turn_input || "").trim().length > 0}
+                    fallback={
+                      <div class="muted" style={{ "font-size": "12px" }}>
+                        Turn Input: 記録なし
+                      </div>
+                    }
+                  >
+                    {(() => {
+                      const turnText = () => tr().turn_input || "";
+                      const summary = () => summarizeTurnInput(turnText());
+                      return (
+                        <details open>
+                          <summary class="trace-details-summary">
+                            <span>Turn Input</span>
+                            <span class="trace-summary-badges">
+                              <Show when={summary().timelineCount > 0}>
+                                <span class="badge badge-accent">
+                                  タイムライン {summary().timelineCount}
+                                </span>
+                              </Show>
+                              <Show when={summary().crossFrontendCount > 0}>
+                                <span class="badge">
+                                  他フロント {summary().crossFrontendCount}
+                                </span>
+                              </Show>
+                              <Show when={summary().channelContextCount > 0}>
+                                <span class="badge">
+                                  チャンネル {summary().channelContextCount}
+                                </span>
+                              </Show>
+                              <span class="muted mono" style={{ "font-size": "11px" }}>
+                                {fmtNum(turnText().length)} 文字 / {turnText().split("\n").length} 行
+                              </span>
+                            </span>
+                          </summary>
+                          <div style={{ "margin-top": "10px", "text-align": "right" }}>
+                            <button
+                              type="button"
+                              class="btn btn-secondary btn-sm"
+                              onClick={() => void app.copyText(turnText())}
+                            >
+                              Copy
+                            </button>
+                          </div>
+                          <pre class="code-block" style={{ "margin-top": "8px" }}>
+                            {turnText()}
+                          </pre>
+                        </details>
+                      );
+                    })()}
+                  </Show>
+                </div>
+
                 <div style={{ "margin-bottom": "16px" }}>
                   <div class="card-header" style={{ "margin-bottom": "10px" }}>
                     <h2 class="card-title">実行ステップ詳細 ({steps().length} ステップ)</h2>
@@ -357,6 +440,61 @@ function StepCard(props: {
         <div class="error-banner">{props.step.error}</div>
       </Show>
 
+      <Show when={(props.step.tools?.length ?? 0) > 0}>
+        <div class="step-section">
+          <details class="step-meta-box">
+            <summary>Tools ({props.step.tools!.length})</summary>
+            <div class="tool-chip-list">
+              <For each={props.step.tools!}>
+                {(toolName) => <span class="badge mono">{toolName}</span>}
+              </For>
+            </div>
+          </details>
+        </div>
+      </Show>
+
+      <Show when={props.step.system_prompt}>
+        <div class="step-section">
+          <details class="step-meta-box">
+            <summary>
+              System Prompt (更新 · {fmtNum(props.step.system_prompt!.length)} 文字)
+            </summary>
+            <div style={{ "margin-top": "8px", "text-align": "right" }}>
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm"
+                onClick={() => void app.copyText(props.step.system_prompt || "")}
+              >
+                Copy
+              </button>
+            </div>
+            <pre class="code-block" style={{ "margin-top": "6px" }}>
+              {props.step.system_prompt}
+            </pre>
+          </details>
+        </div>
+      </Show>
+
+      <Show when={props.step.user_message}>
+        <div class="step-section">
+          <details class="step-meta-box" open>
+            <summary>Step Input ({fmtNum(props.step.user_message!.length)} 文字)</summary>
+            <div style={{ "margin-top": "8px", "text-align": "right" }}>
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm"
+                onClick={() => void app.copyText(props.step.user_message || "")}
+              >
+                Copy
+              </button>
+            </div>
+            <pre class="code-block" style={{ "margin-top": "6px" }}>
+              {props.step.user_message}
+            </pre>
+          </details>
+        </div>
+      </Show>
+
       <Show when={props.step.thoughts}>
         <div class="step-section">
           <details class="thought-box" open={props.thoughtsOpen}>
@@ -448,19 +586,85 @@ function StepCard(props: {
                 <div class="sub-llm-box">
                   <strong>Sub-LLM 呼び出し ({subCalls.length}回):</strong>
                   <For each={subCalls}>
-                    {(sc) => (
-                      <div style={{ "margin-top": "4px" }}>
-                        • {sc.profile || ""} {sc.model || ""} · {fmtDuration(sc.duration_ms)}
-                        <Show when={sc.usage}>
-                          {" · total="}
-                          {fmtNum(sc.usage!.TotalTokens ?? sc.usage!.total_tokens ?? 0)} tok
-                        </Show>
-                        <Show when={sc.error}>
-                          {" "}
-                          <span class="text-danger">ERR: {sc.error}</span>
-                        </Show>
-                      </div>
-                    )}
+                    {(sc) => {
+                      const hasDetails = () =>
+                        !!(
+                          sc.system_prompt ||
+                          sc.user_prompt ||
+                          sc.response_text ||
+                          (sc.sources && sc.sources.length > 0)
+                        );
+                      return (
+                        <div style={{ "margin-top": "6px" }}>
+                          <div>
+                            • {sc.profile || ""} {sc.model || ""} · {fmtDuration(sc.duration_ms)}
+                            <Show when={sc.usage}>
+                              {" · total="}
+                              {fmtNum(sc.usage!.TotalTokens ?? sc.usage!.total_tokens ?? 0)} tok
+                            </Show>
+                            <Show when={sc.error}>
+                              {" "}
+                              <span class="text-danger">ERR: {sc.error}</span>
+                            </Show>
+                          </div>
+                          <Show when={hasDetails()}>
+                            <details style={{ "margin-top": "4px" }}>
+                              <summary style={{ cursor: "pointer", "font-size": "11px" }}>
+                                詳細
+                              </summary>
+                              <div class="sub-llm-details">
+                                <Show when={sc.system_prompt}>
+                                  <div>
+                                    <div class="step-section-title">
+                                      <span>System Prompt</span>
+                                    </div>
+                                    <pre class="code-block">{sc.system_prompt}</pre>
+                                  </div>
+                                </Show>
+                                <Show when={sc.user_prompt}>
+                                  <div>
+                                    <div class="step-section-title">
+                                      <span>User Prompt</span>
+                                    </div>
+                                    <pre class="code-block">{sc.user_prompt}</pre>
+                                  </div>
+                                </Show>
+                                <Show when={sc.response_text}>
+                                  <div>
+                                    <div class="step-section-title">
+                                      <span>Response</span>
+                                    </div>
+                                    <pre class="code-block">{sc.response_text}</pre>
+                                  </div>
+                                </Show>
+                                <Show when={(sc.sources?.length ?? 0) > 0}>
+                                  <div>
+                                    <div class="step-section-title">
+                                      <span>Sources ({sc.sources!.length})</span>
+                                    </div>
+                                    <ul class="sub-llm-sources">
+                                      <For each={sc.sources!}>
+                                        {(src) => (
+                                          <li>
+                                            <a
+                                              href={src.url}
+                                              target="_blank"
+                                              rel="noopener noreferrer"
+                                            >
+                                              {src.title || src.url}
+                                            </a>
+                                          </li>
+                                        )}
+                                      </For>
+                                    </ul>
+                                  </div>
+                                </Show>
+                              </div>
+                            </details>
+                          </Show>
+                        </div>
+                      );
+                    }}
                   </For>
                 </div>
               </Show>

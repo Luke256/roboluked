@@ -244,7 +244,7 @@ func (a *Agent) runInteractive(ctx context.Context, mode, userMessage string, ex
 	if err != nil {
 		return Reply{}, err
 	}
-	rec := a.newTraceRecorder(mode, excludeMessageID, "", target.Model, sysPrompt, userMessage)
+	rec := a.newTraceRecorder(mode, excludeMessageID, "", target.Model, sysPrompt, userMessage, turnMsg)
 	reply, err := a.runToolLoop(ctx, mode, target, escTarget, snap, sysPrompt, turnMsg, a.chatMaxSteps, rec)
 	rec.finish(ctx, reply, err)
 	return reply, err
@@ -292,7 +292,7 @@ func (a *Agent) RunAutoJob(ctx context.Context, job JobMeta, out *ScriptOutput) 
 	if err != nil {
 		return Reply{}, err
 	}
-	rec := a.newTraceRecorder("auto_job", 0, job.ID, target.Model, sysPrompt, userPrompt)
+	rec := a.newTraceRecorder("auto_job", 0, job.ID, target.Model, sysPrompt, userPrompt, turnMsg)
 	reply, err := a.runToolLoop(ctx, "auto_job", target, escTarget, snap, sysPrompt, turnMsg, maxSteps, rec)
 	rec.finish(ctx, reply, err)
 	return reply, err
@@ -331,7 +331,7 @@ func (a *Agent) WrapJobData(ctx context.Context, job JobMeta, out *ScriptOutput)
 	if err != nil {
 		return "", err
 	}
-	rec := a.newTraceRecorder("llm_wrap", 0, job.ID, target.Model, sysPrompt, userPrompt)
+	rec := a.newTraceRecorder("llm_wrap", 0, job.ID, target.Model, sysPrompt, userPrompt, turnMsg)
 	stepStart := time.Now()
 	resp, err := target.Client.Generate(ctx, llm.GenerateRequest{
 		SystemPrompt: sysPrompt,
@@ -406,21 +406,25 @@ func (a *Agent) SearchWeb(ctx context.Context, query string) (SearchWebResult, e
 		GoogleSearch: true,
 	})
 	subCall := TraceSubLLMCall{
-		Profile:    target.Profile,
-		Model:      target.Model,
-		DurationMS: time.Since(callStart).Milliseconds(),
-		Usage:      resp.Usage,
+		Profile:      target.Profile,
+		Model:        target.Model,
+		DurationMS:   time.Since(callStart).Milliseconds(),
+		Usage:        resp.Usage,
+		SystemPrompt: sysPrompt,
+		UserPrompt:   userPrompt,
 	}
 	if err != nil {
 		subCall.Error = err.Error()
 		recordSubLLMCall(ctx, subCall)
 		return SearchWebResult{}, err
 	}
-	recordSubLLMCall(ctx, subCall)
 	sources := resp.Sources
 	if len(sources) > 10 {
 		sources = sources[:10]
 	}
+	subCall.ResponseText = truncateTraceText(strings.TrimSpace(resp.Text), a.traceMaxFieldChars())
+	subCall.Sources = sources
+	recordSubLLMCall(ctx, subCall)
 	return SearchWebResult{
 		Query:   q,
 		Profile: target.Profile,
@@ -645,6 +649,9 @@ func (a *Agent) runToolLoop(
 	var executedHistory []handoffToolRecord
 	toolRounds := 0
 	stepNum := 0
+	toolsRecorded := false
+	var pendingSysPrompt string
+	var pendingUserMsg string
 
 	for toolRounds < maxToolRounds {
 		stepNum++
@@ -662,6 +669,18 @@ func (a *Agent) runToolLoop(
 			Usage:      resp.Usage,
 			Thoughts:   truncateTraceText(resp.Thoughts, rec.maxFieldChars),
 			ModelText:  truncateTraceText(resp.Text, rec.maxFieldChars),
+		}
+		if !toolsRecorded {
+			step.Tools = toolDefNames(toolDefs)
+			toolsRecorded = true
+		}
+		if pendingSysPrompt != "" {
+			step.SystemPrompt = pendingSysPrompt
+			pendingSysPrompt = ""
+		}
+		if pendingUserMsg != "" {
+			step.UserMessage = pendingUserMsg
+			pendingUserMsg = ""
 		}
 		if err != nil {
 			step.Error = err.Error()
@@ -760,12 +779,21 @@ func (a *Agent) runToolLoop(
 				rec.recordStep(step)
 				activeTarget = *escalateTarget
 				escalated = true
+				prevSysPrompt := sysPrompt
 				sysPrompt = a.formatSystemPrompt(mode, snap, false)
 				toolDefs = buildToolDefs(baseToolDefs, actionToolDefs, false, snap.hasAttachments)
+				nextUserText := appendSentInterimNotices(initialUserText, sentInterimNotices)
 				messages = []llm.Message{{
 					Role: llm.RoleUser,
-					Text: appendSentInterimNotices(initialUserText, sentInterimNotices),
+					Text: nextUserText,
 				}}
+				toolsRecorded = false
+				if sysPrompt != prevSysPrompt {
+					pendingSysPrompt = sysPrompt
+				}
+				if nextUserText != initialUserText {
+					pendingUserMsg = nextUserText
+				}
 				continue
 			}
 
@@ -838,12 +866,19 @@ func (a *Agent) runToolLoop(
 			rec.recordStep(step)
 			activeTarget = *escalateTarget
 			escalated = true
+			prevSysPrompt := sysPrompt
 			sysPrompt = a.formatSystemPrompt(mode, snap, false)
 			toolDefs = buildToolDefs(baseToolDefs, actionToolDefs, false, snap.hasAttachments)
+			handoffText := buildHandoffUserMessage(initialUserText, reason, executedHistory, sentInterimNotices)
 			messages = []llm.Message{{
 				Role: llm.RoleUser,
-				Text: buildHandoffUserMessage(initialUserText, reason, executedHistory, sentInterimNotices),
+				Text: handoffText,
 			}}
+			toolsRecorded = false
+			if sysPrompt != prevSysPrompt {
+				pendingSysPrompt = sysPrompt
+			}
+			pendingUserMsg = handoffText
 			continue
 		}
 
@@ -1019,9 +1054,10 @@ func (a *Agent) runToolLoop(
 	// Maximum tool rounds exhausted: make one final call keeping the exact same Tools prefix
 	// so Gemini Implicit Context Caching remains warm, while instructing the model not to call tools.
 	stepNum++
+	finalUserText := "ツール呼び出しの上限に達しました。追加のツールは呼ばず、これまでの情報だけでユーザーへの最終返信メッセージを通常のテキストで返してください。"
 	finalMsgs := append(messages, llm.Message{
 		Role: llm.RoleUser,
-		Text: "ツール呼び出しの上限に達しました。追加のツールは呼ばず、これまでの情報だけでユーザーへの最終返信メッセージを通常のテキストで返してください。",
+		Text: finalUserText,
 	})
 	finalStart := time.Now()
 	finalResp, err := activeTarget.Client.Generate(ctx, llm.GenerateRequest{
@@ -1030,14 +1066,24 @@ func (a *Agent) runToolLoop(
 		Tools:        toolDefs,
 	})
 	finalStep := TraceStep{
-		Step:       stepNum,
-		Profile:    activeTarget.Profile,
-		Model:      activeTarget.Model,
-		FinalSynth: true,
-		DurationMS: time.Since(finalStart).Milliseconds(),
-		Usage:      finalResp.Usage,
-		Thoughts:   truncateTraceText(finalResp.Thoughts, rec.maxFieldChars),
-		ModelText:  truncateTraceText(finalResp.Text, rec.maxFieldChars),
+		Step:        stepNum,
+		Profile:     activeTarget.Profile,
+		Model:       activeTarget.Model,
+		FinalSynth:  true,
+		DurationMS:  time.Since(finalStart).Milliseconds(),
+		Usage:       finalResp.Usage,
+		UserMessage: finalUserText,
+		Thoughts:    truncateTraceText(finalResp.Thoughts, rec.maxFieldChars),
+		ModelText:   truncateTraceText(finalResp.Text, rec.maxFieldChars),
+	}
+	if !toolsRecorded {
+		finalStep.Tools = toolDefNames(toolDefs)
+	}
+	if pendingSysPrompt != "" {
+		finalStep.SystemPrompt = pendingSysPrompt
+	}
+	if pendingUserMsg != "" {
+		finalStep.UserMessage = pendingUserMsg + "\n\n---\n\n" + finalUserText
 	}
 	if err != nil {
 		finalStep.Error = err.Error()

@@ -167,6 +167,13 @@ ALTER TABLE messages ADD COLUMN channel TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_messages_session_source_time ON messages(session_id, source, created_at DESC);
 `,
 	},
+	{
+		version: 6,
+		name:    "agent_traces_turn_input",
+		sql: `
+ALTER TABLE agent_traces ADD COLUMN turn_input TEXT NOT NULL DEFAULT '';
+`,
+	},
 }
 
 // Open opens (or creates) the SQLite database at path, applies required PRAGMAs,

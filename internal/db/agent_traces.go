@@ -19,6 +19,7 @@ type AgentTrace struct {
 	Model            string
 	SystemPrompt     string
 	UserInput        string
+	TurnInput        string
 	StepsJSON        string // JSON array of step objects
 	LLMCalls         int
 	ToolCalls        int
@@ -46,17 +47,18 @@ func (d *DB) InsertAgentTrace(ctx context.Context, tr AgentTrace) (int64, error)
 	res, err := d.sqlDB.ExecContext(ctx,
 		`INSERT INTO agent_traces (
 			mode, trigger_message_id, job_id, model,
-			system_prompt, user_input, steps_json,
+			system_prompt, user_input, turn_input, steps_json,
 			llm_calls, tool_calls, final_action, final_text, error_text,
 			prompt_tokens, output_tokens, thought_tokens, cached_tokens, total_tokens,
 			duration_ms, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		tr.Mode,
 		tr.TriggerMessageID,
 		tr.JobID,
 		tr.Model,
 		tr.SystemPrompt,
 		tr.UserInput,
+		tr.TurnInput,
 		tr.StepsJSON,
 		tr.LLMCalls,
 		tr.ToolCalls,
@@ -85,7 +87,7 @@ func (d *DB) InsertAgentTrace(ctx context.Context, tr AgentTrace) (int64, error)
 func (d *DB) GetAgentTrace(ctx context.Context, id int64) (AgentTrace, error) {
 	row := d.sqlDB.QueryRowContext(ctx,
 		`SELECT id, mode, trigger_message_id, job_id, model,
-		        system_prompt, user_input, steps_json,
+		        system_prompt, user_input, turn_input, steps_json,
 		        llm_calls, tool_calls, final_action, final_text, error_text,
 		        prompt_tokens, output_tokens, thought_tokens, cached_tokens, total_tokens,
 		        duration_ms, created_at
@@ -111,7 +113,7 @@ func (d *DB) ListAgentTraces(ctx context.Context, limit int) ([]AgentTrace, erro
 
 	rows, err := d.sqlDB.QueryContext(ctx,
 		`SELECT id, mode, trigger_message_id, job_id, model,
-		        system_prompt, user_input, steps_json,
+		        system_prompt, user_input, turn_input, steps_json,
 		        llm_calls, tool_calls, final_action, final_text, error_text,
 		        prompt_tokens, output_tokens, thought_tokens, cached_tokens, total_tokens,
 		        duration_ms, created_at
@@ -181,7 +183,7 @@ func (d *DB) SearchAgentTraces(ctx context.Context, filter AgentTraceSearchFilte
 		args []any
 	)
 	sb.WriteString(`SELECT id, mode, trigger_message_id, job_id, model,
-		        system_prompt, user_input, steps_json,
+		        system_prompt, user_input, turn_input, steps_json,
 		        llm_calls, tool_calls, final_action, final_text, error_text,
 		        prompt_tokens, output_tokens, thought_tokens, cached_tokens, total_tokens,
 		        duration_ms, created_at
@@ -430,6 +432,7 @@ func scanAgentTrace(s rowScanner) (AgentTrace, error) {
 		&tr.Model,
 		&tr.SystemPrompt,
 		&tr.UserInput,
+		&tr.TurnInput,
 		&tr.StepsJSON,
 		&tr.LLMCalls,
 		&tr.ToolCalls,

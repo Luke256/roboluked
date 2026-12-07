@@ -682,6 +682,7 @@ func (s *Server) handleGetTrace(w http.ResponseWriter, r *http.Request) {
 		"final_text":         s.engine.RedactString(tr.FinalText),
 		"error_text":         errText,
 		"user_input":         s.engine.RedactString(tr.UserInput),
+		"turn_input":         s.engine.RedactString(tr.TurnInput),
 		"system_prompt":      s.engine.RedactString(tr.SystemPrompt),
 		"prompt_tokens":      tr.PromptTokens,
 		"output_tokens":      tr.OutputTokens,

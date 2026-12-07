@@ -28,15 +28,33 @@ func TestDiagnosticsTools(t *testing.T) {
 
 	stepsWithToolErr, err := json.Marshal([]TraceStep{
 		{
-			Step:       1,
-			Profile:    "fast",
-			Model:      "gemini-fast",
-			DurationMS: 420,
-			Usage:      &llm.Usage{PromptTokens: 200, OutputTokens: 50, TotalTokens: 250},
-			Thoughts:   "internal reasoning top-secret-diag-999",
-			ToolCalls:  []TraceToolCall{{Name: "dry_run", Args: map[string]any{"job_id": "weather"}}},
+			Step:         1,
+			Profile:      "fast",
+			Model:        "gemini-fast",
+			DurationMS:   420,
+			Usage:        &llm.Usage{PromptTokens: 200, OutputTokens: 50, TotalTokens: 250},
+			Tools:        []string{"dry_run", "read_job", "web_search"},
+			SystemPrompt: "step1 system prompt blob",
+			UserMessage:  "step1 user message blob",
+			Thoughts:     "internal reasoning top-secret-diag-999",
+			ToolCalls:    []TraceToolCall{{Name: "dry_run", Args: map[string]any{"job_id": "weather"}}},
 			ToolResults: []TraceToolResult{
-				{Name: "dry_run", DurationMS: 300, Error: "script failed with top-secret-diag-999"},
+				{
+					Name:       "dry_run",
+					DurationMS: 300,
+					Error:      "script failed with top-secret-diag-999",
+					SubLLMCalls: []TraceSubLLMCall{
+						{
+							Profile:      "fast",
+							Model:        "gemini-fast",
+							DurationMS:   120,
+							Usage:        &llm.Usage{PromptTokens: 10, OutputTokens: 5, TotalTokens: 15},
+							SystemPrompt: "sub-llm system prompt blob",
+							UserPrompt:   "sub-llm user prompt blob",
+							ResponseText: "sub-llm response text blob",
+						},
+					},
+				},
 			},
 		},
 		{
@@ -201,6 +219,9 @@ func TestDiagnosticsTools(t *testing.T) {
 	if _, hasSys := detail["system_prompt"]; hasSys {
 		t.Fatalf("system_prompt should be omitted by default")
 	}
+	if _, hasTurnInput := detail["turn_input"]; hasTurnInput {
+		t.Fatalf("turn_input must not be included in read_agent_trace to avoid LLM token bloat")
+	}
 	steps := messageMapsFromAny(t, detail["steps"])
 	if len(steps) != 2 {
 		t.Fatalf("steps len = %d, want 2", len(steps))
@@ -208,9 +229,23 @@ func TestDiagnosticsTools(t *testing.T) {
 	if _, hasThoughts := steps[0]["thoughts"]; hasThoughts {
 		t.Fatalf("thoughts should be omitted by default")
 	}
+	for _, omittedKey := range []string{"tools", "system_prompt", "user_message"} {
+		if _, exists := steps[0][omittedKey]; exists {
+			t.Fatalf("step field %q must not be returned by read_agent_trace", omittedKey)
+		}
+	}
 	step0Results := messageMapsFromAny(t, steps[0]["tool_results"])
 	if errStr, _ := step0Results[0]["error"].(string); strings.Contains(errStr, "top-secret-diag-999") || !strings.Contains(errStr, redactedPlaceholder) {
 		t.Fatalf("expected redacted tool result error, got %q", errStr)
+	}
+	subCalls := messageMapsFromAny(t, step0Results[0]["sub_llm_calls"])
+	if len(subCalls) != 1 {
+		t.Fatalf("expected 1 sub_llm_call, got %d", len(subCalls))
+	}
+	for _, omittedSubKey := range []string{"system_prompt", "user_prompt", "response_text", "sources"} {
+		if _, exists := subCalls[0][omittedSubKey]; exists {
+			t.Fatalf("sub_llm_call field %q must not be returned by read_agent_trace", omittedSubKey)
+		}
 	}
 
 	// 3. read_agent_trace with include_thoughts=true and include_system_prompt=true.
