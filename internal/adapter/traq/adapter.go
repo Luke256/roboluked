@@ -23,9 +23,7 @@ import (
 )
 
 const (
-	channelContextMaxEntries     = 20
-	channelContextMaxContentRune = 300
-	markovBotContextName         = "roboluke_markov"
+	markovBotContextName = "roboluke_markov"
 )
 
 var (
@@ -33,15 +31,7 @@ var (
 	ErrChannelNotConfigured = errors.New("traq channel is not configured")
 )
 
-type channelContextEntry struct {
-	MessageID    string
-	AuthorID     string
-	AuthorName   string
-	IsThirdParty bool
-	IsBot        bool
-	Content      string
-	CreatedAt    time.Time
-}
+type channelContextEntry = core.ChannelContextEntry
 
 type traqFileMeta struct {
 	ID   string
@@ -176,7 +166,7 @@ type Adapter struct {
 	botUserName        string
 	stampsByName       map[string]string // lower(name) -> stamp UUID
 	latestMsgByChannel map[string]string
-	channelContext     map[string][]channelContextEntry
+	channelContext     *core.ChannelContextBuffer
 	runCtx             context.Context
 	runCancel          context.CancelFunc
 	wg                 sync.WaitGroup
@@ -229,7 +219,7 @@ func NewAdapter(cfg *config.Config, eng *core.Engine, accessToken string) (*Adap
 		callingDelay:       1 * time.Second,
 		stampsByName:       make(map[string]string),
 		latestMsgByChannel: make(map[string]string),
-		channelContext:     make(map[string][]channelContextEntry),
+		channelContext:     core.NewChannelContextBuffer(core.DefaultChannelContextMaxEntries, core.DefaultChannelContextMaxContentRunes),
 	}
 
 	bot.OnMessageCreated(func(p *payload.MessageCreated) {
@@ -283,7 +273,7 @@ func newAdapterWithClient(cfg *config.Config, eng *core.Engine, client traqClien
 		botUserID:          botUserID,
 		stampsByName:       make(map[string]string),
 		latestMsgByChannel: make(map[string]string),
-		channelContext:     make(map[string][]channelContextEntry),
+		channelContext:     core.NewChannelContextBuffer(core.DefaultChannelContextMaxEntries, core.DefaultChannelContextMaxContentRunes),
 		runCtx:             ctx,
 		runCancel:          cancel,
 	}
@@ -452,7 +442,7 @@ func (a *Adapter) handleMessageCreated(m payload.Message, isDM bool) {
 
 	isOwner := a.isAllowedUser(m.User.ID)
 	channelCtx := a.snapshotChannelContext(m.ChannelID, m.ID)
-	if ctxContent := normalizeChannelContextContent(msgPlainTextOrText(m)); ctxContent != "" {
+	if ctxContent := core.NormalizeChannelContextContent(msgPlainTextOrText(m), core.DefaultChannelContextMaxContentRunes); ctxContent != "" {
 		a.recordChannelContext(m.ChannelID, channelContextEntry{
 			MessageID:    m.ID,
 			AuthorID:     m.User.ID,
@@ -930,112 +920,24 @@ func (a *Adapter) recordBotPostAs(channelID, messageID, authorName, content stri
 	})
 }
 
-func (a *Adapter) channelContextCutoff(now time.Time) time.Time {
-	maxAgeHours := a.cfg.Bot.HistoryMaxAgeHours
-	if maxAgeHours <= 0 {
-		maxAgeHours = 24
-	}
-	return now.UTC().Add(-time.Duration(maxAgeHours) * time.Hour)
-}
-
-func (a *Adapter) recordChannelContext(channelID string, entry channelContextEntry) {
-	channelID = strings.TrimSpace(channelID)
-	entry.Content = normalizeChannelContextContent(entry.Content)
-	if channelID == "" || entry.Content == "" {
-		return
-	}
-	now := a.currentTime().UTC()
-	if entry.CreatedAt.IsZero() {
-		entry.CreatedAt = now
-	} else {
-		entry.CreatedAt = entry.CreatedAt.UTC()
-	}
-	cutoff := a.channelContextCutoff(now)
-
+func (a *Adapter) ensureChannelContext() *core.ChannelContextBuffer {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.channelContext == nil {
-		a.channelContext = make(map[string][]channelContextEntry)
+		a.channelContext = core.NewChannelContextBuffer(core.DefaultChannelContextMaxEntries, core.DefaultChannelContextMaxContentRunes)
 	}
-	entries := a.channelContext[channelID]
-	keepFrom := 0
-	for keepFrom < len(entries) && entries[keepFrom].CreatedAt.Before(cutoff) {
-		keepFrom++
-	}
-	if keepFrom > 0 {
-		entries = append([]channelContextEntry(nil), entries[keepFrom:]...)
-	}
-	if entry.MessageID != "" {
-		for _, ex := range entries {
-			if ex.MessageID == entry.MessageID {
-				a.channelContext[channelID] = entries
-				return
-			}
-		}
-	}
-	entries = append(entries, entry)
-	if len(entries) > channelContextMaxEntries {
-		entries = append([]channelContextEntry(nil), entries[len(entries)-channelContextMaxEntries:]...)
-	}
-	a.channelContext[channelID] = entries
+	return a.channelContext
+}
+
+func (a *Adapter) recordChannelContext(channelID string, entry channelContextEntry) {
+	a.ensureChannelContext().Record(channelID, entry, a.currentTime(), a.cfg.Bot.HistoryMaxAgeHours)
 }
 
 func (a *Adapter) snapshotChannelContext(channelID, excludeMessageID string) []core.ChannelContextMessage {
-	channelID = strings.TrimSpace(channelID)
-	if channelID == "" {
-		return nil
-	}
-	cutoff := a.channelContextCutoff(a.currentTime().UTC())
-
-	a.mu.RLock()
-	entries := a.channelContext[channelID]
-	if len(entries) == 0 {
-		a.mu.RUnlock()
-		return nil
-	}
-	out := make([]core.ChannelContextMessage, 0, len(entries))
-	hasRelevantContext := false
-	for _, e := range entries {
-		if e.CreatedAt.Before(cutoff) {
-			continue
-		}
-		if excludeMessageID != "" && e.MessageID == excludeMessageID {
-			continue
-		}
-		// Include channelContext whenever third-party messages OR external/named bot
-		// (e.g. Markov) messages exist, so the LLM sees non-DB channel exchanges without
-		// duplicating solo owner+assistant chats already stored in core.db.
-		if e.IsThirdParty || (e.IsBot && strings.TrimSpace(e.AuthorName) != "") {
-			hasRelevantContext = true
-		}
-		out = append(out, core.ChannelContextMessage{
-			AuthorName:   e.AuthorName,
-			IsThirdParty: e.IsThirdParty,
-			IsBot:        e.IsBot,
-			Content:      e.Content,
-			CreatedAt:    e.CreatedAt,
-		})
-	}
-	a.mu.RUnlock()
-	if !hasRelevantContext {
-		return nil
-	}
-	return out
-}
-
-func normalizeChannelContextContent(s string) string {
-	s = strings.ReplaceAll(s, "\r\n", " ")
-	s = strings.ReplaceAll(s, "\n", " ")
-	s = strings.ReplaceAll(s, "\r", " ")
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return ""
-	}
-	r := []rune(s)
-	if len(r) <= channelContextMaxContentRune {
-		return s
-	}
-	return string(r[:channelContextMaxContentRune]) + "..."
+	// Include channelContext whenever third-party messages OR external/named bot
+	// (e.g. Markov) messages exist, so the LLM sees non-DB channel exchanges without
+	// duplicating solo owner+assistant chats already stored in core.db.
+	return a.ensureChannelContext().Snapshot(channelID, excludeMessageID, a.currentTime(), a.cfg.Bot.HistoryMaxAgeHours, true)
 }
 
 func traqAuthorDisplayName(u payload.User) string {

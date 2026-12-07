@@ -24,21 +24,10 @@ const (
 	approvalRejectPrefix  = "approval:reject:"
 	discordMaxMsgRunes    = 2000
 
-	channelContextMaxEntries     = 20
-	channelContextMaxContentRune = 300
-
 	defaultTypingInterval = 8 * time.Second
 )
 
-type channelContextEntry struct {
-	MessageID    string
-	AuthorID     string
-	AuthorName   string
-	IsThirdParty bool
-	IsBot        bool
-	Content      string
-	CreatedAt    time.Time
-}
+type channelContextEntry = core.ChannelContextEntry
 
 var (
 	ErrDiscordTokenRequired = errors.New("DISCORD_BOT_TOKEN must not be empty when discord is enabled")
@@ -73,7 +62,7 @@ type Adapter struct {
 	mu                 sync.RWMutex
 	botUserID          string
 	latestMsgByChannel map[string]string
-	channelContext     map[string][]channelContextEntry
+	channelContext     *core.ChannelContextBuffer
 	runCtx             context.Context
 	runCancel          context.CancelFunc
 }
@@ -105,7 +94,7 @@ func NewAdapter(cfg *config.Config, eng *core.Engine, token string) (*Adapter, e
 		now:                time.Now,
 		typingInterval:     defaultTypingInterval,
 		latestMsgByChannel: make(map[string]string),
-		channelContext:     make(map[string][]channelContextEntry),
+		channelContext:     core.NewChannelContextBuffer(core.DefaultChannelContextMaxEntries, core.DefaultChannelContextMaxContentRunes),
 	}
 	dg.AddHandler(func(s *discordgo.Session, r *discordgo.Ready) {
 		if r != nil && r.User != nil {
@@ -142,7 +131,7 @@ func newAdapterWithSession(cfg *config.Config, eng *core.Engine, sess discordSes
 		typingInterval:     defaultTypingInterval,
 		botUserID:          botUserID,
 		latestMsgByChannel: make(map[string]string),
-		channelContext:     make(map[string][]channelContextEntry),
+		channelContext:     core.NewChannelContextBuffer(core.DefaultChannelContextMaxEntries, core.DefaultChannelContextMaxContentRunes),
 		runCtx:             ctx,
 		runCancel:          cancel,
 	}
@@ -191,144 +180,35 @@ func (a *Adapter) currentTime() time.Time {
 	return time.Now()
 }
 
-func (a *Adapter) channelContextCutoff(now time.Time) time.Time {
-	maxAgeHours := a.cfg.Bot.HistoryMaxAgeHours
-	if maxAgeHours <= 0 {
-		maxAgeHours = 24
-	}
-	return now.UTC().Add(-time.Duration(maxAgeHours) * time.Hour)
-}
-
-func (a *Adapter) recordChannelContext(channelID string, entry channelContextEntry) {
-	channelID = strings.TrimSpace(channelID)
-	entry.Content = normalizeChannelContextContent(entry.Content)
-	if channelID == "" || entry.Content == "" {
-		return
-	}
-	now := a.currentTime().UTC()
-	if entry.CreatedAt.IsZero() {
-		entry.CreatedAt = now
-	} else {
-		entry.CreatedAt = entry.CreatedAt.UTC()
-	}
-	cutoff := a.channelContextCutoff(now)
-
+func (a *Adapter) ensureChannelContext() *core.ChannelContextBuffer {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.channelContext == nil {
-		a.channelContext = make(map[string][]channelContextEntry)
+		a.channelContext = core.NewChannelContextBuffer(core.DefaultChannelContextMaxEntries, core.DefaultChannelContextMaxContentRunes)
 	}
+	return a.channelContext
+}
 
-	entries := pruneExpiredContextEntries(a.channelContext[channelID], cutoff)
-	if entry.MessageID != "" {
-		for _, existing := range entries {
-			if existing.MessageID == entry.MessageID {
-				a.channelContext[channelID] = entries
-				return
-			}
-		}
-	}
-	entries = append(entries, entry)
-	if len(entries) > channelContextMaxEntries {
-		entries = append([]channelContextEntry(nil), entries[len(entries)-channelContextMaxEntries:]...)
-	}
-	a.channelContext[channelID] = entries
+func (a *Adapter) recordChannelContext(channelID string, entry channelContextEntry) {
+	a.ensureChannelContext().Record(channelID, entry, a.currentTime(), a.cfg.Bot.HistoryMaxAgeHours)
 }
 
 // snapshotChannelContext returns recent in-memory channel messages when at least one
 // third-party message is present within the retention window; otherwise returns nil so
 // private/single-user channels avoid redundant prompt context.
 func (a *Adapter) snapshotChannelContext(channelID, excludeMessageID string) []core.ChannelContextMessage {
-	channelID = strings.TrimSpace(channelID)
-	if channelID == "" {
-		return nil
-	}
-	cutoff := a.channelContextCutoff(a.currentTime().UTC())
-
-	a.mu.RLock()
-	entries := a.channelContext[channelID]
-	if len(entries) == 0 {
-		a.mu.RUnlock()
-		return nil
-	}
-	out := make([]core.ChannelContextMessage, 0, len(entries))
-	hasThirdParty := false
-	for _, e := range entries {
-		if e.CreatedAt.Before(cutoff) {
-			continue
-		}
-		if excludeMessageID != "" && e.MessageID == excludeMessageID {
-			continue
-		}
-		if e.IsThirdParty {
-			hasThirdParty = true
-		}
-		out = append(out, core.ChannelContextMessage{
-			AuthorName:   e.AuthorName,
-			IsThirdParty: e.IsThirdParty,
-			IsBot:        e.IsBot,
-			Content:      e.Content,
-			CreatedAt:    e.CreatedAt,
-		})
-	}
-	a.mu.RUnlock()
-	if !hasThirdParty {
-		return nil
-	}
-	return out
+	return a.ensureChannelContext().Snapshot(channelID, excludeMessageID, a.currentTime(), a.cfg.Bot.HistoryMaxAgeHours, false)
 }
 
 func (a *Adapter) lookupChannelMessageAuthor(channelID, messageID string) string {
-	channelID = strings.TrimSpace(channelID)
-	messageID = strings.TrimSpace(messageID)
-	if channelID == "" || messageID == "" {
-		return ""
-	}
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-	entries := a.channelContext[channelID]
-	for i := len(entries) - 1; i >= 0; i-- {
-		if entries[i].MessageID == messageID {
-			return entries[i].AuthorID
-		}
-	}
-	return ""
-}
-
-func pruneExpiredContextEntries(entries []channelContextEntry, cutoff time.Time) []channelContextEntry {
-	if len(entries) == 0 {
-		return entries
-	}
-	keepFrom := 0
-	for keepFrom < len(entries) && entries[keepFrom].CreatedAt.Before(cutoff) {
-		keepFrom++
-	}
-	if keepFrom == 0 {
-		return entries
-	}
-	return append([]channelContextEntry(nil), entries[keepFrom:]...)
-}
-
-func normalizeChannelContextContent(s string) string {
-	s = strings.ReplaceAll(s, "\r\n", " ")
-	s = strings.ReplaceAll(s, "\n", " ")
-	s = strings.ReplaceAll(s, "\r", " ")
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return ""
-	}
-	r := []rune(s)
-	if len(r) <= channelContextMaxContentRune {
-		return s
-	}
-	return string(r[:channelContextMaxContentRune]) + "..."
+	return a.ensureChannelContext().LookupAuthor(channelID, messageID)
 }
 
 func formatChannelContextContent(m *discordgo.Message) string {
 	if m == nil {
 		return ""
 	}
-	text := normalizeChannelContextContent(m.Content)
+	text := core.NormalizeChannelContextContent(m.Content, core.DefaultChannelContextMaxContentRunes)
 	if text != "" {
 		return text
 	}
