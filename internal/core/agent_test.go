@@ -1823,3 +1823,77 @@ func TestPromptAndToolPruningOnEscalationAndAttachments(t *testing.T) {
 		t.Errorf("strong tools should include attachment tools when active attachment exists")
 	}
 }
+
+func TestAgentChannelContextNamedBotAndDeduplication(t *testing.T) {
+	cfg := setupTestEnv(t)
+	jst, _ := time.LoadLocation("Asia/Tokyo")
+	now := time.Date(2026, 12, 7, 17, 40, 0, 0, jst)
+	clock := newFakeClock(now)
+	eng, _ := newTestEngine(t, cfg, WithClock(clock.Now))
+	mock := &scriptedLLM{
+		responses: []llm.GenerateResponse{{Text: "了解！"}},
+	}
+	ag, err := NewAgent(eng, mock)
+	if err != nil {
+		t.Fatalf("NewAgent: %v", err)
+	}
+	eng.SetAgent(ag)
+
+	ctx := context.Background()
+	// Seed older DB message, a job notification, and recent user+assistant messages that also exist in channelContext.
+	for _, m := range []db.Message{
+		{Role: "user", Source: "traq", Content: "朝のつぶやき", CreatedAt: time.Date(2026, 12, 7, 10, 0, 0, 0, jst).UTC()},
+		{Role: "job_notification", Source: "reminder", Content: "リマインダー通知", CreatedAt: time.Date(2026, 12, 7, 17, 37, 0, 0, jst).UTC()},
+		{Role: "user", Source: "traq", Content: "@BOT_roboluke で、どうなんですか", CreatedAt: time.Date(2026, 12, 7, 17, 37, 40, 0, jst).UTC()},
+		{Role: "assistant", Source: "traq", Content: "直近のLLM返信だよ", CreatedAt: time.Date(2026, 12, 7, 17, 37, 42, 0, jst).UTC()},
+	} {
+		if _, err := eng.DB().InsertMessage(ctx, m); err != nil {
+			t.Fatalf("InsertMessage: %v", err)
+		}
+	}
+
+	reply, err := eng.HandleIncomingMessage(ctx, IncomingMessage{
+		Source:    "traq",
+		Content:   "@BOT_roboluke どう？",
+		Addressed: true,
+		ChannelContext: []ChannelContextMessage{
+			{AuthorName: "mumumu", IsThirdParty: true, Content: "起こすのも仕事だよね", CreatedAt: time.Date(2026, 12, 7, 17, 36, 0, 0, jst).UTC()},
+			{AuthorName: "roboluke_markov", IsBot: true, Content: "車欲しい", CreatedAt: time.Date(2026, 12, 7, 17, 36, 5, 0, jst).UTC()},
+			{AuthorName: "luke", Content: "@BOT_roboluke で、どうなんですか", CreatedAt: time.Date(2026, 12, 7, 17, 37, 40, 0, jst).UTC()},
+			{IsBot: true, Content: "直近のLLM返信だよ", CreatedAt: time.Date(2026, 12, 7, 17, 37, 42, 0, jst).UTC()},
+		},
+	})
+	if err != nil || reply.Action != ReplyActionReply {
+		t.Fatalf("HandleIncomingMessage = %+v, err=%v", reply, err)
+	}
+
+	userTurn := mock.Requests()[0].Messages[0].Text
+	// Named bot appears as bot:<name> with generic explanation (not assistant).
+	for _, want := range []string{
+		"[12/07 17:36 bot:roboluke_markov] 車欲しい",
+		"[12/07 17:37 assistant] 直近のLLM返信だよ",
+		"`bot:<名前>` はこのチャンネル上の別ボット・別機能による発言です",
+	} {
+		if !strings.Contains(userTurn, want) {
+			t.Errorf("user turn missing %q:\n%s", want, userTurn)
+		}
+	}
+
+	// Primary timeline must keep older & non-traq reminder entries, and drop duplicated recent user/assistant entries.
+	tlStart := strings.Index(userTurn, "## 直近のタイムライン (messages)")
+	chStart := strings.Index(userTurn, "## このチャンネルの直近ログ")
+	if tlStart < 0 || chStart < 0 || tlStart >= chStart {
+		t.Fatalf("expected timeline before channel context:\n%s", userTurn)
+	}
+	tlSection := userTurn[tlStart:chStart]
+	if !strings.Contains(tlSection, "朝のつぶやき") || !strings.Contains(tlSection, "リマインダー通知") {
+		t.Errorf("timeline missing non-duplicated entries:\n%s", tlSection)
+	}
+	if strings.Contains(tlSection, "で、どうなんですか") || strings.Contains(tlSection, "直近のLLM返信だよ") {
+		t.Errorf("timeline still contains entries duplicated in channelContext:\n%s", tlSection)
+	}
+	// Duplicated messages should still appear exactly once in the full prompt (inside channelContext).
+	if strings.Count(userTurn, "直近のLLM返信だよ") != 1 {
+		t.Errorf("expected 直近のLLM返信だよ once in prompt, got %d:\n%s", strings.Count(userTurn, "直近のLLM返信だよ"), userTurn)
+	}
+}

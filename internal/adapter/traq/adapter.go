@@ -2,6 +2,7 @@ package traq
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -24,6 +25,7 @@ import (
 const (
 	channelContextMaxEntries     = 20
 	channelContextMaxContentRune = 300
+	markovBotContextName         = "roboluke_markov"
 )
 
 var (
@@ -505,11 +507,12 @@ func (a *Adapter) handleMessageCreated(m payload.Message, isDM bool) {
 func (a *Adapter) handleOwnerCoreTurn(m payload.Message, logicalChannel, rawText string, channelCtx []core.ChannelContextMessage) {
 	ctx := a.baseContext()
 	atts := a.downloadMessageFiles(ctx, rawText)
+	content := formatTraQEmbeds(rawText)
 
 	reply, err := a.engine.HandleIncomingMessage(ctx, core.IncomingMessage{
 		Source:         "traq",
 		Channel:        logicalChannel,
-		Content:        rawText,
+		Content:        content,
 		Attachments:    atts,
 		Addressed:      true,
 		ChannelContext: channelCtx,
@@ -568,7 +571,7 @@ func (a *Adapter) runLegacyMarkovBehaviors(m payload.Message) {
 		if msgID, err := a.client.PostMessage(ctx, m.ChannelID, "にゃーん"); err != nil {
 			log.Printf("traq: send meow response failed: %v", err)
 		} else {
-			a.recordBotPost(m.ChannelID, msgID, "にゃーん", true)
+			a.recordBotPostAs(m.ChannelID, msgID, markovBotContextName, "にゃーん", true)
 		}
 		if a.isMarkovOwner(m.User.ID) {
 			hcCh := a.healthCheckChannelID(m.ChannelID)
@@ -576,7 +579,7 @@ func (a *Adapter) runLegacyMarkovBehaviors(m payload.Message) {
 			if msgID, err := a.client.PostMessage(ctx, hcCh, hc); err != nil {
 				log.Printf("traq: send health check failed: %v", err)
 			} else {
-				a.recordBotPost(hcCh, msgID, hc, true)
+				a.recordBotPostAs(hcCh, msgID, markovBotContextName, hc, true)
 			}
 		}
 	}
@@ -605,7 +608,7 @@ func (a *Adapter) runLegacyMarkovBehaviors(m payload.Message) {
 				log.Printf("traq: send markov calling response failed: %v", err)
 				return
 			}
-			a.recordBotPost(m.ChannelID, msgID, generated, true)
+			a.recordBotPostAs(m.ChannelID, msgID, markovBotContextName, generated, true)
 		}()
 	}
 
@@ -638,7 +641,7 @@ func (a *Adapter) runLegacyMarkovBehaviors(m payload.Message) {
 				log.Printf("traq: send markov random message failed: %v", err)
 				return
 			}
-			a.recordBotPost(channelID, msgID, generated, true)
+			a.recordBotPostAs(channelID, msgID, markovBotContextName, generated, true)
 		}(m.ChannelID, wait)
 	}
 }
@@ -910,15 +913,20 @@ func (a *Adapter) shouldQuoteMessage(channelID, messageID string) bool {
 }
 
 func (a *Adapter) recordBotPost(channelID, messageID, content string, updateLatest bool) {
+	a.recordBotPostAs(channelID, messageID, "", content, updateLatest)
+}
+
+func (a *Adapter) recordBotPostAs(channelID, messageID, authorName, content string, updateLatest bool) {
 	if updateLatest && messageID != "" {
 		a.recordLatestChannelMessage(channelID, messageID)
 	}
 	a.recordChannelContext(channelID, channelContextEntry{
-		MessageID: messageID,
-		AuthorID:  a.getBotUserID(),
-		IsBot:     true,
-		Content:   content,
-		CreatedAt: a.currentTime().UTC(),
+		MessageID:  messageID,
+		AuthorID:   a.getBotUserID(),
+		AuthorName: authorName,
+		IsBot:      true,
+		Content:    content,
+		CreatedAt:  a.currentTime().UTC(),
 	})
 }
 
@@ -994,9 +1002,10 @@ func (a *Adapter) snapshotChannelContext(channelID, excludeMessageID string) []c
 		if excludeMessageID != "" && e.MessageID == excludeMessageID {
 			continue
 		}
-		// Include channelContext whenever third-party messages OR bot (including Markov) messages exist,
-		// so the LLM can see what Markov just said or what other traP members were talking about.
-		if e.IsThirdParty || e.IsBot {
+		// Include channelContext whenever third-party messages OR external/named bot
+		// (e.g. Markov) messages exist, so the LLM sees non-DB channel exchanges without
+		// duplicating solo owner+assistant chats already stored in core.db.
+		if e.IsThirdParty || (e.IsBot && strings.TrimSpace(e.AuthorName) != "") {
 			hasRelevantContext = true
 		}
 		out = append(out, core.ChannelContextMessage{
@@ -1049,12 +1058,40 @@ func messageTimeOrFallback(t, fallback time.Time) time.Time {
 	return fallback.UTC()
 }
 
-// msgPlainTextOrText returns PlainText if non-empty, otherwise Text.
+// msgPlainTextOrText returns PlainText if non-empty, otherwise Text with traQ embeds formatted.
 func msgPlainTextOrText(m payload.Message) string {
 	if s := strings.TrimSpace(m.PlainText); s != "" {
 		return s
 	}
-	return strings.TrimSpace(m.Text)
+	return formatTraQEmbeds(strings.TrimSpace(m.Text))
+}
+
+// formatTraQEmbeds replaces traQ raw embed JSON (!{"type":"user","raw":"@foo","id":"..."})
+// with its human-readable "raw" token while preserving surrounding markdown, quotes, and URLs.
+func formatTraQEmbeds(s string) string {
+	if !strings.Contains(s, "!{") {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		if s[i] == '!' && i+1 < len(s) && s[i+1] == '{' {
+			dec := json.NewDecoder(strings.NewReader(s[i+1:]))
+			var emb struct {
+				Type string `json:"type"`
+				Raw  string `json:"raw"`
+				ID   string `json:"id"`
+			}
+			if err := dec.Decode(&emb); err == nil && emb.Type != "" && emb.Raw != "" && emb.ID != "" {
+				b.WriteString(emb.Raw)
+				i += 1 + int(dec.InputOffset())
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String()
 }
 
 func formatApprovalMessage(req core.ApprovalPrompt) string {

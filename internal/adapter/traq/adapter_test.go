@@ -328,8 +328,8 @@ func TestTraQOwnerLLMTriggerCommandsAndThirdPartyMarkov(t *testing.T) {
 	if !strings.Contains(reqPrompt, "note.txt") {
 		t.Errorf("expected downloaded traQ file attachment metadata in prompt:\n%s", reqPrompt)
 	}
-	if !strings.Contains(reqPrompt, "テスト発言です") {
-		t.Errorf("expected prior Markov message in channelContext:\n%s", reqPrompt)
+	if !strings.Contains(reqPrompt, "bot:roboluke_markov] テスト発言です") {
+		t.Errorf("expected prior Markov message labeled as bot:roboluke_markov in channelContext:\n%s", reqPrompt)
 	}
 	llmPosts := client.snapshotPosts()[beforePosts:]
 	if len(llmPosts) != 1 || llmPosts[0].content != "はーい、了解だよ！" {
@@ -450,5 +450,54 @@ func TestTraQSendChatResponseAppendsReplyLinkAtEnd(t *testing.T) {
 	}
 	if strings.Contains(posts[1].content, "https://q.trap.jp/messages/") {
 		t.Fatalf("second chunk must not contain reply link: %q", posts[1].content)
+	}
+}
+
+func TestTraQEmbedFormattingAndSoloChannelContextOmission(t *testing.T) {
+	adapter, _, mockLLM, eng, _ := setupTraQTestEnv(t,
+		llm.GenerateResponse{Text: "了解1"},
+		llm.GenerateResponse{Text: "了解2"},
+	)
+
+	// 1. Triggered owner message with raw traQ embed JSON should be formatted to @BOT_roboluke (no raw JSON).
+	adapter.handleMessageCreated(payload.Message{
+		ID:        "emb-1",
+		ChannelID: "ch-solo",
+		User:      payload.User{ID: "owner-uuid", Name: "luke"},
+		Text:      `!{"type":"user","raw":"@BOT_roboluke","id":"019831cf-c8f9-7032-8fed-9e27a277edf3"} AIるーく これ確認して`,
+		PlainText: `@BOT_roboluke AIるーく これ確認して`,
+		CreatedAt: time.Now(),
+	}, false)
+
+	// 2. Follow-up in the same solo channel (no third-party, no Markov): channelContext should NOT be attached.
+	adapter.handleMessageCreated(payload.Message{
+		ID:        "emb-2",
+		ChannelID: "ch-solo",
+		User:      payload.User{ID: "owner-uuid", Name: "luke"},
+		Text:      `!{"type":"user","raw":"@BOT_roboluke","id":"019831cf-c8f9-7032-8fed-9e27a277edf3"} AIるーく 続き`,
+		PlainText: `@BOT_roboluke AIるーく 続き`,
+		CreatedAt: time.Now().Add(time.Second),
+	}, false)
+
+	if mockLLM.count() != 2 {
+		t.Fatalf("LLM calls = %d, want 2", mockLLM.count())
+	}
+	req1 := mockLLM.requests[0].Messages[0].Text
+	if strings.Contains(req1, `"type":"user"`) || !strings.Contains(req1, "@BOT_roboluke AIるーく これ確認して") {
+		t.Errorf("expected formatted traQ mention without raw JSON:\n%s", req1)
+	}
+	req2 := mockLLM.requests[1].Messages[0].Text
+	if strings.Contains(req2, "このチャンネルの直近ログ") {
+		t.Errorf("solo owner+LLM channel should omit redundant channelContext:\n%s", req2)
+	}
+
+	msgs, err := eng.DB().ListRecentMessages(context.Background(), "global", 10, nil)
+	if err != nil {
+		t.Fatalf("ListRecentMessages: %v", err)
+	}
+	for _, m := range msgs {
+		if strings.Contains(m.Content, `"type":"user"`) {
+			t.Errorf("raw traQ embed JSON leaked into DB message: %q", m.Content)
+		}
 	}
 }
