@@ -2006,3 +2006,258 @@ func TestAgentTurnPromptCachePrefixStabilityAndCrossFrontendCap(t *testing.T) {
 		t.Errorf("turn 3 did not share turn 2's full prefix (prompt cache would miss!)\n--- turn 2 prefix ---\n%s\n--- turn 3 ---\n%s", prefix2, t3)
 	}
 }
+
+func TestAgentChatSessionMultiTurnContinuityDeltaAndResets(t *testing.T) {
+	cfg := setupTestEnv(t)
+	cfg.Bot.HistoryLimit = 15
+	jst, _ := time.LoadLocation("Asia/Tokyo")
+	t0 := time.Date(2026, 12, 7, 17, 30, 0, 0, jst)
+	clock := newFakeClock(t0)
+	eng, _ := newTestEngine(t, cfg, WithClock(clock.Now))
+	mock := &scriptedLLM{
+		responses: []llm.GenerateResponse{
+			{Text: "1ターン目の返事だよ"},
+			{Text: "2ターン目の返事だよ"},
+			{Text: "3ターン目の返事だよ"},
+			{Text: "TTL後の返事だよ"},
+			{Text: "記憶更新後の返事だよ"},
+		},
+	}
+	ag, err := NewAgent(eng, mock)
+	if err != nil {
+		t.Fatalf("NewAgent: %v", err)
+	}
+	eng.SetAgent(ag)
+
+	ctx := context.Background()
+	if _, err := eng.DB().InsertMessage(ctx, db.Message{
+		Role:      "user",
+		Source:    "traq",
+		Channel:   "traq_times",
+		Content:   "事前のつぶやき",
+		CreatedAt: t0.Add(-10 * time.Minute).UTC(),
+	}); err != nil {
+		t.Fatalf("InsertMessage seed: %v", err)
+	}
+
+	// Turn 1: fresh single-message turn.
+	r1, err := eng.HandleIncomingMessage(ctx, IncomingMessage{
+		Source:    "traq",
+		Channel:   "traq_times",
+		Content:   "@BOT_roboluke 1回目",
+		Addressed: true,
+	})
+	if err != nil || r1.Action != ReplyActionReply {
+		t.Fatalf("turn 1 = (%+v, %v)", r1, err)
+	}
+
+	// Between Turn 1 and Turn 2: an untriggered owner note + third_party + named bot arrive.
+	clock.Set(t0.Add(15 * time.Second))
+	if _, err := eng.RecordUserMessage(ctx, "traq", "traq_times", "間に挟んだ独り言"); err != nil {
+		t.Fatalf("RecordUserMessage: %v", err)
+	}
+	clock.Set(t0.Add(30 * time.Second))
+	chCtx2 := []ChannelContextMessage{
+		{AuthorName: "luke", Content: "@BOT_roboluke 1回目", CreatedAt: t0.UTC()},
+		{IsBot: true, Content: "1ターン目の返事だよ", CreatedAt: t0.Add(time.Second).UTC()},
+		{AuthorName: "mumumu", IsThirdParty: true, Content: "第三者の割り込み", CreatedAt: t0.Add(10 * time.Second).UTC()},
+		{AuthorName: "luke", Content: "間に挟んだ独り言", CreatedAt: t0.Add(15 * time.Second).UTC()},
+		{AuthorName: "roboluke_markov", IsBot: true, Content: "マルコフの一言", CreatedAt: t0.Add(20 * time.Second).UTC()},
+	}
+	r2, err := eng.HandleIncomingMessage(ctx, IncomingMessage{
+		Source:         "traq",
+		Channel:        "traq_times",
+		Content:        "@BOT_roboluke 2回目",
+		Addressed:      true,
+		ChannelContext: chCtx2,
+	})
+	if err != nil || r2.Action != ReplyActionReply {
+		t.Fatalf("turn 2 = (%+v, %v)", r2, err)
+	}
+
+	// Turn 3 (20s later, no new delta other than Turn 2 itself): should keep exact prefix of Turn 2.
+	clock.Set(t0.Add(50 * time.Second))
+	chCtx3 := append(append([]ChannelContextMessage(nil), chCtx2...),
+		ChannelContextMessage{AuthorName: "luke", Content: "@BOT_roboluke 2回目", CreatedAt: t0.Add(30 * time.Second).UTC()},
+		ChannelContextMessage{IsBot: true, Content: "2ターン目の返事だよ", CreatedAt: t0.Add(31 * time.Second).UTC()},
+	)
+	r3, err := eng.HandleIncomingMessage(ctx, IncomingMessage{
+		Source:         "traq",
+		Channel:        "traq_times",
+		Content:        "@BOT_roboluke 3回目",
+		Addressed:      true,
+		ChannelContext: chCtx3,
+	})
+	if err != nil || r3.Action != ReplyActionReply {
+		t.Fatalf("turn 3 = (%+v, %v)", r3, err)
+	}
+
+	// Turn 4 (6 minutes later > chatSessionTTL): must reset to fresh 1-message request.
+	clock.Set(t0.Add(7 * time.Minute))
+	if _, err := eng.HandleIncomingMessage(ctx, IncomingMessage{
+		Source:    "traq",
+		Channel:   "traq_times",
+		Content:   "@BOT_roboluke TTL後",
+		Addressed: true,
+	}); err != nil {
+		t.Fatalf("turn 4: %v", err)
+	}
+
+	// Turn 5 (20s later, but a new memory changes SystemPrompt): must reset to fresh 1-message request.
+	clock.Set(t0.Add(7*time.Minute + 20*time.Second))
+	if _, err := eng.DB().InsertMemory(ctx, db.Memory{
+		Category:  "fact",
+		Content:   "新しい記憶テスト",
+		CreatedAt: clock.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("InsertMemory: %v", err)
+	}
+	if _, err := eng.HandleIncomingMessage(ctx, IncomingMessage{
+		Source:    "traq",
+		Channel:   "traq_times",
+		Content:   "@BOT_roboluke 記憶更新後",
+		Addressed: true,
+	}); err != nil {
+		t.Fatalf("turn 5: %v", err)
+	}
+
+	reqs := mock.Requests()
+	if len(reqs) != 5 {
+		t.Fatalf("requests = %d, want 5", len(reqs))
+	}
+
+	// Turn 1: single message.
+	if len(reqs[0].Messages) != 1 {
+		t.Fatalf("turn 1 messages = %d, want 1", len(reqs[0].Messages))
+	}
+
+	// Turn 2: 3 messages [user(exact T1), model(T1 reply), user(delta + T2)].
+	if len(reqs[1].Messages) != 3 {
+		t.Fatalf("turn 2 messages = %d, want 3", len(reqs[1].Messages))
+	}
+	if reqs[1].Messages[0].Text != reqs[0].Messages[0].Text {
+		t.Errorf("turn 2 Messages[0] must be byte-identical to turn 1 Messages[0]")
+	}
+	if reqs[1].Messages[1].Role != llm.RoleModel || reqs[1].Messages[1].Text != "1ターン目の返事だよ" {
+		t.Errorf("turn 2 Messages[1] = %+v, want model T1 reply", reqs[1].Messages[1])
+	}
+	t2Delta := reqs[1].Messages[2].Text
+	for _, want := range []string{"[継続ターン #2]", "third_party:mumumu", "bot:roboluke_markov", "間に挟んだ独り言", "@BOT_roboluke 2回目"} {
+		if !strings.Contains(t2Delta, want) {
+			t.Errorf("turn 2 delta missing %q:\n%s", want, t2Delta)
+		}
+	}
+	if strings.Contains(t2Delta, "1ターン目の返事だよ") {
+		t.Errorf("turn 2 delta should not duplicate T1 reply:\n%s", t2Delta)
+	}
+	if strings.Count(t2Delta, "間に挟んだ独り言") != 1 {
+		t.Errorf("turn 2 delta should deduplicate owner note between DB and channelContext:\n%s", t2Delta)
+	}
+
+	// Turn 3: 5 messages, preserving Turn 2's [0..2] byte-for-byte, with clean minimal delta.
+	if len(reqs[2].Messages) != 5 {
+		t.Fatalf("turn 3 messages = %d, want 5", len(reqs[2].Messages))
+	}
+	for i := 0; i < 3; i++ {
+		if reqs[2].Messages[i].Text != reqs[1].Messages[i].Text || reqs[2].Messages[i].Role != reqs[1].Messages[i].Role {
+			t.Errorf("turn 3 Messages[%d] diverged from turn 2 Messages[%d]", i, i)
+		}
+	}
+	t3Delta := reqs[2].Messages[4].Text
+	if !strings.Contains(t3Delta, "[継続ターン #3]") || !strings.Contains(t3Delta, "@BOT_roboluke 3回目") {
+		t.Errorf("turn 3 delta malformed:\n%s", t3Delta)
+	}
+	if strings.Contains(t3Delta, "このチャンネルの新着ログ") || strings.Contains(t3Delta, "前回以降のタイムライン") {
+		t.Errorf("turn 3 with no intervening events should omit empty delta sections:\n%s", t3Delta)
+	}
+
+	// Turn 4 (after TTL) and Turn 5 (after sysPrompt change): both reset to 1-message fresh turns.
+	if len(reqs[3].Messages) != 1 || strings.Contains(reqs[3].Messages[0].Text, "[継続ターン") {
+		t.Errorf("turn 4 after TTL should reset to fresh 1-message turn, got %d msgs:\n%s", len(reqs[3].Messages), reqs[3].Messages[0].Text)
+	}
+	if len(reqs[4].Messages) != 1 || strings.Contains(reqs[4].Messages[0].Text, "[継続ターン") {
+		t.Errorf("turn 5 after SystemPrompt change should reset to fresh 1-message turn, got %d msgs", len(reqs[4].Messages))
+	}
+}
+
+func TestAgentChatSessionEscalationRestoresFullHistory(t *testing.T) {
+	cfg := setupTestEnv(t)
+	jst, _ := time.LoadLocation("Asia/Tokyo")
+	t0 := time.Date(2026, 12, 7, 17, 40, 0, 0, jst)
+	clock := newFakeClock(t0)
+	eng, _ := newTestEngine(t, cfg, WithClock(clock.Now))
+
+	fastMock := &scriptedLLM{
+		responses: []llm.GenerateResponse{
+			{Text: "1ターン目はfastで返答"},
+			{ToolCalls: []llm.ToolCall{{Name: ToolNameEscalateModel, Args: map[string]any{"reason": "ジョブ作成"}}}},
+			{Text: "3ターン目は新規セッション"},
+		},
+	}
+	strongMock := &scriptedLLM{
+		responses: []llm.GenerateResponse{
+			{Text: "strongで対応したよ"},
+		},
+	}
+	router, err := llm.NewRouter(
+		map[string]llm.ModelTarget{
+			"fast":   {Provider: "gemini", Model: "gemini-3.5-flash-lite", Client: fastMock},
+			"strong": {Provider: "gemini", Model: "gemini-4-hydrogen", Client: strongMock},
+		},
+		map[string]string{"chat": "fast"},
+		"strong",
+	)
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	ag, err := NewAgentWithRouter(eng, router)
+	if err != nil {
+		t.Fatalf("NewAgentWithRouter: %v", err)
+	}
+	eng.SetAgent(ag)
+
+	ctx := context.Background()
+	if _, err := eng.DB().InsertMessage(ctx, db.Message{
+		Role:      "user",
+		Source:    "traq",
+		Content:   "以前の大切な文脈",
+		CreatedAt: t0.Add(-5 * time.Minute).UTC(),
+	}); err != nil {
+		t.Fatalf("InsertMessage: %v", err)
+	}
+
+	// Turn 1: normal fast reply seeds the session.
+	if _, err := eng.HandleIncomingMessage(ctx, IncomingMessage{Source: "traq", Content: "こんにちは", Addressed: true}); err != nil {
+		t.Fatalf("turn 1: %v", err)
+	}
+	// Turn 2 (20s later): fast sees multi-turn session, escalates -> strong must get full history!
+	clock.Set(t0.Add(20 * time.Second))
+	r2, err := eng.HandleIncomingMessage(ctx, IncomingMessage{Source: "traq", Content: "ジョブ作って", Addressed: true})
+	if err != nil || r2.Text != "strongで対応したよ" {
+		t.Fatalf("turn 2 = (%+v, %v)", r2, err)
+	}
+	// Turn 3 (20s later): escalation cleared the fast session -> starts fresh with 1 message.
+	clock.Set(t0.Add(40 * time.Second))
+	if _, err := eng.HandleIncomingMessage(ctx, IncomingMessage{Source: "traq", Content: "ありがとう", Addressed: true}); err != nil {
+		t.Fatalf("turn 3: %v", err)
+	}
+
+	fastReqs := fastMock.Requests()
+	strongReqs := strongMock.Requests()
+	if len(fastReqs) != 3 || len(strongReqs) != 1 {
+		t.Fatalf("fast=%d strong=%d, want 3 and 1", len(fastReqs), len(strongReqs))
+	}
+	if len(fastReqs[1].Messages) != 3 {
+		t.Errorf("turn 2 fast request should continue session (3 msgs), got %d", len(fastReqs[1].Messages))
+	}
+	strongMsg := strongReqs[0].Messages[0].Text
+	if len(strongReqs[0].Messages) != 1 || !strings.Contains(strongMsg, "以前の大切な文脈") || !strings.Contains(strongMsg, "1ターン目はfastで返答") {
+		t.Errorf("escalated strong request must receive full fresh timeline, got:\n%s", strongMsg)
+	}
+	if strings.Contains(strongMsg, "[継続ターン") {
+		t.Errorf("escalated strong request must not use continuation delta:\n%s", strongMsg)
+	}
+	if len(fastReqs[2].Messages) != 1 {
+		t.Errorf("turn 3 after escalation must reset to fresh 1-message session, got %d", len(fastReqs[2].Messages))
+	}
+}
