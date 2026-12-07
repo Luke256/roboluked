@@ -205,7 +205,7 @@ func (jm *JobManager) SaveDraft(jobID string, meta *JobMeta, script *string) err
 	if meta == nil && script == nil {
 		return errors.New("SaveDraft requires at least meta or script")
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := mkdirAllInheritOwner(dir, 0o755); err != nil {
 		return fmt.Errorf("create job dir %q: %w", dir, err)
 	}
 
@@ -285,7 +285,7 @@ func (jm *JobManager) SaveDraftPatch(jobID string, metaPatch map[string]any, scr
 	if metaPatch == nil && script == nil {
 		return JobMeta{}, nil, errors.New("save_draft requires at least meta or script")
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := mkdirAllInheritOwner(dir, 0o755); err != nil {
 		return JobMeta{}, nil, fmt.Errorf("create job dir %q: %w", dir, err)
 	}
 

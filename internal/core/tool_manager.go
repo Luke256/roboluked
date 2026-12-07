@@ -298,7 +298,7 @@ func (tm *CustomToolManager) SaveDraftPatch(toolID string, metaPatch map[string]
 		hasBase = true
 	}
 
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := mkdirAllInheritOwner(dir, 0o755); err != nil {
 		return ToolMeta{}, nil, fmt.Errorf("create tool dir %q: %w", dir, err)
 	}
 	if metaPatch != nil {

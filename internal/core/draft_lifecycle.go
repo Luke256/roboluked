@@ -201,6 +201,7 @@ func promoteDraftFiles(
 		if err := tmp.Close(); err != nil {
 			return rollback(fmt.Errorf("close temp meta file: %w", err))
 		}
+		inheritFileOwner(tmpMetaPath, metaProdPath)
 
 		if fileExists(metaProdPath) {
 			if err := os.Rename(metaProdPath, metaProdPath+".prev"); err != nil {
@@ -289,6 +290,7 @@ func rollbackBackupFiles(dir string, hasScriptPrev, hasMetaPrev bool, targetMeta
 			revertScript()
 			return fmt.Errorf("close temp meta rollback file: %w", err)
 		}
+		inheritFileOwner(metaTmpPath, metaProdPath)
 
 		if fileExists(metaProdPath) {
 			if err := os.Rename(metaProdPath, metaPrevPath); err != nil {

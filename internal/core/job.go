@@ -198,7 +198,7 @@ func SaveJobMeta(path string, meta JobMeta) error {
 		return err
 	}
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := mkdirAllInheritOwner(dir, 0o755); err != nil {
 		return fmt.Errorf("create job dir %q: %w", dir, err)
 	}
 	data, err := json.MarshalIndent(meta, "", "  ")
@@ -212,7 +212,7 @@ func SaveJobMeta(path string, meta JobMeta) error {
 
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := mkdirAllInheritOwner(dir, 0o755); err != nil {
 		return fmt.Errorf("create dir %q: %w", dir, err)
 	}
 	tmp, err := os.CreateTemp(dir, ".tmp-*")
@@ -233,6 +233,7 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 		_ = os.Remove(tmpName)
 		return fmt.Errorf("close temp file: %w", err)
 	}
+	inheritFileOwner(tmpName, path)
 	if err := os.Rename(tmpName, path); err != nil {
 		_ = os.Remove(tmpName)
 		return fmt.Errorf("rename %q: %w", path, err)

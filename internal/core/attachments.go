@@ -144,7 +144,7 @@ func (am *AttachmentManager) SaveFromReader(ctx context.Context, source, filenam
 
 	safeName := sanitizeAttachmentFilename(filename)
 	attDir := filepath.Join(am.cfg.AttachmentsDir(), attID)
-	if err := os.MkdirAll(attDir, 0o700); err != nil {
+	if err := mkdirAllInheritOwner(attDir, 0o700); err != nil {
 		return db.Attachment{}, fmt.Errorf("create attachment dir: %w", err)
 	}
 	cleanupDir := true
@@ -176,6 +176,7 @@ func (am *AttachmentManager) SaveFromReader(ctx context.Context, source, filenam
 
 	finalPath := filepath.Join(attDir, safeName)
 	_ = os.Chmod(tmpPath, 0o600)
+	inheritFileOwner(tmpPath, finalPath)
 	if err := os.Rename(tmpPath, finalPath); err != nil {
 		return db.Attachment{}, fmt.Errorf("finalize attachment file: %w", err)
 	}

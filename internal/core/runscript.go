@@ -556,7 +556,7 @@ func writeLastRunLog(logPath string, res RunScriptResult) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "=== stdout (truncated=%t) ===\n%s\n", res.StdoutTruncated, res.Stdout)
 	fmt.Fprintf(&b, "=== stderr (truncated=%t) ===\n%s\n", res.StderrTruncated, res.Stderr)
-	return os.WriteFile(logPath, []byte(b.String()), 0o600)
+	return writeFileAtomic(logPath, []byte(b.String()), 0o600)
 }
 
 func stageScriptAttachments(runTmpDir string, dryRun bool, attachments []ScriptAttachment) ([]ScriptAttachment, error) {

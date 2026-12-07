@@ -154,7 +154,7 @@ func SaveToolMeta(path string, meta ToolMeta) error {
 		return err
 	}
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := mkdirAllInheritOwner(dir, 0o755); err != nil {
 		return fmt.Errorf("create tool dir %q: %w", dir, err)
 	}
 	data, err := json.MarshalIndent(meta, "", "  ")

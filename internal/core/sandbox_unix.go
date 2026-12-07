@@ -79,6 +79,18 @@ func warnSandboxLookupOnce(name string, err error) {
 // runner UID/GID is blocked at the OS permission layer. It also ensures uv-cache is writable
 // by the runner user.
 func HardenSandboxPaths(cfg *config.Config) {
+	if cfg == nil {
+		return
+	}
+	name := strings.TrimSpace(cfg.Runner.SandboxUser)
+	if name == "" {
+		log.Printf("sandbox: disabled (runner.sandbox_user is empty)")
+		return
+	}
+	if os.Geteuid() != 0 {
+		log.Printf("sandbox: disabled (running as non-root uid=%d; root is required for UID drop to %q)", os.Geteuid(), name)
+		return
+	}
 	creds := resolveSandboxCreds(cfg)
 	if !creds.enabled {
 		return
@@ -100,6 +112,7 @@ func HardenSandboxPaths(cfg *config.Config) {
 		if strings.TrimSpace(p) == "" {
 			continue
 		}
+		inheritOwnerIfRoot(p)
 		if err := stripOtherPermissions(p); err != nil {
 			log.Printf("sandbox: strip other perms on %q failed: %v", p, err)
 		}
@@ -276,4 +289,133 @@ func ensureStickyGroupWritableDir(dir string, gid uint32) error {
 		return nil
 	}
 	return os.Chmod(dir, newMode)
+}
+
+func statOwner(path string) (uid, gid int, ok bool) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return 0, 0, false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, 0, false
+	}
+	return int(st.Uid), int(st.Gid), true
+}
+
+// ancestorNonRootOwner walks upward from dir to find the mounted volume's non-root
+// owner. When multiple consecutive ancestors share the same non-root UID, it prefers
+// the highest ancestor's GID (e.g. /app/jobs with 1000:1000 instead of /app/jobs/<id>
+// whose group may have been set to runner for script execution).
+func ancestorNonRootOwner(dir string) (uid, gid int, ok bool) {
+	cur := filepath.Clean(dir)
+	if abs, err := filepath.Abs(cur); err == nil {
+		cur = abs
+	}
+	foundUID := -1
+	foundGID := -1
+	for {
+		u, g, exists := statOwner(cur)
+		if exists {
+			if foundUID == -1 {
+				if u != 0 {
+					foundUID = u
+					foundGID = g
+				}
+			} else {
+				if u == foundUID {
+					foundGID = g
+				} else {
+					break
+				}
+			}
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	if foundUID <= 0 {
+		return 0, 0, false
+	}
+	return foundUID, foundGID, true
+}
+
+func resolveInheritedOwner(targetPath string) (uid, gid int, ok bool) {
+	if os.Geteuid() != 0 {
+		return 0, 0, false
+	}
+	if fuid, fgid, found := statOwner(targetPath); found && fuid != 0 {
+		if puid, pgid, pfound := ancestorNonRootOwner(filepath.Dir(targetPath)); pfound && puid == fuid {
+			return puid, pgid, true
+		}
+		return fuid, fgid, true
+	}
+	return ancestorNonRootOwner(filepath.Dir(targetPath))
+}
+
+// inheritFileOwner preserves the non-root host/Arcane UID:GID of targetPath (or its
+// parent mount) on filePath when Core runs as root, preventing atomic rewrites from
+// leaving root-only 0600 files inaccessible to non-root host tools like Arcane.
+func inheritFileOwner(filePath, targetPath string) {
+	uid, gid, ok := resolveInheritedOwner(targetPath)
+	if !ok {
+		return
+	}
+	_ = os.Lchown(filePath, uid, gid)
+}
+
+// inheritOwnerIfRoot updates an existing root-owned file/dir inside a non-root mount
+// (such as SQLite -wal/-shm files created while Core runs as root) to match the mount's owner.
+func inheritOwnerIfRoot(path string) {
+	if os.Geteuid() != 0 {
+		return
+	}
+	u, _, exists := statOwner(path)
+	if !exists || u != 0 {
+		return
+	}
+	uid, gid, ok := ancestorNonRootOwner(filepath.Dir(path))
+	if !ok {
+		return
+	}
+	_ = os.Lchown(path, uid, gid)
+}
+
+// mkdirAllInheritOwner works like os.MkdirAll and, when Core runs as root inside a
+// non-root host volume, applies the existing ancestor's UID:GID to any newly created
+// directories.
+func mkdirAllInheritOwner(dir string, perm os.FileMode) error {
+	if os.Geteuid() != 0 {
+		return os.MkdirAll(dir, perm)
+	}
+	clean := filepath.Clean(dir)
+	var missing []string
+	cur := clean
+	for {
+		if _, err := os.Lstat(cur); err == nil {
+			break
+		}
+		missing = append(missing, cur)
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	if err := os.MkdirAll(clean, perm); err != nil {
+		return err
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	uid, gid, ok := ancestorNonRootOwner(cur)
+	if !ok {
+		return nil
+	}
+	for i := len(missing) - 1; i >= 0; i-- {
+		_ = os.Chown(missing[i], uid, gid)
+	}
+	return nil
 }

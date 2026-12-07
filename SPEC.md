@@ -347,7 +347,7 @@ Agent が対話・自律処理中に直接呼び出せる再利用可能な Pyth
   * Windows のみ追加: `USERPROFILE`, `TEMP`, `TMP`, `SYSTEMROOT`
   * Core 自動注入: ジョブは `JOB_ID`（および `use_db: true` 時のみ `JOB_DB_PATH`）、カスタムツールは `TOOL_ID`
   * 許可シークレット: `meta.json` の `env_keys` に列挙されたキーのみ `job_secrets.env` から抽出して注入（予約済みシステム変数名は拒否）
-* **OS ユーザー隔離（Linux / Docker 本番）:** Core が `root` で起動し `runner.sandbox_user`（既定 `"runner"`、コンテナ内 UID/GID `10001`）が存在する場合、`uv run` 子プロセスのみ `SysProcAttr.Credential` で非特権 UID/GID へ降格する。起動時に `data/` 配下の `other` 権限（`o-rwx`）のみを落とし（オーナー／グループは維持してホスト・Arcane 参照を妨げない）、子プロセスから `/proc/1/environ`・`core.db`・`job_secrets.env`・`attachments/`・他ジョブのスクリプト改ざんを OS 権限で遮断する。本番 `use_db: true` のジョブディレクトリのみ sticky bit 付きグループ書き込み（`01775`）で `data.db` 作成・更新を許可しつつ `script.py` / `meta.json` の置換を防ぐ。
+* **OS ユーザー隔離（Linux / Docker 本番）:** Core が `root` で起動し `runner.sandbox_user`（既定 `"runner"`、コンテナ内 UID/GID `10001`）が存在する場合、`uv run` 子プロセスのみ `SysProcAttr.Credential` で非特権 UID/GID へ降格する。起動時に `data/` 配下の `other` 権限（`o-rwx`）のみを落とし、さらに `jobs/`・`tools/`・`data/` 配下のファイル作成・アトミック上書き時はマウント元の非 root 所有者（例: Arcane の `1000:1000`）を自動継承するため、ホスト・Arcane からの読み書きを保ったまま子プロセスから `/proc/1/environ`・`core.db`・`job_secrets.env`・`attachments/`・他ジョブのスクリプト改ざんを OS 権限で遮断する（コンテナに `user:` を指定して非 root 起動した場合は UID 降格が無効化され、起動ログに理由が出力される）。本番 `use_db: true` のジョブディレクトリのみ sticky bit 付きグループ書き込み（`01775`）で `data.db` 作成・更新を許可しつつ `script.py` / `meta.json` の置換を防ぐ。
 * **作業ディレクトリ:** 本番かつ `use_db: true` のジョブは `<jobs>/<id>/`、それ以外（`dry_run`・`use_db: false`・カスタムツール）は実行ごとの一時ディレクトリ。
 * **ドライラン時の保護:**
   * `use_db: true` の場合、本番 `data.db` を SQLite Backup API で一時ディレクトリへスナップショット複製し、そのパスを `JOB_DB_PATH` として渡す（終了後に破棄）。

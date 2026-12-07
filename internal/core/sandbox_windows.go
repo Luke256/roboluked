@@ -2,7 +2,11 @@
 
 package core
 
-import "roboluked/internal/config"
+import (
+	"os"
+
+	"roboluked/internal/config"
+)
 
 type sandboxCreds struct {
 	enabled  bool
@@ -20,4 +24,10 @@ func HardenSandboxPaths(_ *config.Config) {}
 
 func prepareSandboxExecution(_ sandboxCreds, _, _, _, _ string, _, _ bool) error {
 	return nil
+}
+
+func inheritFileOwner(_, _ string) {}
+
+func mkdirAllInheritOwner(dir string, perm os.FileMode) error {
+	return os.MkdirAll(dir, perm)
 }
