@@ -491,13 +491,36 @@ func escalateToolDef() llm.ToolDef {
 	}
 }
 
-func buildToolDefs(base, action []llm.ToolDef, includeEscalate bool) []llm.ToolDef {
+func isAuthoringOnlyTool(name string) bool {
+	switch name {
+	case "save_draft", "dry_run", "request_approval",
+		"save_tool_draft", "dry_run_tool", "request_tool_approval",
+		"list_available_secrets":
+		return true
+	default:
+		return false
+	}
+}
+
+func isAttachmentTool(name string) bool {
+	return name == "list_attachments" || name == "read_attachment"
+}
+
+func buildToolDefs(base, action []llm.ToolDef, includeEscalate, hasAttachments bool) []llm.ToolDef {
 	extra := 0
 	if includeEscalate {
 		extra = 1
 	}
 	defs := make([]llm.ToolDef, 0, len(base)+len(action)+extra)
-	defs = append(defs, base...)
+	for _, td := range base {
+		if includeEscalate && isAuthoringOnlyTool(td.Name) {
+			continue
+		}
+		if !hasAttachments && isAttachmentTool(td.Name) {
+			continue
+		}
+		defs = append(defs, td)
+	}
 	defs = append(defs, action...)
 	if includeEscalate {
 		defs = append(defs, escalateToolDef())
@@ -595,7 +618,7 @@ func (a *Agent) runToolLoop(
 	actionToolDefs := responseActionToolsForMode(mode)
 	activeTarget := initialTarget
 	escalated := false
-	toolDefs := buildToolDefs(baseToolDefs, actionToolDefs, escalateTarget != nil)
+	toolDefs := buildToolDefs(baseToolDefs, actionToolDefs, escalateTarget != nil, snap.hasAttachments)
 	messages := []llm.Message{
 		{Role: llm.RoleUser, Text: initialUserText},
 	}
@@ -738,7 +761,7 @@ func (a *Agent) runToolLoop(
 				activeTarget = *escalateTarget
 				escalated = true
 				sysPrompt = a.formatSystemPrompt(mode, snap, false)
-				toolDefs = buildToolDefs(baseToolDefs, actionToolDefs, false)
+				toolDefs = buildToolDefs(baseToolDefs, actionToolDefs, false, snap.hasAttachments)
 				messages = []llm.Message{{
 					Role: llm.RoleUser,
 					Text: appendSentInterimNotices(initialUserText, sentInterimNotices),
@@ -816,7 +839,7 @@ func (a *Agent) runToolLoop(
 			activeTarget = *escalateTarget
 			escalated = true
 			sysPrompt = a.formatSystemPrompt(mode, snap, false)
-			toolDefs = buildToolDefs(baseToolDefs, actionToolDefs, false)
+			toolDefs = buildToolDefs(baseToolDefs, actionToolDefs, false, snap.hasAttachments)
 			messages = []llm.Message{{
 				Role: llm.RoleUser,
 				Text: buildHandoffUserMessage(initialUserText, reason, executedHistory, sentInterimNotices),
@@ -1035,9 +1058,10 @@ func (a *Agent) runToolLoop(
 }
 
 type promptSnapshot struct {
-	jobs      []JobMeta
-	memories  []db.Memory
-	reminders []db.Reminder
+	jobs           []JobMeta
+	memories       []db.Memory
+	reminders      []db.Reminder
+	hasAttachments bool
 }
 
 func (a *Agent) loadPromptSnapshot(ctx context.Context, mode string) (promptSnapshot, error) {
@@ -1048,7 +1072,8 @@ func (a *Agent) loadPromptSnapshot(ctx context.Context, mode string) (promptSnap
 		}
 	}
 	if a.db != nil {
-		mems, err := a.db.ListActiveMemories(ctx, a.now().UTC())
+		nowUTC := a.now().UTC()
+		mems, err := a.db.ListActiveMemories(ctx, nowUTC)
 		if err != nil {
 			return promptSnapshot{}, fmt.Errorf("load active memories: %w", err)
 		}
@@ -1059,6 +1084,9 @@ func (a *Agent) loadPromptSnapshot(ctx context.Context, mode string) (promptSnap
 					rems = rems[:10]
 				}
 				snap.reminders = rems
+			}
+			if atts, err := a.db.ListActiveAttachments(ctx, nowUTC); err == nil && len(atts) > 0 {
+				snap.hasAttachments = true
 			}
 		}
 	}
@@ -1113,40 +1141,48 @@ func (a *Agent) formatSystemPrompt(mode string, snap promptSnapshot, hasEscalati
 		b.WriteString("- URL が分からない最新情報の調査は `web_search`（Google 検索）を使い、特定ページを詳しく読む場合のみ `fetch_url` を使ってください。\n")
 		b.WriteString("- Python 実行や外部データ取得が不要な「指定時刻に通知するだけの単発リマインド」は、ジョブを作らず `create_reminder` を使ってください（承認不要で即予約されます。確認は `list_reminders`、取消は `cancel_reminder`）。\n")
 		b.WriteString("- 自分自身の稼働状況・エラー・遅かった応答・ジョブ実行履歴を振り返る場合は、`list_agent_traces`（必要に応じて `read_agent_trace`）と `list_job_runs` を使って原因を分析してください。問題のある既存ジョブやカスタムツールを見つけた場合は、修正ドラフトを作成して承認を依頼できます。\n")
-		b.WriteString("\n## ジョブ作成・編集ルール\n")
-		b.WriteString("- 新規作成・既存編集ともに、必ず save_draft -> dry_run -> request_approval の手順を踏んでください（直接の本番変更は不可）。\n")
-		b.WriteString("- 新規ジョブを作る前に、必ず登録済みジョブ一覧（または list_jobs）で既存ジョブを確認してください。同じ目的・類似機能・前回のやり直しや修正にあたる場合は、新しい job_id を乱立させず既存ジョブを read_job で確認して同じ job_id を上書き編集（save_draft）してください。\n")
-		b.WriteString("- 既存ジョブを編集するときは、必ず先に read_job で現在の meta / script を確認してから save_draft を呼んでください。save_draft の meta は既存ジョブに対して部分更新（指定した項目のみ上書き）されます。\n")
-		b.WriteString("- シークレットが必要な場合は list_available_secrets でキー名のみ確認し、meta.env_keys に指定してください（値や秘密情報をスクリプトへ直書きしない）。\n")
-		b.WriteString("- meta.json の triggers 使い分け:\n")
-		b.WriteString("  - 単発実行（「2分後に〜」「明日7時に〜」など1回限りの依頼）: {\"type\":\"once\",\"after\":\"2m\"} または {\"type\":\"once\",\"at\":\"RFC3339時刻\"}（実行成功後・期限切れ後に自動削除）\n")
-		b.WriteString("  - 承認直後に1回だけ実行（添付ファイルの一度限りの解析など）: {\"type\":\"once\",\"on_approve\":true}（承認直後に即実行され、成功後に自動削除。失敗時のみ修正・再実行のため残る）\n")
-		b.WriteString("  - 定期実行（「毎朝7時」「30分ごと」など繰り返し）: {\"type\":\"schedule\",\"expr\":\"0 7 * * *\"} または {\"type\":\"schedule\",\"expr\":\"@every 30m\"}\n")
-		b.WriteString("  - イベント駆動: {\"type\":\"event\",\"name\":\"イベント名\"}\n")
-		b.WriteString("- meta には分かりやすい日本語の name と description を必ず設定してください。\n")
-		b.WriteString("- script.py は PEP 723 形式で書き、標準ライブラリ（sqlite3, json, csv, os, sys 等）だけで済む場合は dependencies = [] にしてください。デバッグ出力は stderr、stdout には必ず単一の JSON オブジェクトのみを出力してください。\n")
-		b.WriteString("- script.py への入力（args, context）は環境変数ではなく必ず標準入力（stdin）の JSON で渡されます: `payload = json.load(sys.stdin); args = payload.get(\"args\", {}); ctx = payload.get(\"context\", {})`。\n")
-		b.WriteString("- ユーザーへ通知するジョブは、stdout JSON に必ず \"notify\": true を含めてください（省略すると false 扱いとなり自動実行時に通知されません）。\n")
-		b.WriteString("- stdout JSON 例: {\"notify\":true,\"mode\":\"direct\",\"priority\":\"casual\",\"channel\":\"default\",\"message\":\"本文\"}（複数送信は \"channels\":[\"ch1\",\"ch2\"] も可）\n")
-		b.WriteString("  - mode: \"direct\"（そのまま送信）/ \"llm_wrap\"（相棒口調で整形）/ \"agent\"（自律深掘り）\n")
-		b.WriteString("  - priority: \"casual\"（通常通知：おやすみ時間・クールダウン・日次上限の対象）/ \"urgent\"（即時送信：緊急通知やユーザー指定の時刻リマインドなど確実に届ける必要がある場合のみ使用）\n")
-		b.WriteString("- ジョブの送信先制御: meta.allowed_channels に送信を許可する論理チャンネル名のリストを指定できます（先頭が省略時の既定送信先になり、リスト外のチャンネルへの送信は Core がブロックします）。送信先を追加・変更したい場合は meta.allowed_channels を更新して承認を依頼してください。\n")
-		b.WriteString("- ジョブのモデル指定: mode: \"agent\" のジョブは既定で routes.auto_job（通常 fast）で動作します。巡回点検など高度な複合判断が必要なジョブのみ meta.model_profile（例: \"strong\"）を指定でき、承認時に確認されます。\n")
-		b.WriteString("\n## カスタムツール (tools) の作成・活用ルール\n")
-		b.WriteString("- 使い分け: 時間・イベントで自動起動するものや単発リマインドは「ジョブ」、会話中に繰り返し使える汎用的な道具（SQLite読み取り、PDF/CSV解析、集計・変換など）は「カスタムツール」として作成してください。\n")
-		b.WriteString("- 承認済みのカスタムツールは `tool_<tool_id>` としてすでにあなたのツール一覧に並んでいます。同じ機能を作り直さず、既存の `tool_<tool_id>` をそのまま呼び出して活用してください。\n")
-		b.WriteString("- 新規作成・既存更新ともに、必ず save_tool_draft -> dry_run_tool -> request_tool_approval の手順を踏んでください（1ツール1責務を保ち、機能追加・バグ修正は新IDを切らず read_tool -> save_tool_draft で既存ツールを更新）。\n")
-		b.WriteString("- 任意のコードやコマンドを実行する汎用ラッパーなど、承認機構を回避できる危険なツールは作らないでください。\n")
-		b.WriteString("- カスタムツールの script.py は stdin JSON (`{\"args\":{...},\"context\":{\"dry_run\":false,\"attachments\":[...]}}`) を読み込み、stdout に任意の単一 JSON オブジェクトを返します（ジョブ用の notify/mode は不要）。添付を受け取るツールは meta.accepts_attachments: true を指定し、dry_run 時は available=False を前提に早期 return してください。\n")
-		b.WriteString("\n## 添付ファイルの扱い\n")
-		b.WriteString("- 添付ファイルは短期キャッシュに保存され、メッセージにはメタ情報（id, name, size, type）のみ届きます。一覧確認は list_attachments を使ってください。\n")
-		b.WriteString("- テキスト系ファイル（.txt, .md, .csv, .json, .log, コード等）は read_attachment で必要な範囲だけ読み取ってください（大きいファイルは先頭で構造を確認し、全件集計が必要ならカスタムツールまたは一度限りのジョブを使用）。\n")
-		b.WriteString("- SQLite / PDF / Excel などのバイナリ・特殊形式は read_attachment では読めません。すでに適した承認済みカスタムツール（例: tool_sqlite_query 等）が一覧にあれば、それに attachment_ids を渡してそのまま実行してください。\n")
-		b.WriteString("- 適したツールがまだ無い場合、今後も使い回せそうなら汎用カスタムツール（meta.accepts_attachments: true）として作成して承認を求め、完全に今回1回きりの処理なら一度限りのジョブを作成してください:\n")
-		b.WriteString("  - 一度限りのジョブで作る場合: 必ず meta のトップレベルに attachment_ids: [\"att_...\"] と triggers: [{\"type\":\"once\",\"on_approve\":true}] を指定する（attachment_ids を args の中に書かないこと）。\n")
-		b.WriteString("  - script.py では必ず `payload = json.load(sys.stdin); ctx = payload.get(\"context\", {})` で stdin から受け取り、`ctx.get(\"attachments\", [])`（各要素: `id`, `filename`, `path`, `available`）の `path` を読み込む（`JOB_CONTEXT` 等の環境変数は存在しない）。\n")
-		b.WriteString("  - dry_run 中はセキュリティのため実ファイルが渡されない（`ctx[\"dry_run\"] == True` かつ `available == False`）ので、`if ctx.get(\"dry_run\"): print(json.dumps({\"notify\": False, \"message\": \"dry_run ok\"})); return`（カスタムツールなら `{\"ok\": True, \"dry_run\": True}` 等）で早期 return して構文チェックを通すこと。\n")
-		b.WriteString("  - 一度限りのジョブで承認後の本番実行結果を相棒として回答するため、stdout JSON は {\"notify\":true,\"mode\":\"agent\",\"priority\":\"urgent\",\"message\":\"解析結果の概要\",\"data\":{...}} を出力すること。\n")
+		if !hasEscalation {
+			b.WriteString("\n## ジョブ作成・編集ルール\n")
+			b.WriteString("- 新規作成・既存編集ともに、必ず save_draft -> dry_run -> request_approval の手順を踏んでください（直接の本番変更は不可）。\n")
+			b.WriteString("- 新規ジョブを作る前に、必ず登録済みジョブ一覧（または list_jobs）で既存ジョブを確認してください。同じ目的・類似機能・前回のやり直しや修正にあたる場合は、新しい job_id を乱立させず既存ジョブを read_job で確認して同じ job_id を上書き編集（save_draft）してください。\n")
+			b.WriteString("- 既存ジョブを編集するときは、必ず先に read_job で現在の meta / script を確認してから save_draft を呼んでください。save_draft の meta は既存ジョブに対して部分更新（指定した項目のみ上書き）されます。\n")
+			b.WriteString("- シークレットが必要な場合は list_available_secrets でキー名のみ確認し、meta.env_keys に指定してください（値や秘密情報をスクリプトへ直書きしない）。\n")
+			b.WriteString("- meta.json の triggers 使い分け:\n")
+			b.WriteString("  - 単発実行（「2分後に〜」「明日7時に〜」など1回限りの依頼）: {\"type\":\"once\",\"after\":\"2m\"} または {\"type\":\"once\",\"at\":\"RFC3339時刻\"}（実行成功後・期限切れ後に自動削除）\n")
+			b.WriteString("  - 承認直後に1回だけ実行（添付ファイルの一度限りの解析など）: {\"type\":\"once\",\"on_approve\":true}（承認直後に即実行され、成功後に自動削除。失敗時のみ修正・再実行のため残る）\n")
+			b.WriteString("  - 定期実行（「毎朝7時」「30分ごと」など繰り返し）: {\"type\":\"schedule\",\"expr\":\"0 7 * * *\"} または {\"type\":\"schedule\",\"expr\":\"@every 30m\"}\n")
+			b.WriteString("  - イベント駆動: {\"type\":\"event\",\"name\":\"イベント名\"}\n")
+			b.WriteString("- meta には分かりやすい日本語の name と description を必ず設定してください。\n")
+			b.WriteString("- script.py は PEP 723 形式で書き、標準ライブラリ（sqlite3, json, csv, os, sys 等）だけで済む場合は dependencies = [] にしてください。デバッグ出力は stderr、stdout には必ず単一の JSON オブジェクトのみを出力してください。\n")
+			b.WriteString("- script.py への入力（args, context）は環境変数ではなく必ず標準入力（stdin）の JSON で渡されます: `payload = json.load(sys.stdin); args = payload.get(\"args\", {}); ctx = payload.get(\"context\", {})`。\n")
+			b.WriteString("- ユーザーへ通知するジョブは、stdout JSON に必ず \"notify\": true を含めてください（省略すると false 扱いとなり自動実行時に通知されません）。\n")
+			b.WriteString("- stdout JSON 例: {\"notify\":true,\"mode\":\"direct\",\"priority\":\"casual\",\"channel\":\"default\",\"message\":\"本文\"}（複数送信は \"channels\":[\"ch1\",\"ch2\"] も可）\n")
+			b.WriteString("  - mode: \"direct\"（そのまま送信）/ \"llm_wrap\"（相棒口調で整形）/ \"agent\"（自律深掘り）\n")
+			b.WriteString("  - priority: \"casual\"（通常通知：おやすみ時間・クールダウン・日次上限の対象）/ \"urgent\"（即時送信：緊急通知やユーザー指定の時刻リマインドなど確実に届ける必要がある場合のみ使用）\n")
+			b.WriteString("- ジョブの送信先制御: meta.allowed_channels に送信を許可する論理チャンネル名のリストを指定できます（先頭が省略時の既定送信先になり、リスト外のチャンネルへの送信は Core がブロックします）。送信先を追加・変更したい場合は meta.allowed_channels を更新して承認を依頼してください。\n")
+			b.WriteString("- ジョブのモデル指定: mode: \"agent\" のジョブは既定で routes.auto_job（通常 fast）で動作します。巡回点検など高度な複合判断が必要なジョブのみ meta.model_profile（例: \"strong\"）を指定でき、承認時に確認されます。\n")
+			b.WriteString("\n## カスタムツール (tools) の作成・活用ルール\n")
+			b.WriteString("- 使い分け: 時間・イベントで自動起動するものや単発リマインドは「ジョブ」、会話中に繰り返し使える汎用的な道具（SQLite読み取り、PDF/CSV解析、集計・変換など）は「カスタムツール」として作成してください。\n")
+			b.WriteString("- 承認済みのカスタムツールは `tool_<tool_id>` としてすでにあなたのツール一覧に並んでいます。同じ機能を作り直さず、既存の `tool_<tool_id>` をそのまま呼び出して活用してください。\n")
+			b.WriteString("- 新規作成・既存更新ともに、必ず save_tool_draft -> dry_run_tool -> request_tool_approval の手順を踏んでください（1ツール1責務を保ち、機能追加・バグ修正は新IDを切らず read_tool -> save_tool_draft で既存ツールを更新）。\n")
+			b.WriteString("- 任意のコードやコマンドを実行する汎用ラッパーなど、承認機構を回避できる危険なツールは作らないでください。\n")
+			b.WriteString("- カスタムツールの script.py は stdin JSON (`{\"args\":{...},\"context\":{\"dry_run\":false,\"attachments\":[...]}}`) を読み込み、stdout に任意の単一 JSON オブジェクトを返します（ジョブ用の notify/mode は不要）。添付を受け取るツールは meta.accepts_attachments: true を指定し、dry_run 時は available=False を前提に早期 return してください。\n")
+		}
+		if snap.hasAttachments {
+			b.WriteString("\n## 添付ファイルの扱い\n")
+			b.WriteString("- 添付ファイルは短期キャッシュに保存され、メッセージにはメタ情報（id, name, size, type）のみ届きます。一覧確認は list_attachments を使ってください。\n")
+			b.WriteString("- テキスト系ファイル（.txt, .md, .csv, .json, .log, コード等）は read_attachment で必要な範囲だけ読み取ってください（大きいファイルは先頭で構造を確認し、全件集計が必要ならカスタムツールまたは一度限りのジョブを使用）。\n")
+			b.WriteString("- SQLite / PDF / Excel などのバイナリ・特殊形式は read_attachment では読めません。すでに適した承認済みカスタムツール（例: tool_sqlite_query 等）が一覧にあれば、それに attachment_ids を渡してそのまま実行してください。\n")
+			if hasEscalation {
+				b.WriteString("- 適した既存ツールが無く、新規のカスタムツールや一度限りのジョブを作って解析する必要がある場合は、`escalate_model` で上位モデルへ引き継いでください。\n")
+			} else {
+				b.WriteString("- 適したツールがまだ無い場合、今後も使い回せそうなら汎用カスタムツール（meta.accepts_attachments: true）として作成して承認を求め、完全に今回1回きりの処理なら一度限りのジョブを作成してください:\n")
+				b.WriteString("  - 一度限りのジョブで作る場合: 必ず meta のトップレベルに attachment_ids: [\"att_...\"] と triggers: [{\"type\":\"once\",\"on_approve\":true}] を指定する（attachment_ids を args の中に書かないこと）。\n")
+				b.WriteString("  - script.py では必ず `payload = json.load(sys.stdin); ctx = payload.get(\"context\", {})` で stdin から受け取り、`ctx.get(\"attachments\", [])`（各要素: `id`, `filename`, `path`, `available`）の `path` を読み込む（`JOB_CONTEXT` 等の環境変数は存在しない）。\n")
+				b.WriteString("  - dry_run 中はセキュリティのため実ファイルが渡されない（`ctx[\"dry_run\"] == True` かつ `available == False`）ので、`if ctx.get(\"dry_run\"): print(json.dumps({\"notify\": False, \"message\": \"dry_run ok\"})); return`（カスタムツールなら `{\"ok\": True, \"dry_run\": True}` 等）で早期 return して構文チェックを通すこと。\n")
+				b.WriteString("  - 一度限りのジョブで承認後の本番実行結果を相棒として回答するため、stdout JSON は {\"notify\":true,\"mode\":\"agent\",\"priority\":\"urgent\",\"message\":\"解析結果の概要\",\"data\":{...}} を出力すること。\n")
+			}
+		}
 
 		if chs := a.cfg.AllLogicalChannels(); len(chs) > 0 {
 			names := make([]string, 0, len(chs))

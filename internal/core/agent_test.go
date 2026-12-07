@@ -1681,3 +1681,145 @@ func TestAgentRunAutoJobUsesJobModelProfileOverride(t *testing.T) {
 		t.Errorf("promoted.ModelProfile = %q, want strong", promoted.ModelProfile)
 	}
 }
+
+func TestPromptAndToolPruningOnEscalationAndAttachments(t *testing.T) {
+	cfg := setupTestEnv(t)
+	cfg.LLM.Models = map[string]config.LLMModelConfig{
+		"fast":   {Provider: "gemini", Model: "gemini-3.5-flash-lite"},
+		"strong": {Provider: "gemini", Model: "gemini-4-hydrogen"},
+	}
+	cfg.LLM.Routes.Chat = "fast"
+	cfg.LLM.Routes.Escalate = "strong"
+	eng, _ := newTestEngine(t, cfg)
+	ctx := context.Background()
+
+	// Register an approved custom tool to ensure fast keeps executable custom tools.
+	if _, err := eng.CustomTools().SaveTool(ToolMeta{
+		ID:          "demo",
+		Name:        "デモツール",
+		Description: "テスト用カスタムツール",
+		Status:      ToolStatusActive,
+	}); err != nil {
+		t.Fatalf("SaveTool: %v", err)
+	}
+
+	fastMock := &scriptedLLM{
+		responses: []llm.GenerateResponse{
+			{ToolCalls: []llm.ToolCall{{ID: "e1", Name: ToolNameEscalateModel, Args: map[string]any{"reason": "ジョブ作成"}}}},
+			{ToolCalls: []llm.ToolCall{{ID: "e2", Name: ToolNameEscalateModel, Args: map[string]any{"reason": "添付解析ジョブ作成"}}}},
+		},
+	}
+	strongMock := &scriptedLLM{
+		responses: []llm.GenerateResponse{
+			{Text: "ドラフト作成するよ"},
+			{Text: "添付を解析するジョブを作るよ"},
+		},
+	}
+	router, err := llm.NewRouter(
+		map[string]llm.ModelTarget{
+			"fast":   {Provider: "gemini", Model: "gemini-3.5-flash-lite", Client: fastMock},
+			"strong": {Provider: "gemini", Model: "gemini-4-hydrogen", Client: strongMock},
+		},
+		map[string]string{"chat": "fast"},
+		"strong",
+	)
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	ag, err := NewAgentWithRouter(eng, router)
+	if err != nil {
+		t.Fatalf("NewAgentWithRouter: %v", err)
+	}
+
+	hasTool := func(defs []llm.ToolDef, name string) bool {
+		for _, td := range defs {
+			if td.Name == name {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 1. Without attachments: fast omits authoring + attachment rules/tools; strong restores authoring rules/tools.
+	if _, err := ag.RunChat(ctx, "新しいジョブを作って", 1); err != nil {
+		t.Fatalf("RunChat #1: %v", err)
+	}
+	if len(fastMock.Requests()) != 1 || len(strongMock.Requests()) != 1 {
+		t.Fatalf("call counts #1: fast=%d strong=%d, want 1/1", len(fastMock.Requests()), len(strongMock.Requests()))
+	}
+	fastReq1 := fastMock.Requests()[0]
+	strongReq1 := strongMock.Requests()[0]
+
+	if strings.Contains(fastReq1.SystemPrompt, "## ジョブ作成・編集ルール") {
+		t.Errorf("fast prompt should omit job authoring rules when escalation is available")
+	}
+	if strings.Contains(fastReq1.SystemPrompt, "## カスタムツール (tools) の作成・活用ルール") {
+		t.Errorf("fast prompt should omit custom tool authoring rules when escalation is available")
+	}
+	if strings.Contains(fastReq1.SystemPrompt, "## 添付ファイルの扱い") {
+		t.Errorf("fast prompt should omit attachment rules when no active attachments exist")
+	}
+	for _, omitted := range []string{"save_draft", "dry_run", "request_approval", "save_tool_draft", "dry_run_tool", "request_tool_approval", "list_available_secrets", "list_attachments", "read_attachment"} {
+		if hasTool(fastReq1.Tools, omitted) {
+			t.Errorf("fast tools should omit %q when pre-escalation and no attachments", omitted)
+		}
+	}
+	for _, kept := range []string{"escalate_model", "discard_draft", "list_jobs", "web_search", "tool_demo"} {
+		if !hasTool(fastReq1.Tools, kept) {
+			t.Errorf("fast tools should keep %q", kept)
+		}
+	}
+
+	if !strings.Contains(strongReq1.SystemPrompt, "## ジョブ作成・編集ルール") || !strings.Contains(strongReq1.SystemPrompt, "## カスタムツール (tools) の作成・活用ルール") {
+		t.Errorf("strong prompt after escalation must restore job & custom tool authoring rules")
+	}
+	if strings.Contains(strongReq1.SystemPrompt, "## 添付ファイルの扱い") {
+		t.Errorf("strong prompt should still omit attachment rules when no active attachments exist")
+	}
+	for _, restored := range []string{"save_draft", "dry_run", "request_approval", "save_tool_draft", "list_available_secrets", "tool_demo"} {
+		if !hasTool(strongReq1.Tools, restored) {
+			t.Errorf("strong tools after escalation must restore %q", restored)
+		}
+	}
+	if hasTool(strongReq1.Tools, "list_attachments") || hasTool(strongReq1.Tools, "read_attachment") {
+		t.Errorf("strong tools should omit attachment tools when no active attachments exist")
+	}
+
+	// 2. With an active attachment: both fast and strong get attachment tools & appropriate attachment rules.
+	now := time.Now().UTC()
+	if err := eng.DB().InsertAttachment(ctx, db.Attachment{
+		ID:          "att_test_1",
+		Source:      "discord",
+		Filename:    "sample.csv",
+		ContentType: "text/csv",
+		SizeBytes:   42,
+		SHA256:      "abc",
+		LocalPath:   filepath.Join(cfg.AttachmentsDir(), "att_test_1"),
+		CreatedAt:   now,
+		ExpiresAt:   now.Add(24 * time.Hour),
+	}); err != nil {
+		t.Fatalf("InsertAttachment: %v", err)
+	}
+
+	if _, err := ag.RunChat(ctx, "このCSVを解析するジョブを作って", 2); err != nil {
+		t.Fatalf("RunChat #2: %v", err)
+	}
+	fastReq2 := fastMock.Requests()[1]
+	strongReq2 := strongMock.Requests()[1]
+
+	if !strings.Contains(fastReq2.SystemPrompt, "## 添付ファイルの扱い") {
+		t.Errorf("fast prompt should include attachment section when active attachment exists")
+	}
+	if strings.Contains(fastReq2.SystemPrompt, `"on_approve":true`) {
+		t.Errorf("fast prompt should omit attachment job-authoring boilerplate before escalation")
+	}
+	if !hasTool(fastReq2.Tools, "list_attachments") || !hasTool(fastReq2.Tools, "read_attachment") {
+		t.Errorf("fast tools should include list_attachments and read_attachment when active attachment exists")
+	}
+	if !strings.Contains(strongReq2.SystemPrompt, "## 添付ファイルの扱い") || !strings.Contains(strongReq2.SystemPrompt, `"on_approve":true`) {
+		t.Errorf("strong prompt should include full attachment authoring instructions when active attachment exists")
+	}
+	if !hasTool(strongReq2.Tools, "list_attachments") || !hasTool(strongReq2.Tools, "read_attachment") {
+		t.Errorf("strong tools should include attachment tools when active attachment exists")
+	}
+}
