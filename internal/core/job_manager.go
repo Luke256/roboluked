@@ -2,9 +2,6 @@ package core
 
 import (
 	"context"
-	"crypto/rand"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,22 +24,6 @@ var (
 	ErrNoBackup     = errors.New("no previous backup files found for job")
 	ErrDraftChanged = errors.New("draft files changed since approval was requested")
 )
-
-type draftHashes struct {
-	ScriptSHA256 string `json:"script_sha256"`
-	MetaSHA256   string `json:"meta_sha256"`
-}
-
-// DraftChangeSummary captures non-sensitive metadata describing what a draft approval
-// will create or modify when promoted to production.
-type DraftChangeSummary struct {
-	Action          string   `json:"action"` // "create" or "update"
-	ChangedFiles    []string `json:"changed_files"`
-	Changes         []string `json:"changes,omitempty"`
-	AttachmentIDs   []string `json:"attachment_ids,omitempty"`
-	ScriptPreview   string   `json:"script_preview,omitempty"`
-	ScriptTruncated bool     `json:"script_truncated,omitempty"`
-}
 
 // JobManager manages job metadata files (meta.json), drafts (*.draft.*),
 // backups (*.prev), failure counters, and atomic approval promotion.
@@ -542,27 +523,7 @@ func (jm *JobManager) DiscardDraft(ctx context.Context, jobID, resolvedBy string
 	if err != nil {
 		return false, err
 	}
-
-	removed := false
-	for _, name := range []string{"meta.draft.json", "script.draft.py"} {
-		p := filepath.Join(dir, name)
-		if fileExists(p) {
-			if err := os.Remove(p); err != nil {
-				return removed, fmt.Errorf("remove %s: %w", name, err)
-			}
-			removed = true
-		}
-	}
-
-	if jm.db != nil {
-		if strings.TrimSpace(resolvedBy) == "" {
-			resolvedBy = "discard_draft"
-		}
-		if _, err := jm.db.MarkPendingApprovalsRevised(ctx, jobID, "", resolvedBy); err != nil {
-			return removed, err
-		}
-	}
-	return removed, nil
+	return discardDraftFiles(ctx, jm.db, dir, jobID, resolvedBy, "discard_draft")
 }
 
 // CreateApprovalRequest registers a pending approval in core.db, embedding SHA-256
@@ -584,31 +545,7 @@ func (jm *JobManager) CreateApprovalRequest(ctx context.Context, jobID, summary,
 		return db.Approval{}, err
 	}
 	changeSummary := jm.buildDraftChangeSummary(ctx, dir, hashes.MetaSHA256 != "", hashes.ScriptSHA256 != "")
-
-	enrichedPayload, err := embedApprovalMetadata(payloadJSON, hashes, changeSummary)
-	if err != nil {
-		return db.Approval{}, err
-	}
-
-	reqID, err := newRequestID()
-	if err != nil {
-		return db.Approval{}, err
-	}
-	a := db.Approval{
-		RequestID:   reqID,
-		JobID:       jobID,
-		Status:      db.ApprovalStatusPending,
-		Summary:     summary,
-		PayloadJSON: enrichedPayload,
-		CreatedAt:   jm.now().UTC(),
-	}
-	if err := jm.db.CreateApproval(ctx, a); err != nil {
-		return db.Approval{}, err
-	}
-	if _, err := jm.db.MarkPendingApprovalsRevised(ctx, jobID, reqID, "superseded:"+reqID); err != nil {
-		return db.Approval{}, err
-	}
-	return a, nil
+	return createDraftApproval(ctx, jm.db, jobID, summary, payloadJSON, hashes, changeSummary, jm.now().UTC())
 }
 
 // RejectApproval atomically marks a pending approval as rejected.
@@ -631,35 +568,16 @@ func (jm *JobManager) PromoteDraft(ctx context.Context, requestID, resolvedBy st
 	jm.mu.Lock()
 	defer jm.mu.Unlock()
 
-	// Step 1: Validate approval, draft presence, draft hashes, and metadata BEFORE committing DB.
-	approval, err := jm.db.GetApproval(ctx, requestID)
+	jobID, dir, currentHashes, err := verifyPendingDraftApproval(ctx, jm.db, requestID, "job", func(target string) (string, string, error) {
+		d, err := jm.JobDir(target)
+		return target, d, err
+	})
 	if err != nil {
 		return JobMeta{}, err
-	}
-	if approval.Status != db.ApprovalStatusPending {
-		return JobMeta{}, fmt.Errorf("%w: current status is %q", db.ErrApprovalNotPending, approval.Status)
-	}
-
-	dir, err := jm.JobDir(approval.JobID)
-	if err != nil {
-		return JobMeta{}, err
-	}
-	expectedHashes, err := extractDraftHashes(approval.PayloadJSON)
-	if err != nil {
-		return JobMeta{}, fmt.Errorf("%w: %v", ErrDraftChanged, err)
-	}
-	currentHashes, err := computeDraftHashes(dir)
-	if err != nil {
-		return JobMeta{}, err
-	}
-	if currentHashes != expectedHashes {
-		return JobMeta{}, fmt.Errorf("%w: job %q draft differs from approved request %q", ErrDraftChanged, approval.JobID, requestID)
 	}
 
 	metaDraftPath := filepath.Join(dir, "meta.draft.json")
-	scriptDraftPath := filepath.Join(dir, "script.draft.py")
 	metaProdPath := filepath.Join(dir, "meta.json")
-	scriptProdPath := filepath.Join(dir, "script.py")
 	hasMetaDraft := currentHashes.MetaSHA256 != ""
 	hasScriptDraft := currentHashes.ScriptSHA256 != ""
 
@@ -698,7 +616,7 @@ func (jm *JobManager) PromoteDraft(ctx context.Context, requestID, resolvedBy st
 		if err != nil {
 			return JobMeta{}, fmt.Errorf("normalize draft triggers: %w", err)
 		}
-		draftMeta.ID = approval.JobID
+		draftMeta.ID = jobID
 		draftMeta.Triggers = ResolveOnApproveTriggers(normalized, now, jm.loc)
 		if draftMeta.Status == "" || draftMeta.Status == JobStatusDraft {
 			draftMeta.Status = JobStatusActive
@@ -729,7 +647,7 @@ func (jm *JobManager) PromoteDraft(ctx context.Context, requestID, resolvedBy st
 		draftMeta.UpdatedAt = now
 		targetMeta = draftMeta
 	} else {
-		existingMeta, err := jm.getJobLocked(approval.JobID)
+		existingMeta, err := jm.getJobLocked(jobID)
 		if err != nil {
 			return JobMeta{}, err
 		}
@@ -747,85 +665,8 @@ func (jm *JobManager) PromoteDraft(ctx context.Context, requestID, resolvedBy st
 	}
 	targetMetaBytes = append(targetMetaBytes, '\n')
 
-	// Step 2: Atomically claim the pending approval in DB so concurrent frontends cannot double-promote.
-	if _, err := jm.db.ResolveApproval(ctx, requestID, db.ApprovalStatusApproved, resolvedBy); err != nil {
+	if err := promoteDraftFiles(ctx, jm.db, requestID, resolvedBy, dir, hasScriptDraft, hasMetaDraft, targetMetaBytes); err != nil {
 		return JobMeta{}, err
-	}
-
-	// Step 3: Perform file backups and promotion with rollback on any I/O failure.
-	var (
-		movedScriptPrev bool
-		movedScriptProd bool
-		movedMetaPrev   bool
-		movedMetaProd   bool
-		tmpMetaPath     string
-	)
-	rollback := func(cause error) (JobMeta, error) {
-		if tmpMetaPath != "" {
-			_ = os.Remove(tmpMetaPath)
-		}
-		if movedMetaProd {
-			_ = os.Remove(metaProdPath)
-		}
-		if movedMetaPrev {
-			_ = os.Rename(metaProdPath+".prev", metaProdPath)
-		}
-		if movedScriptProd {
-			_ = os.Rename(scriptProdPath, scriptDraftPath)
-		}
-		if movedScriptPrev {
-			_ = os.Rename(scriptProdPath+".prev", scriptProdPath)
-		}
-		_ = jm.db.ResetApprovalToPending(ctx, requestID)
-		return JobMeta{}, cause
-	}
-
-	if hasScriptDraft {
-		if fileExists(scriptProdPath) {
-			if err := os.Rename(scriptProdPath, scriptProdPath+".prev"); err != nil {
-				return rollback(fmt.Errorf("backup script.py: %w", err))
-			}
-			movedScriptPrev = true
-		}
-		if err := os.Rename(scriptDraftPath, scriptProdPath); err != nil {
-			return rollback(fmt.Errorf("promote script.draft.py: %w", err))
-		}
-		movedScriptProd = true
-	}
-
-	if hasMetaDraft {
-		tmp, err := os.CreateTemp(dir, ".meta-promote-*.tmp")
-		if err != nil {
-			return rollback(fmt.Errorf("create temp meta file: %w", err))
-		}
-		tmpMetaPath = tmp.Name()
-		if _, err := tmp.Write(targetMetaBytes); err != nil {
-			_ = tmp.Close()
-			return rollback(fmt.Errorf("write temp meta file: %w", err))
-		}
-		_ = tmp.Chmod(0o600)
-		if err := tmp.Close(); err != nil {
-			return rollback(fmt.Errorf("close temp meta file: %w", err))
-		}
-
-		if fileExists(metaProdPath) {
-			if err := os.Rename(metaProdPath, metaProdPath+".prev"); err != nil {
-				return rollback(fmt.Errorf("backup meta.json: %w", err))
-			}
-			movedMetaPrev = true
-		}
-		if err := os.Rename(tmpMetaPath, metaProdPath); err != nil {
-			return rollback(fmt.Errorf("promote meta.json: %w", err))
-		}
-		tmpMetaPath = ""
-		movedMetaProd = true
-		_ = os.Remove(metaDraftPath)
-		return targetMeta, nil
-	}
-
-	// Only script.draft.py was updated; persist bumped meta.json.
-	if err := writeFileAtomic(metaProdPath, targetMetaBytes, 0o600); err != nil {
-		return rollback(fmt.Errorf("update meta.json: %w", err))
 	}
 	return targetMeta, nil
 }
@@ -942,24 +783,7 @@ func (jm *JobManager) DeleteJob(ctx context.Context, jobID, resolvedBy string) e
 	if err != nil {
 		return err
 	}
-	if _, err := os.Stat(dir); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("%w: %s", ErrJobNotFound, jobID)
-		}
-		return err
-	}
-	if jm.db != nil {
-		if strings.TrimSpace(resolvedBy) == "" {
-			resolvedBy = "delete_job"
-		}
-		if _, err := jm.db.MarkPendingApprovalsRevised(ctx, jobID, "", resolvedBy); err != nil {
-			return fmt.Errorf("mark pending approvals revised for %q: %w", jobID, err)
-		}
-	}
-	if err := os.RemoveAll(dir); err != nil {
-		return fmt.Errorf("delete job dir %q: %w", jobID, err)
-	}
-	return nil
+	return deleteManagedDir(ctx, jm.db, dir, jobID, resolvedBy, "delete_job", "job", jobID, ErrJobNotFound)
 }
 
 // ArchiveExpiredOnce atomically re-verifies that jobID is still active and still owns the
@@ -1096,99 +920,15 @@ func (jm *JobManager) RollbackJob(jobID string) (JobMeta, error) {
 		targetMeta = existingMeta
 	}
 
-	var (
-		scriptTmpPath string
-		swappedScript bool
-		metaTmpPath   string
-	)
-	revertScript := func() {
-		if swappedScript {
-			_ = os.Rename(scriptProdPath, scriptPrevPath)
-			if scriptTmpPath != "" {
-				_ = os.Rename(scriptTmpPath, scriptProdPath)
-			}
-		} else if scriptTmpPath != "" {
-			_ = os.Rename(scriptTmpPath, scriptProdPath)
-		}
-		if metaTmpPath != "" {
-			_ = os.Remove(metaTmpPath)
-		}
+	targetBytes, err := json.MarshalIndent(targetMeta, "", "  ")
+	if err != nil {
+		return JobMeta{}, fmt.Errorf("marshal restored meta: %w", err)
 	}
+	targetBytes = append(targetBytes, '\n')
 
-	if hasScriptPrev {
-		if fileExists(scriptProdPath) {
-			tmp, err := os.CreateTemp(dir, ".script-rollback-*.tmp")
-			if err != nil {
-				return JobMeta{}, fmt.Errorf("create temp script rollback path: %w", err)
-			}
-			scriptTmpPath = tmp.Name()
-			_ = tmp.Close()
-			_ = os.Remove(scriptTmpPath)
-			if err := os.Rename(scriptProdPath, scriptTmpPath); err != nil {
-				scriptTmpPath = ""
-				return JobMeta{}, fmt.Errorf("stage current script.py: %w", err)
-			}
-		}
-		if err := os.Rename(scriptPrevPath, scriptProdPath); err != nil {
-			revertScript()
-			return JobMeta{}, fmt.Errorf("restore script.py.prev: %w", err)
-		}
-		swappedScript = true
+	if err := rollbackBackupFiles(dir, hasScriptPrev, hasMetaPrev, targetBytes); err != nil {
+		return JobMeta{}, err
 	}
-
-	if hasMetaPrev {
-		targetBytes, err := json.MarshalIndent(targetMeta, "", "  ")
-		if err != nil {
-			revertScript()
-			return JobMeta{}, fmt.Errorf("marshal restored meta: %w", err)
-		}
-		targetBytes = append(targetBytes, '\n')
-
-		tmp, err := os.CreateTemp(dir, ".meta-rollback-*.tmp")
-		if err != nil {
-			revertScript()
-			return JobMeta{}, fmt.Errorf("create temp meta rollback file: %w", err)
-		}
-		metaTmpPath = tmp.Name()
-		if _, err := tmp.Write(targetBytes); err != nil {
-			_ = tmp.Close()
-			revertScript()
-			return JobMeta{}, fmt.Errorf("write temp meta rollback file: %w", err)
-		}
-		_ = tmp.Chmod(0o600)
-		if err := tmp.Close(); err != nil {
-			revertScript()
-			return JobMeta{}, fmt.Errorf("close temp meta rollback file: %w", err)
-		}
-
-		if fileExists(metaProdPath) {
-			if err := os.Rename(metaProdPath, metaPrevPath); err != nil {
-				revertScript()
-				return JobMeta{}, fmt.Errorf("swap current meta.json to .prev: %w", err)
-			}
-		}
-		if err := os.Rename(metaTmpPath, metaProdPath); err != nil {
-			// Restore previous meta.json on failure.
-			if fileExists(metaPrevPath) {
-				_ = os.Rename(metaPrevPath, metaProdPath)
-			}
-			revertScript()
-			return JobMeta{}, fmt.Errorf("promote restored meta.json: %w", err)
-		}
-		metaTmpPath = ""
-	} else {
-		if err := SaveJobMeta(metaProdPath, targetMeta); err != nil {
-			revertScript()
-			return JobMeta{}, err
-		}
-	}
-
-	if scriptTmpPath != "" {
-		if err := os.Rename(scriptTmpPath, scriptPrevPath); err != nil {
-			_ = os.Remove(scriptTmpPath)
-		}
-	}
-
 	return targetMeta, nil
 }
 
@@ -1212,70 +952,6 @@ func (jm *JobManager) mutateJob(jobID string, fn func(m *JobMeta, now time.Time)
 		return JobMeta{}, err
 	}
 	return meta, nil
-}
-
-func computeDraftHashes(dir string) (draftHashes, error) {
-	var h draftHashes
-	scriptPath := filepath.Join(dir, "script.draft.py")
-	if fileExists(scriptPath) {
-		sum, err := sha256File(scriptPath)
-		if err != nil {
-			return draftHashes{}, fmt.Errorf("hash script.draft.py: %w", err)
-		}
-		h.ScriptSHA256 = sum
-	}
-	metaPath := filepath.Join(dir, "meta.draft.json")
-	if fileExists(metaPath) {
-		sum, err := sha256File(metaPath)
-		if err != nil {
-			return draftHashes{}, fmt.Errorf("hash meta.draft.json: %w", err)
-		}
-		h.MetaSHA256 = sum
-	}
-	if h.ScriptSHA256 == "" && h.MetaSHA256 == "" {
-		return draftHashes{}, fmt.Errorf("%w: %s", ErrNoDraft, filepath.Base(dir))
-	}
-	return h, nil
-}
-
-func sha256File(path string) (string, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return "", err
-	}
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:]), nil
-}
-
-func embedApprovalMetadata(payloadJSON string, hashes draftHashes, changeSummary DraftChangeSummary) (string, error) {
-	obj := make(map[string]any)
-	trimmed := strings.TrimSpace(payloadJSON)
-	if trimmed != "" {
-		if err := json.Unmarshal([]byte(trimmed), &obj); err != nil {
-			return "", fmt.Errorf("approval payload_json must be a JSON object: %w", err)
-		}
-	}
-	obj["draft_hashes"] = hashes
-	obj["change_summary"] = changeSummary
-	encoded, err := json.Marshal(obj)
-	if err != nil {
-		return "", fmt.Errorf("marshal approval payload_json: %w", err)
-	}
-	return string(encoded), nil
-}
-
-// ExtractDraftChangeSummary extracts the optional change_summary stored in an approval payload.
-func ExtractDraftChangeSummary(payloadJSON string) *DraftChangeSummary {
-	if strings.TrimSpace(payloadJSON) == "" {
-		return nil
-	}
-	var wrapper struct {
-		ChangeSummary *DraftChangeSummary `json:"change_summary"`
-	}
-	if err := json.Unmarshal([]byte(payloadJSON), &wrapper); err != nil {
-		return nil
-	}
-	return wrapper.ChangeSummary
 }
 
 func (jm *JobManager) buildDraftChangeSummary(ctx context.Context, dir string, hasMetaDraft, hasScriptDraft bool) DraftChangeSummary {
@@ -1395,7 +1071,7 @@ func (jm *JobManager) buildDraftChangeSummary(ctx context.Context, dir string, h
 	}
 
 	if previewSourcePath != "" {
-		if preview, truncated := jm.readRedactedScriptPreview(previewSourcePath, 1500); preview != "" {
+		if preview, truncated := readRedactedScriptPreview(jm.cfg, previewSourcePath, 1500); preview != "" {
 			summary.ScriptPreview = preview
 			summary.ScriptTruncated = truncated
 		}
@@ -1419,30 +1095,6 @@ func (jm *JobManager) formatAttachmentLabels(ctx context.Context, ids []string) 
 		parts = append(parts, label)
 	}
 	return strings.Join(parts, ", ")
-}
-
-func (jm *JobManager) readRedactedScriptPreview(path string, maxRunes int) (string, bool) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return "", false
-	}
-	text := strings.TrimSpace(string(raw))
-	if text == "" {
-		return "", false
-	}
-	if jm.cfg != nil {
-		secretVals := loadSecretValuesForRedaction(jm.cfg.Paths.JobSecretsFile)
-		for _, sec := range secretVals {
-			if strings.Contains(text, sec) {
-				text = strings.ReplaceAll(text, sec, redactedPlaceholder)
-			}
-		}
-	}
-	runes := []rune(text)
-	if maxRunes > 0 && len(runes) > maxRunes {
-		return string(runes[:maxRunes]), true
-	}
-	return text, false
 }
 
 // FormatTriggersSummary renders a concise human-readable description of a job's triggers.
@@ -1472,82 +1124,6 @@ func FormatTriggersSummary(triggers []Trigger) string {
 	return strings.Join(parts, ", ")
 }
 
-func decodePatchField(key string, raw any, dst any) error {
-	b, err := json.Marshal(raw)
-	if err != nil {
-		return fmt.Errorf("encode meta.%s: %w", key, err)
-	}
-	if err := json.Unmarshal(b, dst); err != nil {
-		return fmt.Errorf("invalid meta.%s: %w", key, err)
-	}
-	return nil
-}
-
-func emptyFallback(s, fallback string) string {
-	if strings.TrimSpace(s) == "" {
-		return fallback
-	}
-	return s
-}
-
-func equalStringSlices(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
-
-func equalJSON(a, b any) bool {
-	ba, errA := json.Marshal(a)
-	bb, errB := json.Marshal(b)
-	if errA != nil || errB != nil {
-		return false
-	}
-	return string(ba) == string(bb)
-}
-
-func sortedMapKeys(m map[string]any) []string {
-	if len(m) == 0 {
-		return nil
-	}
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
-}
-
-func countFileLines(path string) int {
-	data, err := os.ReadFile(path)
-	if err != nil || len(data) == 0 {
-		return 0
-	}
-	n := strings.Count(string(data), "\n")
-	if data[len(data)-1] != '\n' {
-		n++
-	}
-	return n
-}
-
-func extractDraftHashes(payloadJSON string) (draftHashes, error) {
-	var wrapper struct {
-		DraftHashes *draftHashes `json:"draft_hashes"`
-	}
-	if err := json.Unmarshal([]byte(payloadJSON), &wrapper); err != nil {
-		return draftHashes{}, fmt.Errorf("parse approval payload_json: %w", err)
-	}
-	if wrapper.DraftHashes == nil || (wrapper.DraftHashes.ScriptSHA256 == "" && wrapper.DraftHashes.MetaSHA256 == "") {
-		return draftHashes{}, errors.New("approval payload_json missing draft_hashes")
-	}
-	return *wrapper.DraftHashes, nil
-}
-
 func hasMatchingOnceTrigger(triggers []Trigger, scheduledAt time.Time) bool {
 	for _, tr := range triggers {
 		if tr.Type != "once" {
@@ -1559,17 +1135,4 @@ func hasMatchingOnceTrigger(triggers []Trigger, scheduledAt time.Time) bool {
 		}
 	}
 	return false
-}
-
-func fileExists(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && !info.IsDir()
-}
-
-func newRequestID() (string, error) {
-	var b [12]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return "", fmt.Errorf("generate request id: %w", err)
-	}
-	return "apr_" + hex.EncodeToString(b[:]), nil
 }

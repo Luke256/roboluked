@@ -320,25 +320,7 @@ func (tm *CustomToolManager) DiscardDraft(ctx context.Context, toolID, resolvedB
 	if err != nil {
 		return false, err
 	}
-	removed := false
-	for _, name := range []string{"meta.draft.json", "script.draft.py"} {
-		p := filepath.Join(dir, name)
-		if fileExists(p) {
-			if err := os.Remove(p); err != nil {
-				return removed, fmt.Errorf("remove %s: %w", name, err)
-			}
-			removed = true
-		}
-	}
-	if tm.db != nil {
-		if strings.TrimSpace(resolvedBy) == "" {
-			resolvedBy = "discard_tool_draft"
-		}
-		if _, err := tm.db.MarkPendingApprovalsRevised(ctx, ToolApprovalTarget(toolID), "", resolvedBy); err != nil {
-			return removed, err
-		}
-	}
-	return removed, nil
+	return discardDraftFiles(ctx, tm.db, dir, ToolApprovalTarget(toolID), resolvedBy, "discard_tool_draft")
 }
 
 // CreateApprovalRequest registers a pending approval in core.db for a tool draft.
@@ -370,31 +352,7 @@ func (tm *CustomToolManager) CreateApprovalRequest(ctx context.Context, toolID, 
 		return db.Approval{}, fmt.Errorf("hash tool draft files: %w", err)
 	}
 	changeSummary := tm.buildDraftChangeSummary(dir, hasMetaDraft, hasScriptDraft)
-	enrichedPayload, err := embedApprovalMetadata(payloadJSON, hashes, changeSummary)
-	if err != nil {
-		return db.Approval{}, err
-	}
-
-	reqID, err := newRequestID()
-	if err != nil {
-		return db.Approval{}, err
-	}
-	target := ToolApprovalTarget(toolID)
-	ap := db.Approval{
-		RequestID:   reqID,
-		JobID:       target,
-		Status:      db.ApprovalStatusPending,
-		Summary:     summary,
-		PayloadJSON: enrichedPayload,
-		CreatedAt:   tm.now().UTC(),
-	}
-	if err := tm.db.CreateApproval(ctx, ap); err != nil {
-		return db.Approval{}, err
-	}
-	if _, err := tm.db.MarkPendingApprovalsRevised(ctx, target, reqID, "superseded:"+reqID); err != nil {
-		return db.Approval{}, fmt.Errorf("mark older tool approvals revised: %w", err)
-	}
-	return ap, nil
+	return createDraftApproval(ctx, tm.db, ToolApprovalTarget(toolID), summary, payloadJSON, hashes, changeSummary, tm.now().UTC())
 }
 
 // PromoteDraft atomically approves a pending tool approval request, backs up existing files to *.prev,
@@ -407,38 +365,20 @@ func (tm *CustomToolManager) PromoteDraft(ctx context.Context, requestID, resolv
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
 
-	approval, err := tm.db.GetApproval(ctx, requestID)
+	toolID, dir, currentHashes, err := verifyPendingDraftApproval(ctx, tm.db, requestID, "tool", func(target string) (string, string, error) {
+		id, ok := ParseToolApprovalTarget(target)
+		if !ok {
+			return "", "", fmt.Errorf("approval %q is not a custom tool request (%q)", requestID, target)
+		}
+		d, err := tm.ToolDir(id)
+		return id, d, err
+	})
 	if err != nil {
 		return ToolMeta{}, err
-	}
-	if approval.Status != db.ApprovalStatusPending {
-		return ToolMeta{}, fmt.Errorf("%w: current status is %q", db.ErrApprovalNotPending, approval.Status)
-	}
-	toolID, ok := ParseToolApprovalTarget(approval.JobID)
-	if !ok {
-		return ToolMeta{}, fmt.Errorf("approval %q is not a custom tool request (%q)", requestID, approval.JobID)
-	}
-
-	dir, err := tm.ToolDir(toolID)
-	if err != nil {
-		return ToolMeta{}, err
-	}
-	expectedHashes, err := extractDraftHashes(approval.PayloadJSON)
-	if err != nil {
-		return ToolMeta{}, fmt.Errorf("%w: %v", ErrDraftChanged, err)
-	}
-	currentHashes, err := computeDraftHashes(dir)
-	if err != nil {
-		return ToolMeta{}, err
-	}
-	if currentHashes != expectedHashes {
-		return ToolMeta{}, fmt.Errorf("%w: tool %q draft differs from approved request %q", ErrDraftChanged, toolID, requestID)
 	}
 
 	metaDraftPath := filepath.Join(dir, "meta.draft.json")
-	scriptDraftPath := filepath.Join(dir, "script.draft.py")
 	metaProdPath := filepath.Join(dir, "meta.json")
-	scriptProdPath := filepath.Join(dir, "script.py")
 	hasMetaDraft := currentHashes.MetaSHA256 != ""
 	hasScriptDraft := currentHashes.ScriptSHA256 != ""
 
@@ -494,82 +434,9 @@ func (tm *CustomToolManager) PromoteDraft(ctx context.Context, requestID, resolv
 	}
 	targetMetaBytes = append(targetMetaBytes, '\n')
 
-	if _, err := tm.db.ResolveApproval(ctx, requestID, db.ApprovalStatusApproved, resolvedBy); err != nil {
+	if err := promoteDraftFiles(ctx, tm.db, requestID, resolvedBy, dir, hasScriptDraft, hasMetaDraft, targetMetaBytes); err != nil {
 		return ToolMeta{}, err
 	}
-
-	var (
-		movedScriptPrev bool
-		movedScriptProd bool
-		movedMetaPrev   bool
-		movedMetaProd   bool
-		tmpMetaPath     string
-	)
-	rollback := func(cause error) (ToolMeta, error) {
-		if tmpMetaPath != "" {
-			_ = os.Remove(tmpMetaPath)
-		}
-		if movedMetaProd {
-			_ = os.Remove(metaProdPath)
-		}
-		if movedMetaPrev {
-			_ = os.Rename(filepath.Join(dir, "meta.json.prev"), metaProdPath)
-		}
-		if movedScriptProd {
-			_ = os.Rename(scriptProdPath, scriptDraftPath)
-		}
-		if movedScriptPrev {
-			_ = os.Rename(filepath.Join(dir, "script.py.prev"), scriptProdPath)
-		}
-		if revertErr := tm.db.ResetApprovalToPending(ctx, requestID); revertErr != nil {
-			return ToolMeta{}, fmt.Errorf("%w (also failed to revert approval: %v)", cause, revertErr)
-		}
-		return ToolMeta{}, cause
-	}
-
-	if hasScriptDraft {
-		if fileExists(scriptProdPath) {
-			if err := os.Rename(scriptProdPath, filepath.Join(dir, "script.py.prev")); err != nil {
-				return rollback(fmt.Errorf("backup script.py: %w", err))
-			}
-			movedScriptPrev = true
-		}
-		if err := os.Rename(scriptDraftPath, scriptProdPath); err != nil {
-			return rollback(fmt.Errorf("promote script.draft.py: %w", err))
-		}
-		movedScriptProd = true
-	}
-
-	if hasMetaDraft {
-		tmp, err := os.CreateTemp(dir, ".tmp-tool-meta-*")
-		if err != nil {
-			return rollback(fmt.Errorf("create temp tool meta file: %w", err))
-		}
-		tmpMetaPath = tmp.Name()
-		if _, err := tmp.Write(targetMetaBytes); err != nil {
-			_ = tmp.Close()
-			return rollback(fmt.Errorf("write temp tool meta file: %w", err))
-		}
-		_ = tmp.Chmod(0o600)
-		if err := tmp.Close(); err != nil {
-			return rollback(fmt.Errorf("close temp tool meta file: %w", err))
-		}
-		if fileExists(metaProdPath) {
-			if err := os.Rename(metaProdPath, filepath.Join(dir, "meta.json.prev")); err != nil {
-				return rollback(fmt.Errorf("backup meta.json: %w", err))
-			}
-			movedMetaPrev = true
-		}
-		if err := os.Rename(tmpMetaPath, metaProdPath); err != nil {
-			return rollback(fmt.Errorf("promote meta.json: %w", err))
-		}
-		tmpMetaPath = ""
-		movedMetaProd = true
-		_ = os.Remove(metaDraftPath)
-	} else if err := writeFileAtomic(metaProdPath, targetMetaBytes, 0o600); err != nil {
-		return rollback(fmt.Errorf("update meta.json: %w", err))
-	}
-
 	return targetMeta, nil
 }
 
@@ -596,9 +463,7 @@ func (tm *CustomToolManager) RollbackTool(toolID string) (ToolMeta, error) {
 	if err != nil {
 		return ToolMeta{}, err
 	}
-	metaProd := filepath.Join(dir, "meta.json")
 	metaPrev := filepath.Join(dir, "meta.json.prev")
-	scriptProd := filepath.Join(dir, "script.py")
 	scriptPrev := filepath.Join(dir, "script.py.prev")
 
 	hasMetaPrev := fileExists(metaPrev)
@@ -607,37 +472,34 @@ func (tm *CustomToolManager) RollbackTool(toolID string) (ToolMeta, error) {
 		return ToolMeta{}, fmt.Errorf("%w: tool %q has no .prev backup files", ErrNoBackup, toolID)
 	}
 
+	now := tm.now().In(tm.loc)
+	var targetMeta ToolMeta
 	if hasMetaPrev {
-		if _, err := LoadToolMeta(metaPrev); err != nil {
+		prevMeta, err := LoadToolMeta(metaPrev)
+		if err != nil {
 			return ToolMeta{}, fmt.Errorf("validate meta.json.prev: %w", err)
 		}
+		prevMeta.UpdatedAt = now
+		targetMeta = prevMeta
+	} else {
+		existingMeta, err := tm.getToolLocked(toolID)
+		if err != nil {
+			return ToolMeta{}, err
+		}
+		existingMeta.UpdatedAt = now
+		targetMeta = existingMeta
 	}
 
-	swappedScript := false
-	if hasScriptPrev {
-		if err := swapFiles(scriptProd, scriptPrev); err != nil {
-			return ToolMeta{}, fmt.Errorf("rollback script.py: %w", err)
-		}
-		swappedScript = true
-	}
-	if hasMetaPrev {
-		if err := swapFiles(metaProd, metaPrev); err != nil {
-			if swappedScript {
-				_ = swapFiles(scriptProd, scriptPrev)
-			}
-			return ToolMeta{}, fmt.Errorf("rollback meta.json: %w", err)
-		}
-	}
-
-	meta, err := tm.getToolLocked(toolID)
+	targetBytes, err := json.MarshalIndent(targetMeta, "", "  ")
 	if err != nil {
+		return ToolMeta{}, fmt.Errorf("marshal restored tool meta: %w", err)
+	}
+	targetBytes = append(targetBytes, '\n')
+
+	if err := rollbackBackupFiles(dir, hasScriptPrev, hasMetaPrev, targetBytes); err != nil {
 		return ToolMeta{}, err
 	}
-	meta.UpdatedAt = tm.now().In(tm.loc)
-	if err := SaveToolMeta(metaProd, meta); err != nil {
-		return ToolMeta{}, err
-	}
-	return meta, nil
+	return targetMeta, nil
 }
 
 // DeleteTool removes a custom tool directory completely and marks pending approvals as revised.
@@ -652,24 +514,7 @@ func (tm *CustomToolManager) DeleteTool(ctx context.Context, toolID, resolvedBy 
 	if err != nil {
 		return err
 	}
-	if _, err := os.Stat(dir); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("%w: %s", ErrToolNotFound, toolID)
-		}
-		return err
-	}
-	if tm.db != nil {
-		if strings.TrimSpace(resolvedBy) == "" {
-			resolvedBy = "delete_tool"
-		}
-		if _, err := tm.db.MarkPendingApprovalsRevised(ctx, ToolApprovalTarget(toolID), "", resolvedBy); err != nil {
-			return fmt.Errorf("mark pending tool approvals revised for %q: %w", toolID, err)
-		}
-	}
-	if err := os.RemoveAll(dir); err != nil {
-		return fmt.Errorf("delete tool dir %q: %w", dir, err)
-	}
-	return nil
+	return deleteManagedDir(ctx, tm.db, dir, ToolApprovalTarget(toolID), resolvedBy, "delete_tool", "tool", toolID, ErrToolNotFound)
 }
 
 func (tm *CustomToolManager) mutateTool(toolID string, fn func(m *ToolMeta)) (ToolMeta, error) {
@@ -767,37 +612,13 @@ func (tm *CustomToolManager) buildDraftChangeSummary(dir string, hasMetaDraft, h
 	}
 
 	if previewSourcePath != "" {
-		if preview, truncated := tm.readRedactedScriptPreview(previewSourcePath, 1500); preview != "" {
+		if preview, truncated := readRedactedScriptPreview(tm.cfg, previewSourcePath, 1500); preview != "" {
 			summary.ScriptPreview = preview
 			summary.ScriptTruncated = truncated
 		}
 	}
 
 	return summary
-}
-
-func (tm *CustomToolManager) readRedactedScriptPreview(path string, maxRunes int) (string, bool) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return "", false
-	}
-	text := strings.TrimSpace(string(raw))
-	if text == "" {
-		return "", false
-	}
-	if tm.cfg != nil {
-		secretVals := loadSecretValuesForRedaction(tm.cfg.Paths.JobSecretsFile)
-		for _, sec := range secretVals {
-			if strings.Contains(text, sec) {
-				text = strings.ReplaceAll(text, sec, redactedPlaceholder)
-			}
-		}
-	}
-	runes := []rune(text)
-	if maxRunes > 0 && len(runes) > maxRunes {
-		return string(runes[:maxRunes]), true
-	}
-	return text, false
 }
 
 func parameterPropertyKeys(params map[string]any) []string {
@@ -813,24 +634,4 @@ func parameterPropertyKeys(params map[string]any) []string {
 		return nil
 	}
 	return sortedMapKeys(props)
-}
-
-func swapFiles(a, b string) error {
-	if !fileExists(a) {
-		return os.Rename(b, a)
-	}
-	tmp := a + ".swap-tmp"
-	if err := os.Rename(a, tmp); err != nil {
-		return err
-	}
-	if err := os.Rename(b, a); err != nil {
-		_ = os.Rename(tmp, a)
-		return err
-	}
-	if err := os.Rename(tmp, b); err != nil {
-		_ = os.Rename(a, b)
-		_ = os.Rename(tmp, a)
-		return err
-	}
-	return nil
 }
