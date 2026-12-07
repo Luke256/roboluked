@@ -632,4 +632,3 @@ CREATE INDEX IF NOT EXISTS idx_message_time_channel_sent
 ## 12. 既知の設計課題・今後の改善候補
 
 * **スクリプト実行のセキュリティ強化:** 現状の `runPythonSandbox` は環境変数ホワイトリスト隔離にとどまり、OS ユーザー／ファイルシステム隔離が未実装。また `dry_run` 時にも `env_keys` のシークレットが渡される点・コンテナが `root` 実行である点の改善が望ましい。
-* **コードの責務分割・重複解消:** 肥大化した主要ファイル（`agent.go`, `job_manager.go`, `tools.go`, `engine.go`, 各アダプタ）の分割と、`JobManager` / `CustomToolManager` 間のドラフト・承認・ロールバック処理の共通化。

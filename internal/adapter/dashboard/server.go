@@ -286,61 +286,7 @@ func parseBoolQuery(r *http.Request, key string) (*bool, error) {
 }
 
 func parseTimeBound(raw string, now time.Time, loc *time.Location, isUpper bool) (*time.Time, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return nil, nil
-	}
-	if loc == nil {
-		loc = time.UTC
-	}
-	// Support relative shorthand like "6h", "24h", "7d", "30d", "2w".
-	if d, ok := parseRelativeDuration(raw); ok {
-		t := now.Add(-d).UTC()
-		return &t, nil
-	}
-	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
-		if t, err := time.Parse(layout, raw); err == nil {
-			u := t.UTC()
-			return &u, nil
-		}
-	}
-	for _, layout := range []string{"2006-01-02T15:04:05", "2006-01-02 15:04:05", "2006-01-02T15:04", "2006-01-02 15:04"} {
-		if t, err := time.ParseInLocation(layout, raw, loc); err == nil {
-			u := t.UTC()
-			return &u, nil
-		}
-	}
-	if t, err := time.ParseInLocation("2006-01-02", raw, loc); err == nil {
-		if isUpper {
-			t = t.Add(24*time.Hour - time.Nanosecond)
-		}
-		u := t.UTC()
-		return &u, nil
-	}
-	return nil, fmt.Errorf("unsupported time format %q", raw)
-}
-
-func parseRelativeDuration(raw string) (time.Duration, bool) {
-	s := strings.ToLower(strings.TrimSpace(raw))
-	if len(s) < 2 {
-		return 0, false
-	}
-	last := s[len(s)-1]
-	if last == 'd' || last == 'w' {
-		n, err := strconv.Atoi(s[:len(s)-1])
-		if err != nil || n <= 0 {
-			return 0, false
-		}
-		if last == 'd' {
-			return time.Duration(n) * 24 * time.Hour, true
-		}
-		return time.Duration(n) * 7 * 24 * time.Hour, true
-	}
-	d, err := time.ParseDuration(s)
-	if err != nil || d <= 0 {
-		return 0, false
-	}
-	return d, true
+	return core.ParseTimeBound(raw, now, loc, isUpper)
 }
 
 func truncateRunes(s string, maxRunes int) string {

@@ -122,11 +122,11 @@ func toolListAgentTraces(ctx context.Context, eng *Engine, args map[string]any) 
 	now := eng.now()
 	sinceRaw := strings.TrimSpace(stringArg(args, "since"))
 	untilRaw := strings.TrimSpace(stringArg(args, "until"))
-	sincePtr, err := parseMessageTimeBound(sinceRaw, now, eng.loc, false)
+	sincePtr, err := ParseTimeBound(sinceRaw, now, eng.loc, false)
 	if err != nil {
 		return nil, fmt.Errorf("invalid since %q: %w", sinceRaw, err)
 	}
-	untilPtr, err := parseMessageTimeBound(untilRaw, now, eng.loc, true)
+	untilPtr, err := ParseTimeBound(untilRaw, now, eng.loc, true)
 	if err != nil {
 		return nil, fmt.Errorf("invalid until %q: %w", untilRaw, err)
 	}
@@ -337,11 +337,11 @@ func toolListJobRuns(ctx context.Context, eng *Engine, args map[string]any) (map
 	now := eng.now()
 	sinceRaw := strings.TrimSpace(stringArg(args, "since"))
 	untilRaw := strings.TrimSpace(stringArg(args, "until"))
-	sincePtr, err := parseMessageTimeBound(sinceRaw, now, eng.loc, false)
+	sincePtr, err := ParseTimeBound(sinceRaw, now, eng.loc, false)
 	if err != nil {
 		return nil, fmt.Errorf("invalid since %q: %w", sinceRaw, err)
 	}
-	untilPtr, err := parseMessageTimeBound(untilRaw, now, eng.loc, true)
+	untilPtr, err := ParseTimeBound(untilRaw, now, eng.loc, true)
 	if err != nil {
 		return nil, fmt.Errorf("invalid until %q: %w", untilRaw, err)
 	}
