@@ -1981,7 +1981,21 @@ func TestAgentTurnPromptCachePrefixStabilityAndCrossFrontendCap(t *testing.T) {
 		t.Errorf("expected long cross-frontend entry to be truncated:\n%s", t1[:tlIdx])
 	}
 
-	// 3. Consecutive turns must preserve the exact byte-for-byte prefix up to the end of the previous timeline!
+	// 3. Consecutive turns must preserve the exact byte-for-byte prefix up to the end of the previous timeline,
+	// and primary timeline entries must never exceed HistoryLimit!
+	for idx, turn := range []string{t1, t2, t3} {
+		tlStart := strings.Index(turn, "## 直近のタイムライン (messages)")
+		curStart := strings.Index(turn, "## 今回の入力")
+		tlLines := 0
+		for _, line := range strings.Split(turn[tlStart:curStart], "\n") {
+			if strings.HasPrefix(line, "- [") {
+				tlLines++
+			}
+		}
+		if tlLines > cfg.Bot.HistoryLimit {
+			t.Errorf("turn %d timeline had %d entries, exceeded HistoryLimit=%d", idx+1, tlLines, cfg.Bot.HistoryLimit)
+		}
+	}
 	prefix1 := strings.TrimRight(t1[:curIdx], "\n") + "\n"
 	if !strings.HasPrefix(t2, prefix1) {
 		t.Errorf("turn 2 did not share turn 1's full prefix (prompt cache would miss!)\n--- turn 1 prefix ---\n%s\n--- turn 2 ---\n%s", prefix1, t2)

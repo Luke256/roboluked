@@ -1329,9 +1329,6 @@ func (a *Agent) buildTurnUserMessage(ctx context.Context, mode string, excludeMe
 		}
 		bucket := timelineCacheBucketSize(limit)
 		queryLimit := limit
-		if bucket > 1 {
-			queryLimit += bucket - 1
-		}
 		if excludeMessageID > 0 {
 			queryLimit++
 		}
@@ -1440,10 +1437,17 @@ func writeSectionHeading(b *strings.Builder, heading string) {
 }
 
 func timelineCacheBucketSize(limit int) int {
-	if limit < timelineCacheBucket {
+	if limit < 10 {
 		return 0
 	}
-	return timelineCacheBucket
+	b := limit / 3
+	if b > timelineCacheBucket {
+		b = timelineCacheBucket
+	}
+	if b < 2 {
+		return 0
+	}
+	return b
 }
 
 func sanitizeChannelContextText(s string) string {
@@ -1508,9 +1512,10 @@ func filterTimelineMessages(msgs []db.Message, excludeMessageID int64, limit int
 	return filterTimelineMessagesStable(msgs, excludeMessageID, limit, 0)
 }
 
-// filterTimelineMessagesStable keeps at least limit recent messages while snapping the
-// oldest included message to a bucket-aligned ID boundary so consecutive chat turns do
-// not shift the start of the timeline on every single message (preserving KV/prompt cache).
+// filterTimelineMessagesStable keeps at most limit recent messages while snapping the
+// oldest included message forward to a bucket-aligned ID boundary (dropping at most
+// bucket-1 entries) so the timeline stays strictly within history_limit and preserves
+// a stable starting prefix across consecutive chat turns.
 func filterTimelineMessagesStable(msgs []db.Message, excludeMessageID int64, limit, bucket int) []db.Message {
 	if len(msgs) == 0 || limit <= 0 {
 		return nil
@@ -1522,17 +1527,19 @@ func filterTimelineMessagesStable(msgs []db.Message, excludeMessageID int64, lim
 		}
 		filtered = append(filtered, m)
 	}
-	if len(filtered) <= limit {
-		return filtered
+	if len(filtered) > limit {
+		filtered = filtered[len(filtered)-limit:]
 	}
-	start := len(filtered) - limit
-	if bucket > 1 && filtered[start].ID > 0 {
-		anchorID := (filtered[start].ID / int64(bucket)) * int64(bucket)
-		for start > 0 && filtered[start-1].ID >= anchorID {
-			start--
+	if len(filtered) == limit && bucket > 1 && filtered[0].ID > 0 {
+		anchorID := ((filtered[0].ID + int64(bucket) - 1) / int64(bucket)) * int64(bucket)
+		maxDrop := bucket - 1
+		start := 0
+		for start < maxDrop && start < len(filtered)-1 && filtered[start].ID < anchorID {
+			start++
 		}
+		filtered = filtered[start:]
 	}
-	return filtered[start:]
+	return filtered
 }
 
 func writeTimelineEntry(b *strings.Builder, m db.Message, loc *time.Location, includeSource bool) {
