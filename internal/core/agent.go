@@ -94,6 +94,7 @@ func WithChatMaxSteps(n int) AgentOption {
 // Agent is the single unified LLM entity used for interactive chat, autonomous job runs
 // (mode: "agent"), and companion-tone wrapping (mode: "llm_wrap").
 type Agent struct {
+	engine        *Engine
 	cfg           *config.Config
 	db            *db.DB
 	jobs          *JobManager
@@ -137,6 +138,7 @@ func newAgentInternal(eng *Engine, client llm.Client, router *llm.Router, opts .
 		chatMaxSteps = eng.Config().LLM.AgentMaxStepsChat
 	}
 	a := &Agent{
+		engine:        eng,
 		cfg:           eng.Config(),
 		db:            eng.DB(),
 		jobs:          eng.Jobs(),
@@ -1213,7 +1215,15 @@ func (a *Agent) loadPromptSnapshot(ctx context.Context, mode string) (promptSnap
 	}
 	if a.db != nil {
 		nowUTC := a.now().UTC()
-		mems, err := a.db.ListActiveMemories(ctx, nowUTC)
+		var (
+			mems []db.Memory
+			err  error
+		)
+		if a.engine != nil {
+			mems, err = a.engine.ListActiveMemories(ctx)
+		} else {
+			mems, err = a.db.ListActiveMemories(ctx, nowUTC)
+		}
 		if err != nil {
 			return promptSnapshot{}, fmt.Errorf("load active memories: %w", err)
 		}

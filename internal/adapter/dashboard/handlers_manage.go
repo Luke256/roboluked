@@ -475,7 +475,7 @@ func (s *Server) handleListMemories(w http.ResponseWriter, r *http.Request) {
 	queryFilter := strings.TrimSpace(strings.ToLower(r.URL.Query().Get("q")))
 
 	now := s.engine.Now().UTC()
-	list, err := s.engine.DB().ListMemories(r.Context(), includeExpired, now)
+	list, err := s.engine.ListMemories(r.Context(), includeExpired)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return

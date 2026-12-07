@@ -2337,3 +2337,49 @@ func TestAgentChatSessionHonorsConfigTTLMaxTurnsAndDisable(t *testing.T) {
 		t.Fatalf("disabled session should always send 1 msg, got counts [%d, %d]", len(reqs2[0].Messages), len(reqs2[1].Messages))
 	}
 }
+
+func TestAgentPurgesExpiredMemoriesOnRead(t *testing.T) {
+	ctx := context.Background()
+	cfg := setupTestEnv(t)
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	clock := newFakeClock(now)
+	eng, _ := newTestEngine(t, cfg, WithClock(clock.Now))
+
+	expiredAt := now.Add(-1 * time.Hour)
+	futureAt := now.Add(24 * time.Hour)
+	if _, err := eng.DB().InsertMemory(ctx, db.Memory{
+		Category:  "job_note",
+		Content:   "期限切れの天気メモ",
+		ExpiresAt: &expiredAt,
+	}); err != nil {
+		t.Fatalf("InsertMemory expired: %v", err)
+	}
+	if _, err := eng.DB().InsertMemory(ctx, db.Memory{
+		Category:  "fact",
+		Content:   "有効な長期記憶",
+		ExpiresAt: &futureAt,
+	}); err != nil {
+		t.Fatalf("InsertMemory active: %v", err)
+	}
+
+	mock := &scriptedLLM{
+		responses: []llm.GenerateResponse{{Text: "了解！"}},
+	}
+	ag, err := NewAgent(eng, mock)
+	if err != nil {
+		t.Fatalf("NewAgent: %v", err)
+	}
+
+	if _, err := ag.RunChat(ctx, "おはよう", 0); err != nil {
+		t.Fatalf("RunChat: %v", err)
+	}
+
+	// Verify expired row was physically purged on read and only active memory remains.
+	allMems, err := eng.DB().ListMemories(ctx, true, now)
+	if err != nil {
+		t.Fatalf("ListMemories: %v", err)
+	}
+	if len(allMems) != 1 || allMems[0].Content != "有効な長期記憶" {
+		t.Fatalf("remaining memories = %+v, want only active memory", allMems)
+	}
+}

@@ -486,3 +486,67 @@ func TestDashboardCrossOriginProtection(t *testing.T) {
 		t.Fatalf("matching Origin POST status = %d, want 200: %s", rr.Code, rr.Body.String())
 	}
 }
+
+func TestDashboardMemoriesPurgeOnActiveRead(t *testing.T) {
+	srv, _, coreDB, now := setupTestDashboard(t)
+	ctx := context.Background()
+	h := srv.Handler()
+
+	past := now.Add(-2 * time.Hour)
+	future := now.Add(24 * time.Hour)
+	if _, err := coreDB.InsertMemory(ctx, db.Memory{
+		Category:  "job_note",
+		Content:   "expired note",
+		ExpiresAt: &past,
+		CreatedAt: now.Add(-3 * time.Hour),
+	}); err != nil {
+		t.Fatalf("InsertMemory expired: %v", err)
+	}
+	if _, err := coreDB.InsertMemory(ctx, db.Memory{
+		Category:  "fact",
+		Content:   "active fact",
+		ExpiresAt: &future,
+		CreatedAt: now.Add(-1 * time.Hour),
+	}); err != nil {
+		t.Fatalf("InsertMemory active: %v", err)
+	}
+
+	// include_expired=true returns both without purging.
+	rr := doJSONReq(t, h, http.MethodGet, "/api/memories?include_expired=true", nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET include_expired=true status = %d: %s", rr.Code, rr.Body.String())
+	}
+	var withExp struct {
+		Count int `json:"count"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &withExp); err != nil {
+		t.Fatalf("decode include_expired=true: %v", err)
+	}
+	if withExp.Count != 2 {
+		t.Fatalf("include_expired=true count = %d, want 2", withExp.Count)
+	}
+
+	// Normal read (include_expired omitted) purges expired rows and returns only active memories.
+	rr = doJSONReq(t, h, http.MethodGet, "/api/memories", nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /api/memories status = %d: %s", rr.Code, rr.Body.String())
+	}
+	var activeOnly struct {
+		Count int `json:"count"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &activeOnly); err != nil {
+		t.Fatalf("decode /api/memories: %v", err)
+	}
+	if activeOnly.Count != 1 {
+		t.Fatalf("GET /api/memories count = %d, want 1", activeOnly.Count)
+	}
+
+	// Confirm the expired row was physically deleted from SQLite.
+	remaining, err := coreDB.ListMemories(ctx, true, now)
+	if err != nil {
+		t.Fatalf("ListMemories: %v", err)
+	}
+	if len(remaining) != 1 || remaining[0].Content != "active fact" {
+		t.Fatalf("remaining rows = %+v, want only active fact", remaining)
+	}
+}

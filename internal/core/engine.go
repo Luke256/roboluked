@@ -207,6 +207,38 @@ func (e *Engine) Location() *time.Location        { return e.loc }
 func (e *Engine) Now() time.Time                  { return e.now() }
 func (e *Engine) StartedAt() time.Time            { return e.startedAt }
 
+// ListActiveMemories purges expired memories and returns all active memories ordered by ID.
+func (e *Engine) ListActiveMemories(ctx context.Context) ([]db.Memory, error) {
+	if e.db == nil {
+		return nil, nil
+	}
+	now := e.now().UTC()
+	e.purgeExpiredMemories(ctx, now)
+	return e.db.ListActiveMemories(ctx, now)
+}
+
+// ListMemories returns memories ordered newest first. Unless includeExpired is true,
+// expired memories are purged before querying.
+func (e *Engine) ListMemories(ctx context.Context, includeExpired bool) ([]db.Memory, error) {
+	if e.db == nil {
+		return nil, nil
+	}
+	now := e.now().UTC()
+	if !includeExpired {
+		e.purgeExpiredMemories(ctx, now)
+	}
+	return e.db.ListMemories(ctx, includeExpired, now)
+}
+
+func (e *Engine) purgeExpiredMemories(ctx context.Context, now time.Time) {
+	if e.db == nil {
+		return
+	}
+	if _, err := e.db.PurgeExpiredMemories(ctx, now); err != nil {
+		log.Printf("engine: purge expired memories failed: %v", err)
+	}
+}
+
 // SetAgent attaches the unified Agent used for chat, mode="agent", and mode="llm_wrap".
 func (e *Engine) SetAgent(a *Agent) {
 	e.agentMu.Lock()
