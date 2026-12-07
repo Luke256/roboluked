@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -1895,5 +1896,99 @@ func TestAgentChannelContextNamedBotAndDeduplication(t *testing.T) {
 	// Duplicated messages should still appear exactly once in the full prompt (inside channelContext).
 	if strings.Count(userTurn, "直近のLLM返信だよ") != 1 {
 		t.Errorf("expected 直近のLLM返信だよ once in prompt, got %d:\n%s", strings.Count(userTurn, "直近のLLM返信だよ"), userTurn)
+	}
+}
+
+func TestAgentTurnPromptCachePrefixStabilityAndCrossFrontendCap(t *testing.T) {
+	cfg := setupTestEnv(t)
+	cfg.Bot.HistoryLimit = 30
+	cfg.Bot.CrossFrontendHistoryLimit = 5
+	jst, _ := time.LoadLocation("Asia/Tokyo")
+	base := time.Date(2026, 12, 7, 17, 30, 0, 0, jst)
+	clock := newFakeClock(base)
+	eng, _ := newTestEngine(t, cfg, WithClock(clock.Now))
+	mock := &scriptedLLM{
+		responses: []llm.GenerateResponse{
+			{Text: "返事1"},
+			{Text: "返事2"},
+			{Text: "返事3"},
+		},
+	}
+	ag, err := NewAgent(eng, mock)
+	if err != nil {
+		t.Fatalf("NewAgent: %v", err)
+	}
+	eng.SetAgent(ag)
+
+	ctx := context.Background()
+	// Seed 1 very long Discord cross-frontend message and 32 traQ messages (so limit=30 is active).
+	longDiscord := strings.Repeat("長文ログ", 80) // 320 runes > crossFrontendMaxContentRunes (200)
+	if _, err := eng.DB().InsertMessage(ctx, db.Message{
+		Role:      "assistant",
+		Source:    "discord",
+		Channel:   "discord_main",
+		Content:   longDiscord,
+		CreatedAt: base.Add(-2 * time.Hour).UTC(),
+	}); err != nil {
+		t.Fatalf("InsertMessage discord: %v", err)
+	}
+	for i := 1; i <= 32; i++ {
+		if _, err := eng.DB().InsertMessage(ctx, db.Message{
+			Role:      "user",
+			Source:    "traq",
+			Content:   fmt.Sprintf("履歴メッセージ#%02d", i),
+			CreatedAt: base.Add(time.Duration(i) * time.Second).UTC(),
+		}); err != nil {
+			t.Fatalf("InsertMessage traq %d: %v", i, err)
+		}
+	}
+
+	// Run 3 consecutive traQ turns 30 seconds apart.
+	for i, text := range []string{"発言A", "発言B", "発言C"} {
+		clock.Set(base.Add(time.Duration(5+i) * time.Minute))
+		reply, err := eng.HandleIncomingMessage(ctx, IncomingMessage{
+			Source:    "traq",
+			Content:   text,
+			Addressed: true,
+		})
+		if err != nil || reply.Action != ReplyActionReply {
+			t.Fatalf("turn %d failed: %+v, err=%v", i, reply, err)
+		}
+	}
+
+	reqs := mock.Requests()
+	if len(reqs) != 3 {
+		t.Fatalf("requests = %d, want 3", len(reqs))
+	}
+	t1 := reqs[0].Messages[0].Text
+	t2 := reqs[1].Messages[0].Text
+	t3 := reqs[2].Messages[0].Text
+
+	// 1. 現在時刻 must appear AFTER ## 今回の入力 (volatile tail, not at the start).
+	curIdx := strings.Index(t1, "## 今回の入力")
+	tsIdx := strings.Index(t1, "現在時刻:")
+	if curIdx < 0 || tsIdx < 0 || tsIdx < curIdx {
+		t.Fatalf("expected 現在時刻 inside ## 今回の入力 at tail:\n%s", t1)
+	}
+
+	// 2. Cross-frontend section precedes active timeline and truncates long entries.
+	cfIdx := strings.Index(t1, "## 他フロントエンドの直近ログ（参考）")
+	tlIdx := strings.Index(t1, "## 直近のタイムライン (messages)")
+	if cfIdx < 0 || tlIdx < 0 || cfIdx >= tlIdx {
+		t.Fatalf("expected cross-frontend log before primary timeline:\n%s", t1)
+	}
+	if strings.Contains(t1, longDiscord) || !strings.Contains(t1, "...(truncated)") {
+		t.Errorf("expected long cross-frontend entry to be truncated:\n%s", t1[:tlIdx])
+	}
+
+	// 3. Consecutive turns must preserve the exact byte-for-byte prefix up to the end of the previous timeline!
+	prefix1 := strings.TrimRight(t1[:curIdx], "\n") + "\n"
+	if !strings.HasPrefix(t2, prefix1) {
+		t.Errorf("turn 2 did not share turn 1's full prefix (prompt cache would miss!)\n--- turn 1 prefix ---\n%s\n--- turn 2 ---\n%s", prefix1, t2)
+	}
+	curIdx2 := strings.Index(t2, "## 今回の入力")
+	prefix2 := strings.TrimRight(t2[:curIdx2], "\n") + "\n"
+	if !strings.HasPrefix(t3, prefix2) {
+		t.Errorf("turn 3 did not share turn 2's full prefix (prompt cache would miss!)\n--- turn 2 prefix ---\n%s\n--- turn 3 ---\n%s", prefix2, t3)
 	}
 }
