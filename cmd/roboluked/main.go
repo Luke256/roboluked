@@ -105,15 +105,16 @@ func main() {
 		limiter := llm.NewDailyLimiter(cfg.LLM.DailyCallLimit, loc, time.Now)
 		profiles := make(map[string]llm.ModelTarget, len(cfg.LLM.Models))
 		for name, mc := range cfg.LLM.Models {
-			client, err := llm.NewClient(mc.Provider, secrets.LLMAPIKey, mc.Model)
+			client, err := llm.NewClient(mc.Provider, secrets.LLMAPIKey, mc.Model, llm.WithServiceTier(mc.ServiceTier))
 			if err != nil {
 				log.Fatalf("init llm profile %q: %v", name, err)
 			}
 			profiles[name] = llm.ModelTarget{
-				Profile:  name,
-				Provider: mc.Provider,
-				Model:    mc.Model,
-				Client:   limiter.Wrap(client),
+				Profile:     name,
+				Provider:    mc.Provider,
+				Model:       mc.Model,
+				ServiceTier: mc.ServiceTier,
+				Client:      limiter.Wrap(client),
 			}
 		}
 		routes := map[string]string{

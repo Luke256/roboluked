@@ -171,6 +171,7 @@ func TestLoadConfigValidationErrors(t *testing.T) {
 		{name: "unknown escalate profile", yaml: "llm:\n  models:\n    fast:\n      provider: \"gemini\"\n      model: \"gemini-3.5-flash-lite\"\n  routes:\n    escalate: \"missing\"\n"},
 		{name: "unknown search profile", yaml: "llm:\n  models:\n    fast:\n      provider: \"gemini\"\n      model: \"gemini-3.5-flash-lite\"\n  routes:\n    search: \"missing\"\n"},
 		{name: "empty model name", yaml: "llm:\n  models:\n    fast:\n      provider: \"gemini\"\n      model: \"\"\n"},
+		{name: "invalid service_tier", yaml: "llm:\n  models:\n    fast:\n      provider: \"gemini\"\n      model: \"gemini-3.5-flash-lite\"\n      service_tier: \"batch\"\n"},
 		{name: "non-positive chat max steps", yaml: "llm:\n  agent_max_steps_chat: 0\n"},
 	}
 	for _, tc := range cases {

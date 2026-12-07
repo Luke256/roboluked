@@ -22,6 +22,10 @@ llm:
     strong:
       provider: "gemini"
       model: "gemini-4-hydrogen"
+    # strong_flex:                # 巡回など応答速度を問わない自律ジョブ向け（Flex Tier で半額）
+    #   provider: "gemini"
+    #   model: "gemini-4-hydrogen"
+    #   service_tier: "flex"      # "standard" (既定) | "flex" | "priority"
   routes:                       # 用途別の割り当て（省略した用途はすべて "fast"、escalate は省略時無効）
     chat: "fast"
     ambient_chat: "fast"

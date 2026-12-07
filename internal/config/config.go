@@ -81,8 +81,9 @@ type PathsConfig struct {
 const DefaultLLMModelProfile = "fast"
 
 type LLMModelConfig struct {
-	Provider string `yaml:"provider"`
-	Model    string `yaml:"model"`
+	Provider    string `yaml:"provider"`
+	Model       string `yaml:"model"`
+	ServiceTier string `yaml:"service_tier,omitempty"`
 }
 
 type LLMRoutesConfig struct {
@@ -462,6 +463,11 @@ func (c *Config) Validate() error {
 		}
 		if strings.TrimSpace(mc.Model) == "" {
 			return fmt.Errorf("llm.models.%s.model must not be empty", name)
+		}
+		switch strings.ToLower(strings.TrimSpace(mc.ServiceTier)) {
+		case "", "standard", "flex", "priority":
+		default:
+			return fmt.Errorf("llm.models.%s.service_tier must be one of standard, flex, priority (got %q)", name, mc.ServiceTier)
 		}
 	}
 	for _, route := range []string{"chat", "ambient_chat", "auto_job", "llm_wrap", "search"} {

@@ -18,6 +18,8 @@ import (
 const (
 	DefaultGeminiBaseURL  = "https://generativelanguage.googleapis.com"
 	DefaultGeminiModel    = "gemini-2.5-flash"
+	defaultGeminiTimeout  = 60 * time.Second
+	flexGeminiTimeout     = 5 * time.Minute
 	maxGeminiRespBytes    = 4 << 20 // 4 MiB
 	defaultMaxRetries     = 3
 	defaultRetryBaseDelay = 1 * time.Second
@@ -26,12 +28,14 @@ const (
 
 // GeminiClient is a lightweight HTTP client for the Gemini generateContent REST API.
 type GeminiClient struct {
-	apiKey         string
-	model          string
-	baseURL        string
-	httpClient     *http.Client
-	maxRetries     int
-	retryBaseDelay time.Duration
+	apiKey           string
+	model            string
+	baseURL          string
+	serviceTier      string
+	httpClient       *http.Client
+	customHTTPClient bool
+	maxRetries       int
+	retryBaseDelay   time.Duration
 }
 
 // GeminiOption customizes GeminiClient construction.
@@ -51,6 +55,23 @@ func WithHTTPClient(hc *http.Client) GeminiOption {
 	return func(c *GeminiClient) {
 		if hc != nil {
 			c.httpClient = hc
+			c.customHTTPClient = true
+		}
+	}
+}
+
+// WithServiceTier configures the Gemini API serviceTier ("flex", "priority", or "standard"/empty).
+// When "flex" is selected and no custom HTTP client was provided, the default timeout is extended
+// to accommodate variable Flex inference latency.
+func WithServiceTier(tier string) GeminiOption {
+	return func(c *GeminiClient) {
+		switch strings.ToLower(strings.TrimSpace(tier)) {
+		case "flex":
+			c.serviceTier = "FLEX"
+		case "priority":
+			c.serviceTier = "PRIORITY"
+		default:
+			c.serviceTier = ""
 		}
 	}
 }
@@ -83,13 +104,16 @@ func NewGeminiClient(apiKey, model string, opts ...GeminiOption) (*GeminiClient,
 		model:   model,
 		baseURL: DefaultGeminiBaseURL,
 		httpClient: &http.Client{
-			Timeout: 60 * time.Second,
+			Timeout: defaultGeminiTimeout,
 		},
 		maxRetries:     defaultMaxRetries,
 		retryBaseDelay: defaultRetryBaseDelay,
 	}
 	for _, opt := range opts {
 		opt(c)
+	}
+	if c.serviceTier == "FLEX" && !c.customHTTPClient {
+		c.httpClient.Timeout = flexGeminiTimeout
 	}
 	return c, nil
 }
@@ -98,6 +122,7 @@ type geminiRequest struct {
 	SystemInstruction *geminiContent  `json:"systemInstruction,omitempty"`
 	Contents          []geminiContent `json:"contents"`
 	Tools             []geminiTool    `json:"tools,omitempty"`
+	ServiceTier       string          `json:"serviceTier,omitempty"`
 }
 
 type geminiContent struct {
@@ -163,7 +188,8 @@ type geminiResponse struct {
 // preserving raw model parts (including thoughtSignature) for multi-turn tool calling.
 func (c *GeminiClient) Generate(ctx context.Context, req GenerateRequest) (GenerateResponse, error) {
 	payload := geminiRequest{
-		Contents: make([]geminiContent, 0, len(req.Messages)),
+		Contents:    make([]geminiContent, 0, len(req.Messages)),
+		ServiceTier: c.serviceTier,
 	}
 	if strings.TrimSpace(req.SystemPrompt) != "" {
 		rawPart, err := marshalPart(geminiPart{Text: req.SystemPrompt})

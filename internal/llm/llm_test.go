@@ -528,3 +528,76 @@ func TestRouterSearchFallback(t *testing.T) {
 		t.Errorf("expected error for empty profile")
 	}
 }
+
+func TestGeminiClientServiceTier(t *testing.T) {
+	var bodies []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		bodies = append(bodies, string(b))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]}}]}`))
+	}))
+	defer srv.Close()
+
+	// Flex tier: sends serviceTier="FLEX" and extends default timeout.
+	flexClient, err := NewGeminiClient("test-key", "gemini-4-hydrogen", WithBaseURL(srv.URL), WithServiceTier("flex"))
+	if err != nil {
+		t.Fatalf("NewGeminiClient flex: %v", err)
+	}
+	if flexClient.httpClient.Timeout != flexGeminiTimeout {
+		t.Fatalf("flex default timeout = %s, want %s", flexClient.httpClient.Timeout, flexGeminiTimeout)
+	}
+	if _, err := flexClient.Generate(context.Background(), GenerateRequest{
+		Messages: []Message{{Role: RoleUser, Text: "ping"}},
+	}); err != nil {
+		t.Fatalf("flex Generate: %v", err)
+	}
+
+	// Standard/empty tier: omits serviceTier and keeps default timeout.
+	stdClient, err := NewGeminiClient("test-key", "gemini-4-hydrogen", WithBaseURL(srv.URL), WithServiceTier("standard"))
+	if err != nil {
+		t.Fatalf("NewGeminiClient standard: %v", err)
+	}
+	if stdClient.httpClient.Timeout != defaultGeminiTimeout {
+		t.Fatalf("standard default timeout = %s, want %s", stdClient.httpClient.Timeout, defaultGeminiTimeout)
+	}
+	if _, err := stdClient.Generate(context.Background(), GenerateRequest{
+		Messages: []Message{{Role: RoleUser, Text: "ping"}},
+	}); err != nil {
+		t.Fatalf("standard Generate: %v", err)
+	}
+
+	if len(bodies) != 2 {
+		t.Fatalf("captured %d request bodies, want 2", len(bodies))
+	}
+	if !strings.Contains(bodies[0], `"serviceTier":"FLEX"`) {
+		t.Errorf("flex request body missing serviceTier=FLEX: %s", bodies[0])
+	}
+	if strings.Contains(bodies[1], "serviceTier") {
+		t.Errorf("standard request body must omit serviceTier: %s", bodies[1])
+	}
+}
+
+func TestRouterSkipsEscalationForSameModelDifferentTier(t *testing.T) {
+	router, err := NewRouter(
+		map[string]ModelTarget{
+			"fast":        {Provider: "gemini", Model: "gemini-3.5-flash-lite", Client: &stubClient{}},
+			"strong":      {Provider: "gemini", Model: "gemini-4-hydrogen", Client: &stubClient{}},
+			"strong_flex": {Provider: "gemini", Model: "gemini-4-hydrogen", ServiceTier: "flex", Client: &stubClient{}},
+		},
+		map[string]string{"chat": "fast", "auto_job": "strong_flex"},
+		"strong",
+	)
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	if _, ok := router.EscalateTarget("fast"); !ok {
+		t.Fatalf("EscalateTarget(fast) = false, want true")
+	}
+	if _, ok := router.EscalateTarget("strong_flex"); ok {
+		t.Fatalf("EscalateTarget(strong_flex) = true, want false (same underlying model as escalate target)")
+	}
+	if s := router.Summary(); !strings.Contains(s, "strong_flex=gemini/gemini-4-hydrogen[flex]") {
+		t.Errorf("Summary() = %q, want strong_flex tier annotation", s)
+	}
+}

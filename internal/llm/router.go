@@ -9,10 +9,11 @@ import (
 
 // ModelTarget pairs a configured profile name and model identifier with its Client.
 type ModelTarget struct {
-	Profile  string
-	Provider string
-	Model    string
-	Client   Client
+	Profile     string
+	Provider    string
+	Model       string
+	ServiceTier string
+	Client      Client
 }
 
 // Router resolves named model profiles for each Agent execution mode and optional dynamic escalation.
@@ -104,13 +105,23 @@ func (r *Router) ForProfile(profile string) (ModelTarget, error) {
 }
 
 // EscalateTarget returns the target profile for dynamic handoff when configured
-// and distinct from currentProfile.
+// and distinct in capability from currentProfile (same provider/model profiles such as
+// strong_flex vs strong do not escalate to each other).
 func (r *Router) EscalateTarget(currentProfile string) (ModelTarget, bool) {
 	if r == nil || r.escalate == "" || r.escalate == currentProfile {
 		return ModelTarget{}, false
 	}
 	target, ok := r.profiles[r.escalate]
-	return target, ok
+	if !ok {
+		return ModelTarget{}, false
+	}
+	if cur, exists := r.profiles[currentProfile]; exists &&
+		cur.Model != "" &&
+		strings.EqualFold(cur.Provider, target.Provider) &&
+		strings.EqualFold(cur.Model, target.Model) {
+		return ModelTarget{}, false
+	}
+	return target, true
 }
 
 // Summary formats a concise human-readable description of profiles and routes for startup logs.
@@ -127,10 +138,14 @@ func (r *Router) Summary() string {
 	profileParts := make([]string, 0, len(profileNames))
 	for _, name := range profileNames {
 		t := r.profiles[name]
+		tierSuffix := ""
+		if tier := strings.ToLower(strings.TrimSpace(t.ServiceTier)); tier != "" && tier != "standard" {
+			tierSuffix = "[" + tier + "]"
+		}
 		if t.Provider != "" {
-			profileParts = append(profileParts, fmt.Sprintf("%s=%s/%s", name, t.Provider, t.Model))
+			profileParts = append(profileParts, fmt.Sprintf("%s=%s/%s%s", name, t.Provider, t.Model, tierSuffix))
 		} else {
-			profileParts = append(profileParts, fmt.Sprintf("%s=%s", name, t.Model))
+			profileParts = append(profileParts, fmt.Sprintf("%s=%s%s", name, t.Model, tierSuffix))
 		}
 	}
 
