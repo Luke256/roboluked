@@ -188,6 +188,8 @@ type BotConfig struct {
 	HistoryLimit              int      `yaml:"history_limit"`
 	CrossFrontendHistoryLimit int      `yaml:"cross_frontend_history_limit"`
 	HistoryMaxAgeHours        int      `yaml:"history_max_age_hours"`
+	ChatSessionTTLMinutes     int      `yaml:"chat_session_ttl_minutes"`
+	ChatSessionMaxTurns       int      `yaml:"chat_session_max_turns"`
 }
 
 type DispatcherConfig struct {
@@ -312,6 +314,8 @@ func Default() *Config {
 			HistoryLimit:              30,
 			CrossFrontendHistoryLimit: 10,
 			HistoryMaxAgeHours:        24,
+			ChatSessionTTLMinutes:     5,
+			ChatSessionMaxTurns:       10,
 		},
 		Channels: map[string]ChannelConfig{},
 		Dispatcher: DispatcherConfig{
@@ -498,6 +502,12 @@ func (c *Config) Validate() error {
 	}
 	if c.Bot.HistoryMaxAgeHours <= 0 {
 		return errors.New("bot.history_max_age_hours must be positive")
+	}
+	if c.Bot.ChatSessionTTLMinutes < 0 {
+		return errors.New("bot.chat_session_ttl_minutes must be non-negative")
+	}
+	if c.Bot.ChatSessionMaxTurns <= 0 {
+		return errors.New("bot.chat_session_max_turns must be positive")
 	}
 	for name, ch := range c.Channels {
 		if strings.TrimSpace(name) == "" {

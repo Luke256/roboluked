@@ -2261,3 +2261,79 @@ func TestAgentChatSessionEscalationRestoresFullHistory(t *testing.T) {
 		t.Errorf("turn 3 after escalation must reset to fresh 1-message session, got %d", len(fastReqs[2].Messages))
 	}
 }
+
+func TestAgentChatSessionHonorsConfigTTLMaxTurnsAndDisable(t *testing.T) {
+	jst, _ := time.LoadLocation("Asia/Tokyo")
+	t0 := time.Date(2026, 12, 7, 21, 0, 0, 0, jst)
+
+	// Subtest 1: custom TTL (15m) and max turns (2).
+	cfg := setupTestEnv(t)
+	cfg.Bot.ChatSessionTTLMinutes = 15
+	cfg.Bot.ChatSessionMaxTurns = 2
+	clock := newFakeClock(t0)
+	eng, _ := newTestEngine(t, cfg, WithClock(clock.Now))
+	mock := &scriptedLLM{
+		responses: []llm.GenerateResponse{
+			{Text: "返答1"},
+			{Text: "返答2"},
+			{Text: "返答3"},
+		},
+	}
+	ag, err := NewAgent(eng, mock)
+	if err != nil {
+		t.Fatalf("NewAgent: %v", err)
+	}
+	eng.SetAgent(ag)
+	ctx := context.Background()
+
+	// Turn 1 -> fresh (1 msg)
+	if _, err := eng.HandleIncomingMessage(ctx, IncomingMessage{Source: "traq", Channel: "ch", Content: "1", Addressed: true}); err != nil {
+		t.Fatalf("turn 1: %v", err)
+	}
+	// Turn 2 after 10 minutes (within custom 15m TTL, beyond default 5m) -> continues (3 msgs)
+	clock.Set(t0.Add(10 * time.Minute))
+	if _, err := eng.HandleIncomingMessage(ctx, IncomingMessage{Source: "traq", Channel: "ch", Content: "2", Addressed: true}); err != nil {
+		t.Fatalf("turn 2: %v", err)
+	}
+	// Turn 3 after 1 minute -> exceeds custom max_turns=2 -> resets to fresh (1 msg)
+	clock.Set(t0.Add(11 * time.Minute))
+	if _, err := eng.HandleIncomingMessage(ctx, IncomingMessage{Source: "traq", Channel: "ch", Content: "3", Addressed: true}); err != nil {
+		t.Fatalf("turn 3: %v", err)
+	}
+
+	reqs := mock.Requests()
+	if len(reqs) != 3 {
+		t.Fatalf("requests = %d, want 3", len(reqs))
+	}
+	if len(reqs[0].Messages) != 1 || len(reqs[1].Messages) != 3 || len(reqs[2].Messages) != 1 {
+		t.Fatalf("message counts = [%d, %d, %d], want [1, 3, 1]", len(reqs[0].Messages), len(reqs[1].Messages), len(reqs[2].Messages))
+	}
+
+	// Subtest 2: TTL=0 disables continuation completely.
+	cfg2 := setupTestEnv(t)
+	cfg2.Bot.ChatSessionTTLMinutes = 0
+	clock2 := newFakeClock(t0)
+	eng2, _ := newTestEngine(t, cfg2, WithClock(clock2.Now))
+	mock2 := &scriptedLLM{
+		responses: []llm.GenerateResponse{
+			{Text: "無効1"},
+			{Text: "無効2"},
+		},
+	}
+	ag2, err := NewAgent(eng2, mock2)
+	if err != nil {
+		t.Fatalf("NewAgent(disabled): %v", err)
+	}
+	eng2.SetAgent(ag2)
+	if _, err := eng2.HandleIncomingMessage(ctx, IncomingMessage{Source: "traq", Channel: "ch", Content: "a", Addressed: true}); err != nil {
+		t.Fatalf("disabled turn 1: %v", err)
+	}
+	clock2.Set(t0.Add(10 * time.Second))
+	if _, err := eng2.HandleIncomingMessage(ctx, IncomingMessage{Source: "traq", Channel: "ch", Content: "b", Addressed: true}); err != nil {
+		t.Fatalf("disabled turn 2: %v", err)
+	}
+	reqs2 := mock2.Requests()
+	if len(reqs2) != 2 || len(reqs2[0].Messages) != 1 || len(reqs2[1].Messages) != 1 {
+		t.Fatalf("disabled session should always send 1 msg, got counts [%d, %d]", len(reqs2[0].Messages), len(reqs2[1].Messages))
+	}
+}

@@ -402,3 +402,49 @@ func TestDashboardConfigValidation(t *testing.T) {
 		t.Fatalf("expected valid config, got: %v", err)
 	}
 }
+
+func TestBotChatSessionConfigDefaultsOverridesAndValidation(t *testing.T) {
+	def := Default()
+	if def.Bot.ChatSessionTTLMinutes != 5 || def.Bot.ChatSessionMaxTurns != 10 {
+		t.Fatalf("unexpected default chat session config: ttl=%d maxTurns=%d", def.Bot.ChatSessionTTLMinutes, def.Bot.ChatSessionMaxTurns)
+	}
+
+	dir := t.TempDir()
+	// Omitting fields keeps defaults.
+	omittedPath := filepath.Join(dir, "omitted.yaml")
+	if err := os.WriteFile(omittedPath, []byte("bot:\n  history_limit: 15\n"), 0o600); err != nil {
+		t.Fatalf("write omitted.yaml: %v", err)
+	}
+	cfg, err := Load(omittedPath)
+	if err != nil {
+		t.Fatalf("Load(omitted): %v", err)
+	}
+	if cfg.Bot.ChatSessionTTLMinutes != 5 || cfg.Bot.ChatSessionMaxTurns != 10 {
+		t.Fatalf("omitted fields should keep defaults (5, 10), got (%d, %d)", cfg.Bot.ChatSessionTTLMinutes, cfg.Bot.ChatSessionMaxTurns)
+	}
+
+	// Explicit override including 0 to disable.
+	overridePath := filepath.Join(dir, "override.yaml")
+	if err := os.WriteFile(overridePath, []byte("bot:\n  chat_session_ttl_minutes: 0\n  chat_session_max_turns: 4\n"), 0o600); err != nil {
+		t.Fatalf("write override.yaml: %v", err)
+	}
+	cfg, err = Load(overridePath)
+	if err != nil {
+		t.Fatalf("Load(override): %v", err)
+	}
+	if cfg.Bot.ChatSessionTTLMinutes != 0 || cfg.Bot.ChatSessionMaxTurns != 4 {
+		t.Fatalf("override fields got (%d, %d), want (0, 4)", cfg.Bot.ChatSessionTTLMinutes, cfg.Bot.ChatSessionMaxTurns)
+	}
+
+	// Validation errors.
+	bad := Default()
+	bad.Bot.ChatSessionTTLMinutes = -1
+	if err := bad.Validate(); err == nil {
+		t.Errorf("expected error for negative chat_session_ttl_minutes")
+	}
+	bad = Default()
+	bad.Bot.ChatSessionMaxTurns = 0
+	if err := bad.Validate(); err == nil {
+		t.Errorf("expected error for non-positive chat_session_max_turns")
+	}
+}

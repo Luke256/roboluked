@@ -28,8 +28,8 @@ const (
 
 	defaultChatMaxSteps = 20
 
-	chatSessionTTL      = 5 * time.Minute
-	chatSessionMaxTurns = 10
+	defaultChatSessionTTL      = 5 * time.Minute
+	defaultChatSessionMaxTurns = 10
 )
 
 type chatCacheSession struct {
@@ -1529,12 +1529,31 @@ func writeChannelContextSection(b *strings.Builder, heading string, channelConte
 	}
 }
 
+func (a *Agent) chatSessionTTL() time.Duration {
+	if a.cfg == nil {
+		return defaultChatSessionTTL
+	}
+	if a.cfg.Bot.ChatSessionTTLMinutes <= 0 {
+		return 0
+	}
+	return time.Duration(a.cfg.Bot.ChatSessionTTLMinutes) * time.Minute
+}
+
+func (a *Agent) chatSessionMaxTurns() int {
+	if a.cfg == nil {
+		return defaultChatSessionMaxTurns
+	}
+	return a.cfg.Bot.ChatSessionMaxTurns
+}
+
 func (a *Agent) chatSessionKey(ctx context.Context, mode string) string {
 	origin := TurnOriginFromContext(ctx)
 	return fmt.Sprintf("%s\x00%s\x00%s", origin.Source, origin.Channel, mode)
 }
 
 func (a *Agent) takeChatSession(key, sysPrompt, model string, now time.Time) *chatCacheSession {
+	ttl := a.chatSessionTTL()
+	maxTurns := a.chatSessionMaxTurns()
 	a.chatSessionsMu.Lock()
 	defer a.chatSessionsMu.Unlock()
 	if a.chatSessions == nil {
@@ -1545,8 +1564,11 @@ func (a *Agent) takeChatSession(key, sysPrompt, model string, now time.Time) *ch
 		return nil
 	}
 	delete(a.chatSessions, key)
+	if ttl <= 0 || maxTurns <= 1 {
+		return nil
+	}
 	age := now.Sub(sess.lastUsedAt)
-	if age < 0 || age > chatSessionTTL || sess.turnCount >= chatSessionMaxTurns {
+	if age < 0 || age > ttl || sess.turnCount >= maxTurns {
 		return nil
 	}
 	if sess.sysPrompt != sysPrompt || sess.model != model || len(sess.messages) == 0 {
@@ -1559,6 +1581,11 @@ func (a *Agent) saveChatSession(key string, sess *chatCacheSession) {
 	if sess == nil {
 		return
 	}
+	ttl := a.chatSessionTTL()
+	maxTurns := a.chatSessionMaxTurns()
+	if ttl <= 0 || maxTurns <= 1 {
+		return
+	}
 	a.chatSessionsMu.Lock()
 	defer a.chatSessionsMu.Unlock()
 	if a.chatSessions == nil {
@@ -1566,7 +1593,7 @@ func (a *Agent) saveChatSession(key string, sess *chatCacheSession) {
 	}
 	now := sess.lastUsedAt
 	for k, existing := range a.chatSessions {
-		if now.Sub(existing.lastUsedAt) > chatSessionTTL {
+		if now.Sub(existing.lastUsedAt) > ttl {
 			delete(a.chatSessions, k)
 		}
 	}
