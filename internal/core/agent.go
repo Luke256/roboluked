@@ -477,7 +477,7 @@ func responseActionToolsForMode(mode string) []llm.ToolDef {
 func escalateToolDef() llm.ToolDef {
 	return llm.ToolDef{
 		Name:        ToolNameEscalateModel,
-		Description: "Hand off the current turn to the stronger model when the request requires complex reasoning, job/custom tool creation or code editing, or deep analysis. Can only be called once per turn.",
+		Description: "Hand off the current turn to the stronger model for job/custom tool creation or script editing, complex code/design consultation, or deep specialized analysis. Do not escalate for routine web_search lookups or simple fact-checking. Can only be called once per turn.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -1098,11 +1098,11 @@ func (a *Agent) formatSystemPrompt(mode string, snap promptSnapshot, hasEscalati
 		}
 		if hasEscalation {
 			b.WriteString("\n## 上位モデルへの引き継ぎ (escalate_model)\n")
-			b.WriteString("- 普段の雑談・相槌・リアクション/沈黙判断・簡単な質問・`web_search` による検索・`search_messages` による過去メッセージ確認・`create_reminder`・記憶の保存/削除・既存ジョブや既存ツールの単純な確認/実行は、そのまま自分で完結させてください。\n")
-			b.WriteString("- 以下のいずれかに該当する場合は、自分で無理に完結させず `escalate_model` ツールを呼んで上位モデルへ引き継いでください:\n")
-			b.WriteString("  - ジョブやカスタムツールの新規作成・スクリプト修正（`save_draft` / `save_tool_draft` が必要な作業）\n")
-			b.WriteString("  - 複雑な設計相談・深い調査・多段階の推論や比較検討が必要な依頼\n")
-			b.WriteString("  - 添付ファイルや Web ページの内容を確認した結果、高度な分析やコード生成が必要と判断した場合\n")
+			b.WriteString("- 普段の雑談・相槌・リアクション/沈黙判断・質問回答・一般的な調べもの（複数回の `web_search` や `fetch_url` による事実確認・要点まとめを含む）・`search_messages` による過去メッセージ確認・`create_reminder`・記憶の保存/削除・既存ジョブや既存ツールの単純な確認/実行/下書き破棄は、昇格せずそのまま自分で完結させてください。\n")
+			b.WriteString("- 以下のいずれかに該当する場合のみ、`escalate_model` ツールを呼んで上位モデルへ引き継いでください:\n")
+			b.WriteString("  - ジョブやカスタムツールの新規作成・スクリプト修正（ドラフト作成・テスト・承認依頼が必要な作業）\n")
+			b.WriteString("  - 複雑なコード生成・デバッグ・設計や構成の深い相談\n")
+			b.WriteString("  - 添付ファイルや Web ページの内容を確認した結果、高度な分析・専門的な比較推論・コード生成が必要と判断した場合\n")
 			if mode != "auto_job" {
 				b.WriteString("- 引き継ぎは1ターン1回限りです。最初のステップで上位モデル向きだと分かったら、下準備ツールを挟まず直ちに `escalate_model` を呼んでください（ユーザーへこれから何をするか伝える `notify_progress` は同時に呼んで構いません）。\n")
 			} else {
