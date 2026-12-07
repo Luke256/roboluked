@@ -55,7 +55,7 @@ func main() {
 	}
 	defer func() { _ = coreDB.Close() }()
 
-	engine, err := core.NewEngine(cfg, coreDB)
+	engine, err := core.NewEngine(cfg, coreDB, core.WithCoreSecrets(secrets))
 	if err != nil {
 		log.Fatalf("init engine: %v", err)
 	}

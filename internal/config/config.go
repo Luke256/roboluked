@@ -245,11 +245,12 @@ type DashboardConfig struct {
 }
 
 type RunnerConfig struct {
-	DefaultTimeoutSeconds int `yaml:"default_timeout_seconds"`
-	MaxOutputBytes        int `yaml:"max_output_bytes"`
-	MinNextRunSeconds     int `yaml:"min_next_run_seconds"`
-	FallbackRetryMinutes  int `yaml:"fallback_retry_minutes"`
-	MaxEventDepth         int `yaml:"max_event_depth"`
+	DefaultTimeoutSeconds int    `yaml:"default_timeout_seconds"`
+	MaxOutputBytes        int    `yaml:"max_output_bytes"`
+	MinNextRunSeconds     int    `yaml:"min_next_run_seconds"`
+	FallbackRetryMinutes  int    `yaml:"fallback_retry_minutes"`
+	MaxEventDepth         int    `yaml:"max_event_depth"`
+	SandboxUser           string `yaml:"sandbox_user"`
 }
 
 type AttachmentsConfig struct {
@@ -356,6 +357,7 @@ func Default() *Config {
 			MinNextRunSeconds:     60,
 			FallbackRetryMinutes:  60,
 			MaxEventDepth:         3,
+			SandboxUser:           "runner",
 		},
 		Attachments: AttachmentsConfig{
 			MaxFileSizeBytes: 25 << 20, // 25MB

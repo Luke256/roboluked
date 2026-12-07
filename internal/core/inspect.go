@@ -5,7 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strings"
 )
 
 // RunningJobIDs returns the sorted list of job IDs currently executing.
@@ -38,30 +37,20 @@ func (e *Engine) IsJobRunning(jobID string) bool {
 	return e.running[jobID]
 }
 
-// RedactString masks any secret values loaded from job_secrets.env with "[REDACTED]".
+// RedactString masks any secret values (from job_secrets.env and Core secrets) with "[REDACTED]".
 func (e *Engine) RedactString(s string) string {
-	if e == nil || e.cfg == nil || s == "" {
+	if e == nil || s == "" {
 		return s
 	}
-	secretVals := loadSecretValuesForRedaction(e.cfg.Paths.JobSecretsFile)
-	if len(secretVals) == 0 {
-		return s
-	}
-	out := s
-	for _, sec := range secretVals {
-		if strings.Contains(out, sec) {
-			out = strings.ReplaceAll(out, sec, redactedPlaceholder)
-		}
-	}
-	return out
+	return redactStringWithSecrets(s, e.redactionSecrets())
 }
 
-// RedactAny masks secret values from job_secrets.env inside a JSON-compatible value tree.
+// RedactAny masks secret values (from job_secrets.env and Core secrets) inside a JSON-compatible value tree.
 func (e *Engine) RedactAny(v any) any {
-	if e == nil || e.cfg == nil || v == nil {
+	if e == nil || v == nil {
 		return v
 	}
-	secretVals := loadSecretValuesForRedaction(e.cfg.Paths.JobSecretsFile)
+	secretVals := e.redactionSecrets()
 	if len(secretVals) == 0 {
 		return v
 	}

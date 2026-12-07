@@ -423,7 +423,7 @@ func extractDraftHashes(payloadJSON string) (draftHashes, error) {
 	return *wrapper.DraftHashes, nil
 }
 
-func readRedactedScriptPreview(cfg *config.Config, path string, maxRunes int) (string, bool) {
+func readRedactedScriptPreview(cfg *config.Config, extraSecrets []string, path string, maxRunes int) (string, bool) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return "", false
@@ -432,14 +432,11 @@ func readRedactedScriptPreview(cfg *config.Config, path string, maxRunes int) (s
 	if text == "" {
 		return "", false
 	}
+	var jobSecretsPath string
 	if cfg != nil {
-		secretVals := loadSecretValuesForRedaction(cfg.Paths.JobSecretsFile)
-		for _, sec := range secretVals {
-			if strings.Contains(text, sec) {
-				text = strings.ReplaceAll(text, sec, redactedPlaceholder)
-			}
-		}
+		jobSecretsPath = cfg.Paths.JobSecretsFile
 	}
+	text = redactStringWithSecrets(text, collectSecretValuesForRedaction(jobSecretsPath, extraSecrets))
 	runes := []rune(text)
 	if maxRunes > 0 && len(runes) > maxRunes {
 		return string(runes[:maxRunes]), true

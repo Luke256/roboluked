@@ -28,11 +28,20 @@ var (
 // JobManager manages job metadata files (meta.json), drafts (*.draft.*),
 // backups (*.prev), failure counters, and atomic approval promotion.
 type JobManager struct {
-	cfg *config.Config
-	db  *db.DB
-	loc *time.Location
-	now func() time.Time
-	mu  sync.Mutex
+	cfg                  *config.Config
+	db                   *db.DB
+	loc                  *time.Location
+	now                  func() time.Time
+	extraRedactionSecret []string
+	mu                   sync.Mutex
+}
+
+// SetExtraRedactionSecrets configures additional secret values (such as Core tokens)
+// to redact in approval script previews alongside job_secrets.env.
+func (jm *JobManager) SetExtraRedactionSecrets(vals []string) {
+	jm.mu.Lock()
+	jm.extraRedactionSecret = append([]string(nil), vals...)
+	jm.mu.Unlock()
 }
 
 // NewJobManager constructs a JobManager rooted at cfg.Paths.JobsDir.
@@ -1071,7 +1080,7 @@ func (jm *JobManager) buildDraftChangeSummary(ctx context.Context, dir string, h
 	}
 
 	if previewSourcePath != "" {
-		if preview, truncated := readRedactedScriptPreview(jm.cfg, previewSourcePath, 1500); preview != "" {
+		if preview, truncated := readRedactedScriptPreview(jm.cfg, jm.extraRedactionSecret, previewSourcePath, 1500); preview != "" {
 			summary.ScriptPreview = preview
 			summary.ScriptTruncated = truncated
 		}

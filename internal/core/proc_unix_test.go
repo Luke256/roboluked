@@ -33,7 +33,7 @@ func TestRunProcessKillsProcessGroup(t *testing.T) {
 
 			cmd := exec.CommandContext(ctx, "sh", "-c", "sleep 30 & printf 'started\\n'; "+test.command)
 			cmd.Stdout = writer
-			err = runProcess(cmd)
+			err = runProcess(cmd, sandboxCreds{})
 			if cmd.Process != nil {
 				t.Cleanup(func() { _ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) })
 			}

@@ -225,6 +225,7 @@ runner:
   min_next_run_seconds: 60          # next_run の最短間隔下限
   fallback_retry_minutes: 60        # 自己スケジュール型ジョブ異常終了時の再予約間隔
   max_event_depth: 3                # emit_events の連鎖ループ防止
+  sandbox_user: "runner"            # Linux root 実行時にスクリプト子プロセスを降格する非特権ユーザー（空文字で無効）
 
 attachments:
   dir: ""                           # 省略時は <data_dir>/attachments
@@ -346,7 +347,8 @@ Agent が対話・自律処理中に直接呼び出せる再利用可能な Pyth
   * Windows のみ追加: `USERPROFILE`, `TEMP`, `TMP`, `SYSTEMROOT`
   * Core 自動注入: ジョブは `JOB_ID`（および `use_db: true` 時のみ `JOB_DB_PATH`）、カスタムツールは `TOOL_ID`
   * 許可シークレット: `meta.json` の `env_keys` に列挙されたキーのみ `job_secrets.env` から抽出して注入（予約済みシステム変数名は拒否）
-* **作業ディレクトリ:** 本番は `<jobs|tools>/<id>/`、`dry_run` は実行ごとの一時ディレクトリ。
+* **OS ユーザー隔離（Linux / Docker 本番）:** Core が `root` で起動し `runner.sandbox_user`（既定 `"runner"`、コンテナ内 UID/GID `10001`）が存在する場合、`uv run` 子プロセスのみ `SysProcAttr.Credential` で非特権 UID/GID へ降格する。起動時に `data/` 配下の `other` 権限（`o-rwx`）のみを落とし（オーナー／グループは維持してホスト・Arcane 参照を妨げない）、子プロセスから `/proc/1/environ`・`core.db`・`job_secrets.env`・`attachments/`・他ジョブのスクリプト改ざんを OS 権限で遮断する。本番 `use_db: true` のジョブディレクトリのみ sticky bit 付きグループ書き込み（`01775`）で `data.db` 作成・更新を許可しつつ `script.py` / `meta.json` の置換を防ぐ。
+* **作業ディレクトリ:** 本番かつ `use_db: true` のジョブは `<jobs>/<id>/`、それ以外（`dry_run`・`use_db: false`・カスタムツール）は実行ごとの一時ディレクトリ。
 * **ドライラン時の保護:**
   * `use_db: true` の場合、本番 `data.db` を SQLite Backup API で一時ディレクトリへスナップショット複製し、そのパスを `JOB_DB_PATH` として渡す（終了後に破棄）。
   * `attachment_ids` があっても `dry_run` では実ファイルをステージせず、`available: false`・`path: ""` のメタ情報のみ渡す。本番実行時のみ `runTmpDir/attachments/<id>/<filename>` へ使い捨てコピー（`0o600`、SQLite WAL 添付にも対応しつつ `data/attachments/` 本体から隔離）を配置する。
@@ -629,6 +631,7 @@ CREATE INDEX IF NOT EXISTS idx_message_time_channel_sent
 
 ---
 
-## 12. 既知の設計課題・今後の改善候補
+## 12. 既知の制約・運用上の前提
 
-* **スクリプト実行のセキュリティ強化:** 現状の `runPythonSandbox` は環境変数ホワイトリスト隔離にとどまり、OS ユーザー／ファイルシステム隔離が未実装。また `dry_run` 時にも `env_keys` のシークレットが渡される点・コンテナが `root` 実行である点の改善が望ましい。
+* **スクリプト実行の柔軟性とトレードオフ:** ジョブ・カスタムツールの柔軟性（外部 API 連携・`dry_run` での実疎通確認・PEP 723 ライブラリ利用）を優先し、スクリプト側のネットワーク制限および `dry_run` 時の `env_keys` 遮断は行わない。Core シークレット・`data/`・本番スクリプト改ざんからの保護は Linux 実行時の非特権 UID 降格およびリダクション（`job_secrets.env` + Core シークレット）で担保する。
+* **管理用ダッシュボード:** 個人用 Tailscale / LAN 限定利用を前提とし、認証機構は持たない（CSRF 保護のみ）。

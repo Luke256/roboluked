@@ -122,6 +122,7 @@ runner:
   min_next_run_seconds: 60      # next_run の最短間隔下限（秒）
   fallback_retry_minutes: 60    # 自己スケジュール型ジョブ異常終了時の再予約間隔（分）
   max_event_depth: 3            # emit_events の連鎖ループ防止
+  sandbox_user: "runner"        # Linux root 実行時（Docker 本番）にスクリプト子プロセスを降格する非特権ユーザー（空文字で無効）
 
 attachments:
   max_file_size_bytes: 26214400 # 1ファイル上限 (25MB)

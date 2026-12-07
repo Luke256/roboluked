@@ -396,10 +396,15 @@ func runPythonSandbox(ctx context.Context, cfg *config.Config, spec sandboxSpec)
 	stdoutBuf := newLimitedBuffer(maxOutputBytes)
 	stderrBuf := newLimitedBuffer(maxOutputBytes)
 
+	creds := resolveSandboxCreds(cfg)
+	if err := prepareSandboxExecution(creds, runTmpDir, uvCacheDir, spec.workDir, spec.scriptPath, spec.useDB, spec.dryRun); err != nil {
+		return sandboxResult{}, fmt.Errorf("prepare sandbox: %w", err)
+	}
+
 	cmd := exec.CommandContext(runCtx, "uv", "run", "--no-project", "--quiet", spec.scriptPath)
-	cmd.Dir = spec.workDir
-	if spec.dryRun {
-		cmd.Dir = runTmpDir
+	cmd.Dir = runTmpDir
+	if spec.useDB && !spec.dryRun {
+		cmd.Dir = spec.workDir
 	}
 	cmd.Env = env
 	cmd.Stdin = bytes.NewReader(stdinBytes)
@@ -407,7 +412,7 @@ func runPythonSandbox(ctx context.Context, cfg *config.Config, spec sandboxSpec)
 	cmd.Stderr = stderrBuf
 
 	start := time.Now()
-	runErr := runProcess(cmd)
+	runErr := runProcess(cmd, creds)
 	duration := time.Since(start)
 
 	res := sandboxResult{

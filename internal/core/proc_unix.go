@@ -8,8 +8,16 @@ import (
 	"time"
 )
 
-func runProcess(cmd *exec.Cmd) error {
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+func runProcess(cmd *exec.Cmd, creds sandboxCreds) error {
+	attr := &syscall.SysProcAttr{Setpgid: true}
+	if creds.enabled {
+		attr.Credential = &syscall.Credential{
+			Uid:    creds.uid,
+			Gid:    creds.gid,
+			Groups: []uint32{},
+		}
+	}
+	cmd.SysProcAttr = attr
 	cmd.WaitDelay = 2 * time.Second
 	cmd.Cancel = func() error {
 		if cmd.Process == nil {

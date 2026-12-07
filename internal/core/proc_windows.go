@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-func runProcess(cmd *exec.Cmd) error {
+func runProcess(cmd *exec.Cmd, _ sandboxCreds) error {
 	cmd.WaitDelay = 2 * time.Second
 	cmd.Cancel = func() error {
 		if cmd.Process == nil {

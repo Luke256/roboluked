@@ -41,8 +41,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
 
+RUN groupadd --gid 10001 --system runner \
+    && useradd --uid 10001 --gid 10001 --system --no-create-home --shell /usr/sbin/nologin runner
+
 WORKDIR /app
-RUN mkdir -p /app/data /app/jobs /app/uv-cache /app/tools
+RUN mkdir -p /app/data /app/jobs /app/uv-cache /app/tools \
+    && chown runner:runner /app/uv-cache
 
 COPY --from=builder /out/roboluked /app/roboluked
 COPY --from=web-builder /src/web/dist /app/web/dist

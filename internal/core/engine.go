@@ -94,6 +94,14 @@ func WithBusyRetryDelay(d time.Duration) EngineOption {
 	}
 }
 
+// WithCoreSecrets registers Core-level secrets (Discord/traQ/LLM/Webhook tokens) so
+// Engine redaction masks them alongside job_secrets.env without reading process env directly.
+func WithCoreSecrets(secrets config.CoreSecrets) EngineOption {
+	return func(e *Engine) {
+		e.coreSecretValues = extractCoreSecretValues(secrets)
+	}
+}
+
 // Engine is the central CoreAPI coordinator connecting JobManager, Scheduler,
 // RunScript, Dispatcher, and frontends (Webhook / Discord / Web UI).
 type Engine struct {
@@ -106,10 +114,11 @@ type Engine struct {
 	dispatcher     *Dispatcher
 	loc            *time.Location
 	now            func() time.Time
-	runner         ScriptRunnerFunc
-	toolRunner     ToolRunnerFunc
-	busyRetryDelay time.Duration
-	startedAt      time.Time
+	runner           ScriptRunnerFunc
+	toolRunner       ToolRunnerFunc
+	busyRetryDelay   time.Duration
+	startedAt        time.Time
+	coreSecretValues []string
 
 	agentMu sync.RWMutex
 	agent   *Agent
@@ -176,10 +185,12 @@ func NewEngine(cfg *config.Config, coreDB *db.DB, opts ...EngineOption) (*Engine
 	if err != nil {
 		return nil, err
 	}
+	jm.SetExtraRedactionSecrets(e.coreSecretValues)
 	tm, err := NewCustomToolManager(cfg, coreDB, e.now)
 	if err != nil {
 		return nil, err
 	}
+	tm.SetExtraRedactionSecrets(e.coreSecretValues)
 	am, err := NewAttachmentManager(cfg, coreDB, e.now)
 	if err != nil {
 		return nil, err
@@ -206,6 +217,17 @@ func (e *Engine) Dispatcher() *Dispatcher         { return e.dispatcher }
 func (e *Engine) Location() *time.Location        { return e.loc }
 func (e *Engine) Now() time.Time                  { return e.now() }
 func (e *Engine) StartedAt() time.Time            { return e.startedAt }
+
+func (e *Engine) redactionSecrets() []string {
+	if e == nil {
+		return nil
+	}
+	var jobSecretsPath string
+	if e.cfg != nil {
+		jobSecretsPath = e.cfg.Paths.JobSecretsFile
+	}
+	return collectSecretValuesForRedaction(jobSecretsPath, e.coreSecretValues)
+}
 
 // ListActiveMemories purges expired memories and returns all active memories ordered by ID.
 func (e *Engine) ListActiveMemories(ctx context.Context) ([]db.Memory, error) {
@@ -266,6 +288,8 @@ func (e *Engine) Start(ctx context.Context) error {
 	}
 	runCtx := e.runCtx
 	e.lifecycleMu.Unlock()
+
+	HardenSandboxPaths(e.cfg)
 
 	if e.attachments != nil {
 		if err := e.attachments.Cleanup(runCtx); err != nil {

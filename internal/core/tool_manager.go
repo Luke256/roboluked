@@ -19,11 +19,20 @@ import (
 // CustomToolManager manages custom tool metadata, drafts, approvals, promotion, and rollback
 // under <tools_dir>/<tool_id>/.
 type CustomToolManager struct {
-	cfg *config.Config
-	db  *db.DB
-	loc *time.Location
-	now func() time.Time
-	mu  sync.Mutex
+	cfg                  *config.Config
+	db                   *db.DB
+	loc                  *time.Location
+	now                  func() time.Time
+	extraRedactionSecret []string
+	mu                   sync.Mutex
+}
+
+// SetExtraRedactionSecrets configures additional secret values (such as Core tokens)
+// to redact in approval script previews alongside job_secrets.env.
+func (tm *CustomToolManager) SetExtraRedactionSecrets(vals []string) {
+	tm.mu.Lock()
+	tm.extraRedactionSecret = append([]string(nil), vals...)
+	tm.mu.Unlock()
 }
 
 // NewCustomToolManager creates a CustomToolManager rooted at cfg.ToolsDir().
@@ -612,7 +621,7 @@ func (tm *CustomToolManager) buildDraftChangeSummary(dir string, hasMetaDraft, h
 	}
 
 	if previewSourcePath != "" {
-		if preview, truncated := readRedactedScriptPreview(tm.cfg, previewSourcePath, 1500); preview != "" {
+		if preview, truncated := readRedactedScriptPreview(tm.cfg, tm.extraRedactionSecret, previewSourcePath, 1500); preview != "" {
 			summary.ScriptPreview = preview
 			summary.ScriptTruncated = truncated
 		}
