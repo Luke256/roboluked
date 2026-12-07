@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -209,64 +208,14 @@ func (s *stubClient) Generate(_ context.Context, _ GenerateRequest) (GenerateRes
 	return GenerateResponse{Text: "ok"}, nil
 }
 
-func TestRateLimitedClientDailyCircuitBreaker(t *testing.T) {
-	jst, err := time.LoadLocation("Asia/Tokyo")
-	if err != nil {
-		t.Fatalf("LoadLocation: %v", err)
-	}
-	var mu sync.Mutex
-	cur := time.Date(2026, 12, 4, 23, 50, 0, 0, jst)
-	now := func() time.Time {
-		mu.Lock()
-		defer mu.Unlock()
-		return cur
-	}
-
-	inner := &stubClient{}
-	rl := NewRateLimitedClient(inner, 2, jst, now)
-	ctx := context.Background()
-
-	if _, err := rl.Generate(ctx, GenerateRequest{}); err != nil {
-		t.Fatalf("call 1: %v", err)
-	}
-	if _, err := rl.Generate(ctx, GenerateRequest{}); err != nil {
-		t.Fatalf("call 2: %v", err)
-	}
-	if _, err := rl.Generate(ctx, GenerateRequest{}); !errors.Is(err, ErrDailyCallLimitExceeded) {
-		t.Fatalf("call 3 err = %v, want ErrDailyCallLimitExceeded", err)
-	}
-	if inner.calls.Load() != 2 {
-		t.Fatalf("inner calls = %d, want 2 (blocked call must not reach provider)", inner.calls.Load())
-	}
-
-	// Cross midnight in Asia/Tokyo -> daily counter resets.
-	mu.Lock()
-	cur = time.Date(2026, 12, 5, 0, 1, 0, 0, jst)
-	mu.Unlock()
-
-	if _, err := rl.Generate(ctx, GenerateRequest{}); err != nil {
-		t.Fatalf("next-day call err = %v", err)
-	}
-	if rl.DailyCount() != 1 {
-		t.Errorf("DailyCount = %d, want 1", rl.DailyCount())
-	}
-}
-
-func TestSharedDailyLimiterAndRouter(t *testing.T) {
-	jst, err := time.LoadLocation("Asia/Tokyo")
-	if err != nil {
-		t.Fatalf("LoadLocation: %v", err)
-	}
-	now := func() time.Time { return time.Date(2026, 12, 5, 11, 0, 0, 0, jst) }
-
-	limiter := NewDailyLimiter(2, jst, now)
+func TestRouterModesAndEscalation(t *testing.T) {
 	fastInner := &stubClient{}
 	strongInner := &stubClient{}
 
 	router, err := NewRouter(
 		map[string]ModelTarget{
-			"fast":   {Provider: "gemini", Model: "gemini-3.5-flash-lite", Client: limiter.Wrap(fastInner)},
-			"strong": {Provider: "gemini", Model: "gemini-3.8-flash", Client: limiter.Wrap(strongInner)},
+			"fast":   {Provider: "gemini", Model: "gemini-3.5-flash-lite", Client: fastInner},
+			"strong": {Provider: "gemini", Model: "gemini-3.8-flash", Client: strongInner},
 		},
 		map[string]string{
 			"chat":         "fast",
@@ -292,7 +241,6 @@ func TestSharedDailyLimiterAndRouter(t *testing.T) {
 		t.Fatalf("EscalateTarget(strong) should be false when already on escalate profile")
 	}
 
-	// Shared daily limit across fast and strong (limit = 2).
 	ctx := context.Background()
 	if _, err := chatTarget.Client.Generate(ctx, GenerateRequest{}); err != nil {
 		t.Fatalf("fast call 1: %v", err)
@@ -300,11 +248,8 @@ func TestSharedDailyLimiterAndRouter(t *testing.T) {
 	if _, err := escTarget.Client.Generate(ctx, GenerateRequest{}); err != nil {
 		t.Fatalf("strong call 2: %v", err)
 	}
-	if _, err := chatTarget.Client.Generate(ctx, GenerateRequest{}); !errors.Is(err, ErrDailyCallLimitExceeded) {
-		t.Fatalf("call 3 err = %v, want ErrDailyCallLimitExceeded", err)
-	}
-	if limiter.DailyCount() != 2 || fastInner.calls.Load() != 1 || strongInner.calls.Load() != 1 {
-		t.Fatalf("unexpected shared limiter counts: daily=%d fast=%d strong=%d", limiter.DailyCount(), fastInner.calls.Load(), strongInner.calls.Load())
+	if fastInner.calls.Load() != 1 || strongInner.calls.Load() != 1 {
+		t.Fatalf("unexpected client calls: fast=%d strong=%d", fastInner.calls.Load(), strongInner.calls.Load())
 	}
 
 	if summary := router.Summary(); !strings.Contains(summary, "fast=gemini/gemini-3.5-flash-lite") || !strings.Contains(summary, "escalate->strong") {

@@ -227,23 +227,6 @@ func (a *Agent) Tools() *ToolRegistry {
 	return a.tools
 }
 
-// DailyCallCount returns today's consumed LLM call count from the underlying rate limiter (0 if unlimited/unavailable).
-func (a *Agent) DailyCallCount() int {
-	if a == nil {
-		return 0
-	}
-	if a.router != nil {
-		return a.router.DailyCount()
-	}
-	type dailyCounter interface {
-		DailyCount() int
-	}
-	if dc, ok := a.client.(dailyCounter); ok {
-		return dc.DailyCount()
-	}
-	return 0
-}
-
 // RunChat executes the unified Agent for an interactive user message explicitly addressed to the bot.
 // excludeMessageID optionally omits a just-inserted message ID from history lookup so it is not duplicated.
 // Optional channelContext supplies ephemeral in-memory channel messages (such as third-party interruptions).

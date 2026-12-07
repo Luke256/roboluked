@@ -42,8 +42,7 @@ func main() {
 		log.Fatalf("ensure directories: %v", err)
 	}
 
-	loc, err := time.LoadLocation(cfg.Timezone)
-	if err != nil {
+	if _, err := time.LoadLocation(cfg.Timezone); err != nil {
 		log.Fatalf("load timezone %q: %v", cfg.Timezone, err)
 	}
 
@@ -100,9 +99,8 @@ func main() {
 		return
 	}
 
-	// Wire unified Agent (multi-model router + shared daily call limit circuit breaker) when LLM_API_KEY is set.
+	// Wire unified Agent (multi-model router) when LLM_API_KEY is set.
 	if secrets.LLMAPIKey != "" {
-		limiter := llm.NewDailyLimiter(cfg.LLM.DailyCallLimit, loc, time.Now)
 		profiles := make(map[string]llm.ModelTarget, len(cfg.LLM.Models))
 		for name, mc := range cfg.LLM.Models {
 			client, err := llm.NewClient(mc.Provider, secrets.LLMAPIKey, mc.Model, llm.WithServiceTier(mc.ServiceTier))
@@ -114,7 +112,7 @@ func main() {
 				Provider:    mc.Provider,
 				Model:       mc.Model,
 				ServiceTier: mc.ServiceTier,
-				Client:      limiter.Wrap(client),
+				Client:      client,
 			}
 		}
 		routes := map[string]string{
@@ -133,7 +131,7 @@ func main() {
 			log.Fatalf("init agent: %v", err)
 		}
 		engine.SetAgent(agent)
-		log.Printf("agent initialized (%s, daily_limit=%d)", router.Summary(), cfg.LLM.DailyCallLimit)
+		log.Printf("agent initialized (%s)", router.Summary())
 	} else {
 		log.Printf("LLM_API_KEY is not set; Agent disabled (fixed commands and direct jobs remain active)")
 	}

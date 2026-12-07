@@ -116,7 +116,6 @@ paths:
   job_secrets_file: "./data/job_secrets.env"
 
 llm:
-  daily_call_limit: 100             # 1 日の最大呼び出し回数（全モデル合算、0 以下で無制限）
   agent_max_steps_chat: 20          # チャット時の最大ツール実行ラウンド数（並列ツール呼び出しは 1 ラウンド）
   agent_max_steps_auto: 5           # 自律起動 (mode: "agent") 時の最大ツール実行ラウンド数
   models:                           # 名前付きモデルプロファイル（現在 provider は "gemini" のみ）

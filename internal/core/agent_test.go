@@ -571,32 +571,6 @@ func TestEngineJobModesAgentAndLLMWrap(t *testing.T) {
 	}
 }
 
-func TestAgentDailyCallLimitCircuitBreaker(t *testing.T) {
-	cfg := setupTestEnv(t)
-	cfg.LLM.DailyCallLimit = 1
-	jst, _ := time.LoadLocation("Asia/Tokyo")
-	clock := newFakeClock(time.Date(2026, 12, 4, 10, 0, 0, 0, jst))
-	eng, _ := newTestEngine(t, cfg, WithClock(clock.Now))
-
-	mock := &scriptedLLM{
-		repeat: &llm.GenerateResponse{Text: `{"action":"reply","text":"やあ"}`},
-	}
-	rl := llm.NewRateLimitedClient(mock, cfg.LLM.DailyCallLimit, jst, clock.Now)
-	agent, err := NewAgent(eng, rl)
-	if err != nil {
-		t.Fatalf("NewAgent: %v", err)
-	}
-	eng.SetAgent(agent)
-
-	ctx := context.Background()
-	if _, err := eng.HandleIncomingMessage(ctx, IncomingMessage{Source: "discord", Content: "相棒 おはよう", Addressed: true}); err != nil {
-		t.Fatalf("1st chat failed: %v", err)
-	}
-	if _, err := eng.HandleIncomingMessage(ctx, IncomingMessage{Source: "discord", Content: "相棒 もう一回", Addressed: true}); !errors.Is(err, llm.ErrDailyCallLimitExceeded) {
-		t.Fatalf("2nd chat err = %v, want ErrDailyCallLimitExceeded", err)
-	}
-}
-
 func mustJSON(v any) []byte {
 	b, _ := json.Marshal(v)
 	return b

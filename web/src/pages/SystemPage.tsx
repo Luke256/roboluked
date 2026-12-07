@@ -3,7 +3,7 @@ import { apiFetch } from "../api/client.ts";
 import type { AttachmentItem, ConfigResponse } from "../api/types.ts";
 import { StatusBadge } from "../components/Badges.tsx";
 import { AppContext } from "../lib/appState.tsx";
-import { fmtBytes, fmtNum, fmtShortTime } from "../lib/format.ts";
+import { fmtBytes, fmtShortTime } from "../lib/format.ts";
 
 export function SystemPage() {
   const app = useContext(AppContext);
@@ -63,10 +63,6 @@ export function SystemPage() {
                     <h2 class="card-title">LLM モデル &amp; ルーティング</h2>
                   </div>
                   <div class="kv-grid" style={{ "margin-bottom": "12px" }}>
-                    <div>
-                      <div class="kv-label">日次コール上限</div>
-                      <div class="kv-val mono">{fmtNum(c().llm.daily_call_limit)}</div>
-                    </div>
                     <div>
                       <div class="kv-label">最大ステップ (Chat / Auto)</div>
                       <div class="kv-val mono">

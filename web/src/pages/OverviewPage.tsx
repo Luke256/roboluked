@@ -57,11 +57,6 @@ export function OverviewPage() {
       >
         <Show when={data()}>
           {(ov) => {
-            const dailyPct = () => {
-              const lim = ov().llm.daily_limit;
-              if (lim <= 0) return 0;
-              return Math.min(100, Math.round((ov().llm.live_daily_calls / lim) * 100));
-            };
             const cachePct = () => Math.round((ov().traces_summary.cache_hit_rate || 0) * 100);
             const jobs = () => ov().counts.jobs || {};
 
@@ -96,28 +91,16 @@ export function OverviewPage() {
 
                 <div class="grid grid-kpi" style={{ "margin-bottom": "16px" }}>
                   <div class="card">
-                    <div class="kpi-label">本日の LLM 呼び出し枠</div>
+                    <div class="kpi-label">本日の LLM 利用量</div>
                     <div class="kpi-value">
-                      {fmtNum(ov().llm.live_daily_calls)}{" "}
+                      {fmtNum(ov().llm.today_trace_calls)}{" "}
                       <span class="muted" style={{ "font-size": "15px" }}>
-                        / {ov().llm.daily_limit > 0 ? fmtNum(ov().llm.daily_limit) : "∞"}
+                        回
                       </span>
                     </div>
                     <div class="kpi-sub">
-                      DB記録(本日): {fmtNum(ov().llm.today_trace_calls)}回 ·{" "}
-                      {fmtNum(ov().llm.today_trace_tokens)} tok
+                      本日トークン: {fmtNum(ov().llm.today_trace_tokens)} tok
                     </div>
-                    <Show when={ov().llm.daily_limit > 0}>
-                      <div class="progress-track">
-                        <div
-                          class="progress-fill"
-                          style={{
-                            width: `${dailyPct()}%`,
-                            background: dailyPct() > 85 ? "var(--danger)" : "var(--accent)",
-                          }}
-                        />
-                      </div>
-                    </Show>
                   </div>
 
                   <div class="card">

@@ -21,7 +21,6 @@ paths:
   job_secrets_file: "./custom-data/job_secrets.env"
 
 llm:
-  daily_call_limit: 50
   agent_max_steps_chat: 15
   agent_max_steps_auto: 3
   models:
@@ -93,7 +92,7 @@ runner:
 	if cfg.Paths.DataDir != "./custom-data" {
 		t.Errorf("Paths.DataDir = %q", cfg.Paths.DataDir)
 	}
-	if cfg.LLM.DailyCallLimit != 50 || cfg.LLM.AgentMaxStepsChat != 15 || cfg.LLM.AgentMaxStepsAuto != 3 {
+	if cfg.LLM.AgentMaxStepsChat != 15 || cfg.LLM.AgentMaxStepsAuto != 3 {
 		t.Errorf("LLM limits = %+v", cfg.LLM)
 	}
 	if cfg.LLM.Models["fast"].Provider != "gemini" || cfg.LLM.Models["fast"].Model != "gemini-3.5-flash-lite" {

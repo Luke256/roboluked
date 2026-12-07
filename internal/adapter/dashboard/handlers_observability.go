@@ -347,15 +347,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cfg := s.engine.Config()
-	dailyLimit := 0
 	agentEnabled := s.engine.Agent() != nil
-	liveDailyCalls := 0
-	if agentEnabled {
-		liveDailyCalls = s.engine.Agent().DailyCallCount()
-	}
-	if cfg != nil {
-		dailyLimit = cfg.LLM.DailyCallLimit
-	}
 
 	uptimeSec := int64(now.Sub(s.engine.StartedAt()).Seconds())
 	if uptimeSec < 0 {
@@ -371,8 +363,6 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		"running_jobs": s.engine.RunningJobIDs(),
 		"llm": map[string]any{
 			"agent_enabled":      agentEnabled,
-			"daily_limit":        dailyLimit,
-			"live_daily_calls":   liveDailyCalls,
 			"today_trace_calls":  todayTraceCalls,
 			"today_trace_tokens": todayTraceTokens,
 			"trace_recording":    cfg != nil && cfg.AgentTrace.Enabled,
@@ -478,7 +468,6 @@ func (s *Server) handleConfig(w http.ResponseWriter, _ *http.Request) {
 			"uv_cache_dir": cfg.Paths.UVCacheDir,
 		},
 		"llm": map[string]any{
-			"daily_call_limit":     cfg.LLM.DailyCallLimit,
 			"agent_max_steps_chat": cfg.LLM.AgentMaxStepsChat,
 			"agent_max_steps_auto": cfg.LLM.AgentMaxStepsAuto,
 			"models":               models,

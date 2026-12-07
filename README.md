@@ -113,7 +113,7 @@ docker compose logs -f roboluked
 - `web/` に SolidJS + Vite+ (`vp`) のフロントエンドプロジェクトを配置し、`Dockerfile` のマルチステージビルドで `/app/web/dist` として単一コンテナイメージに同梱します。
 - `data/config.yaml` で `dashboard.enabled: true`（既定ポート `:8081`、`static_dir: "./web/dist"`）を設定すると、`roboluked` が JSON API（`/api/*`）とビルド済み SPA を同一ポートで配信します（Tailscale / LAN 内限定での利用前提・認証なし）。
 - 主な機能:
-  - **概要**: 本日の LLM コール上限残量、トークン消費・キャッシュ率、時系列アクティビティ、Dispatcher（おやすみ時間・casual クールダウン）状態、直近エラー
+  - **概要**: 本日の LLM 利用量（呼び出し回数・トークン消費・キャッシュ率）、時系列アクティビティ、Dispatcher（おやすみ時間・casual クールダウン）状態、直近エラー
   - **Agent トレース**: `agent_traces` の検索・絞り込み、ステップごとの思考プロセス・ツール入出力 JSON・サブ LLM 呼び出し・System Prompt スナップショットの詳細確認
   - **タイムライン**: Discord / traQ / ジョブ通知 / リマインダーの横断検索、前後コンテキスト表示、起点メッセージから該当 Agent トレースへの直接ジャンプ
   - **管理操作**: ジョブの手動実行・一時停止・再開・ロールバック・アーカイブ・削除、スクリプト・下書き・`last_run.log` 閲覧、カスタムツール管理、承認リクエストの承認/却下、長期記憶（`memories`）およびリマインダーの作成・編集・削除

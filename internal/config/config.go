@@ -98,7 +98,6 @@ type LLMRoutesConfig struct {
 type LLMConfig struct {
 	Models            map[string]LLMModelConfig `yaml:"models"`
 	Routes            LLMRoutesConfig           `yaml:"routes"`
-	DailyCallLimit    int                       `yaml:"daily_call_limit"`
 	AgentMaxStepsChat int                       `yaml:"agent_max_steps_chat"`
 	AgentMaxStepsAuto int                       `yaml:"agent_max_steps_auto"`
 }
@@ -109,7 +108,6 @@ func (l *LLMConfig) UnmarshalYAML(value *yaml.Node) error {
 	type rawLLMConfig struct {
 		Models            map[string]LLMModelConfig `yaml:"models"`
 		Routes            *LLMRoutesConfig          `yaml:"routes"`
-		DailyCallLimit    *int                      `yaml:"daily_call_limit"`
 		AgentMaxStepsChat *int                      `yaml:"agent_max_steps_chat"`
 		AgentMaxStepsAuto *int                      `yaml:"agent_max_steps_auto"`
 	}
@@ -135,9 +133,6 @@ func (l *LLMConfig) UnmarshalYAML(value *yaml.Node) error {
 		}
 		l.Routes.Search = strings.TrimSpace(raw.Routes.Search)
 		l.Routes.Escalate = strings.TrimSpace(raw.Routes.Escalate)
-	}
-	if raw.DailyCallLimit != nil {
-		l.DailyCallLimit = *raw.DailyCallLimit
 	}
 	if raw.AgentMaxStepsChat != nil {
 		l.AgentMaxStepsChat = *raw.AgentMaxStepsChat
@@ -305,7 +300,6 @@ func Default() *Config {
 				AutoJob:     DefaultLLMModelProfile,
 				LLMWrap:     DefaultLLMModelProfile,
 			},
-			DailyCallLimit:    100,
 			AgentMaxStepsChat: 20,
 			AgentMaxStepsAuto: 5,
 		},
@@ -484,9 +478,6 @@ func (c *Config) Validate() error {
 		if _, ok := c.LLM.Models[esc]; !ok {
 			return fmt.Errorf("llm.routes.escalate references unknown model profile %q", esc)
 		}
-	}
-	if c.LLM.DailyCallLimit < 0 {
-		return errors.New("llm.daily_call_limit must be non-negative")
 	}
 	if c.LLM.AgentMaxStepsChat <= 0 {
 		return errors.New("llm.agent_max_steps_chat must be positive")

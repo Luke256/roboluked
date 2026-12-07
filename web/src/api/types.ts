@@ -169,8 +169,6 @@ export interface OverviewResponse {
   running_jobs: string[];
   llm: {
     agent_enabled: boolean;
-    daily_limit: number;
-    live_daily_calls: number;
     today_trace_calls: number;
     today_trace_tokens: number;
     trace_recording: boolean;
@@ -416,7 +414,6 @@ export interface ConfigResponse {
     uv_cache_dir: string;
   };
   llm: {
-    daily_call_limit: number;
     agent_max_steps_chat: number;
     agent_max_steps_auto: number;
     models: Array<{ profile: string; provider: string; model: string }>;
