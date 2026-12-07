@@ -570,8 +570,8 @@ func TestGeminiClientServiceTier(t *testing.T) {
 	if len(bodies) != 2 {
 		t.Fatalf("captured %d request bodies, want 2", len(bodies))
 	}
-	if !strings.Contains(bodies[0], `"serviceTier":"FLEX"`) {
-		t.Errorf("flex request body missing serviceTier=FLEX: %s", bodies[0])
+	if !strings.Contains(bodies[0], `"serviceTier":"flex"`) {
+		t.Errorf("flex request body missing serviceTier=flex: %s", bodies[0])
 	}
 	if strings.Contains(bodies[1], "serviceTier") {
 		t.Errorf("standard request body must omit serviceTier: %s", bodies[1])

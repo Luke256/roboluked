@@ -112,7 +112,7 @@ func NewGeminiClient(apiKey, model string, opts ...GeminiOption) (*GeminiClient,
 	for _, opt := range opts {
 		opt(c)
 	}
-	if c.serviceTier == "FLEX" && !c.customHTTPClient {
+	if c.serviceTier == "flex" && !c.customHTTPClient {
 		c.httpClient.Timeout = flexGeminiTimeout
 	}
 	return c, nil
