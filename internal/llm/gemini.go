@@ -67,9 +67,9 @@ func WithServiceTier(tier string) GeminiOption {
 	return func(c *GeminiClient) {
 		switch strings.ToLower(strings.TrimSpace(tier)) {
 		case "flex":
-			c.serviceTier = "FLEX"
+			c.serviceTier = "flex"
 		case "priority":
-			c.serviceTier = "PRIORITY"
+			c.serviceTier = "priority"
 		default:
 			c.serviceTier = ""
 		}
