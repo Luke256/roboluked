@@ -199,6 +199,45 @@ func (a *Agent) escalationTarget(mode, currentProfile string) *llm.ModelTarget {
 	return &t
 }
 
+type suppressModelFallbackKey struct{}
+
+func withModelFallbackSuppressed(ctx context.Context) context.Context {
+	return context.WithValue(ctx, suppressModelFallbackKey{}, true)
+}
+
+func isModelFallbackSuppressed(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(suppressModelFallbackKey{}).(bool)
+	return v
+}
+
+// AutoJobProfileChain returns the ordered list of profile names to try for an autonomous job:
+// the job's initial profile (meta.model_profile or the auto_job route) followed by any
+// configured fallback chain. When no Router is attached (single-client mode), returns [""].
+func (a *Agent) AutoJobProfileChain(job JobMeta) []string {
+	if a == nil || a.router == nil {
+		return []string{""}
+	}
+	startProfile := strings.TrimSpace(job.ModelProfile)
+	if startProfile == "" {
+		if t, err := a.router.ForMode("auto_job"); err == nil {
+			startProfile = t.Profile
+		}
+	}
+	if startProfile == "" {
+		return []string{""}
+	}
+	chain := a.router.FallbackChain(startProfile)
+	out := make([]string, 0, 1+len(chain))
+	out = append(out, startProfile)
+	for _, t := range chain {
+		out = append(out, t.Profile)
+	}
+	return out
+}
+
 func (a *Agent) fallbackTarget(currentProfile string, failedProfiles map[string]bool) (llm.ModelTarget, bool) {
 	if a.router == nil {
 		return llm.ModelTarget{}, false

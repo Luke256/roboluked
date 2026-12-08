@@ -122,7 +122,7 @@ paths:
 llm:
   agent_max_steps_chat: 20          # チャット時の最大ツール実行ラウンド数（並列ツール呼び出しは 1 ラウンド）
   agent_max_steps_auto: 5           # 自律起動 (mode: "agent") 時の最大ツール実行ラウンド数
-  auto_job_retry_delays: ["5m", "15m", "30m"] # 非同期自律ジョブが一時的な LLM エラー(503/429 等)で失敗したときの遅延リトライ間隔（空配列 [] で無効）
+  auto_job_retry_delays: ["5m", "15m", "30m"] # 自律ジョブ(mode: "agent")が一時的な LLM エラー(503/429 等)で失敗したときのプロファイルごとの遅延リトライ間隔（空配列 [] で無効）
   models:                           # 名前付きモデルプロファイル（現在 provider は "gemini" のみ）
     fast:
       provider: "gemini"
@@ -424,7 +424,7 @@ Agent が対話・自律処理中に直接呼び出せる再利用可能な Pyth
   * `mode`:
     * `"direct"`（既定）: `message`（未指定なら `data` の JSON）をそのまま送信（LLM 不使用）。送信成功時に `messages` へ `role='job_notification'` として記録。
     * `"llm_wrap"`: `data` / `message` を LLM に渡して相棒口調に整形して送信（失敗時は生メッセージへフォールバック）。
-    * `"agent"`: 統一 `Agent` を自律起動（`agent_max_steps_auto` 制限あり、不要なら `stay_silent` で無通知終了可）。非同期トリガー（`schedule`/`once`/`event`/`next_run`）で一時的 LLM エラー（503/429 等）により全リトライ・フォールバックが失敗した場合は、`llm.auto_job_retry_delays`（既定 `["5m", "15m", "30m"]`、`[]` で無効）に従って遅延再試行する。
+    * `"agent"`: 統一 `Agent` を自律起動（`agent_max_steps_auto` 制限あり、不要なら `stay_silent` で無通知終了可）。手動・自動を問わず一時的 LLM エラー（503/429 等）が発生した場合は、まず最初のプロファイルで `llm.auto_job_retry_delays`（既定 `["5m", "15m", "30m"]`、`[]` で無効）の上限まで再試行し、それでも失敗したときに `fallback` 先プロファイルへ切り替えて同様に初回＋遅延再試行を繰り返す。手動実行（`/run`・ダッシュボード）でリトライ／フォールバック継続に入る場合は、呼び出し元の応答をブロックせずバックグラウンドタスクへ引き継いで完走する。
   * `channel` / `channels`: 単一または複数の論理チャンネルを指定可能（`allowed_channels` で制限）。
   * `next_run`: `after` / `at` を絶対時刻へ変換して `meta.json` の `state.next_run_at` に永続化し、スケジューラへ予約（`min_next_run_seconds` 未満は切り上げ）。
 * **ジョブ異常終了（`exit != 0`）:** `stderr` を `last_run.log` と `job_runs` に記録し、`consecutive_failures` を加算。上限到達で `broken` にして `urgent` 通知。自己スケジュール型ジョブが `broken` 未満で落ちた場合は `fallback_retry_minutes` 後に再予約。

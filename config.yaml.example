@@ -15,7 +15,7 @@ paths:
 llm:
   agent_max_steps_chat: 20      # チャット時の最大ツール実行ラウンド数（並列ツール呼び出しは1ラウンド）
   agent_max_steps_auto: 10      # 自律起動 (mode: "agent") 時の最大ツール実行ラウンド数
-  auto_job_retry_delays: ["5m", "15m", "30m"] # 非同期自律ジョブが一時的な LLM エラー(503等)で失敗したときの遅延リトライ間隔（空配列 [] で無効）
+  auto_job_retry_delays: ["5m", "15m", "30m"] # 自律ジョブ(mode: "agent")が一時的な LLM エラー(503等)で失敗したときのプロファイルごとの遅延リトライ間隔（空配列 [] で無効）
   models:                       # 名前付きモデルプロファイル（現在対応しているプロバイダは "gemini" のみ）
     fast:
       provider: "gemini"

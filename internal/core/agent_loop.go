@@ -218,10 +218,11 @@ func (a *Agent) runToolLoop(
 	activeTarget := initialTarget
 	escalated := false
 	fellBack := false
+	allowFallback := !isModelFallbackSuppressed(ctx)
 	failedProfiles := make(map[string]bool)
 	trackHistory := escalateTarget != nil ||
-		a.hasFallbackFor(initialTarget.Profile) ||
-		(escalateTarget != nil && a.hasFallbackFor(escalateTarget.Profile))
+		(allowFallback && (a.hasFallbackFor(initialTarget.Profile) ||
+			(escalateTarget != nil && a.hasFallbackFor(escalateTarget.Profile))))
 	toolDefs := buildToolDefs(baseToolDefs, actionToolDefs, escalateTarget != nil, snap.hasAttachments)
 	messages := make([]llm.Message, 0, len(priorMessages)+1)
 	messages = append(messages, priorMessages...)
@@ -327,7 +328,7 @@ func (a *Agent) runToolLoop(
 		if err != nil {
 			step.Error = err.Error()
 			rec.recordStep(step)
-			if ctx.Err() == nil && llm.IsTransientError(err) {
+			if allowFallback && ctx.Err() == nil && llm.IsTransientError(err) {
 				failedProfiles[activeTarget.Profile] = true
 				if nextTarget, ok := a.fallbackTarget(activeTarget.Profile, failedProfiles); ok {
 					applyFallback(nextTarget, err)
@@ -758,7 +759,7 @@ func (a *Agent) runToolLoop(
 		if err != nil {
 			finalStep.Error = err.Error()
 			rec.recordStep(finalStep)
-			if ctx.Err() == nil && llm.IsTransientError(err) {
+			if allowFallback && ctx.Err() == nil && llm.IsTransientError(err) {
 				failedProfiles[activeTarget.Profile] = true
 				if nextTarget, ok := a.fallbackTarget(activeTarget.Profile, failedProfiles); ok {
 					applyFallback(nextTarget, err)

@@ -910,11 +910,16 @@ func (e *Engine) EmitEvent(ctx context.Context, eventName string, payload any) (
 // ExecuteJob runs a single job via RunScript, applies state transitions, records job_runs,
 // stores memory_note, dispatches notifications, schedules next_run, and chains emit_events.
 func (e *Engine) ExecuteJob(ctx context.Context, jobID string, input RunScriptInput) (RunScriptResult, error) {
+	releaseLock := true
 	if !input.DryRun {
 		if !e.tryAcquireJobRun(jobID) {
 			return RunScriptResult{}, fmt.Errorf("%w: %s", ErrJobAlreadyRunning, jobID)
 		}
-		defer e.releaseJobRun(jobID)
+		defer func() {
+			if releaseLock {
+				e.releaseJobRun(jobID)
+			}
+		}()
 	}
 
 	job, err := e.jobs.GetJob(jobID)
@@ -960,7 +965,10 @@ func (e *Engine) ExecuteJob(ctx context.Context, jobID string, input RunScriptIn
 		return res, runErr
 	}
 
-	e.handleJobSuccess(ctx, job, triggerType, ranAt, durationMS, res)
+	if e.handleJobSuccess(ctx, job, triggerType, ranAt, durationMS, res) {
+		// Ownership of the per-job running guard was handed off to a background retry task.
+		releaseLock = false
+	}
 	return res, nil
 }
 
@@ -1068,10 +1076,13 @@ func (e *Engine) handleJobFailure(ctx context.Context, job JobMeta, triggerType 
 	}
 }
 
-func (e *Engine) handleJobSuccess(ctx context.Context, job JobMeta, triggerType string, ranAt time.Time, durationMS int64, res RunScriptResult) {
+// handleJobSuccess applies post-script persistence, LLM post-processing, notification dispatch,
+// and cleanup. It returns true when a manual mode="agent" job handed off its remaining retry/fallback
+// attempts to a background task that now owns releasing the per-job running guard.
+func (e *Engine) handleJobSuccess(ctx context.Context, job JobMeta, triggerType string, ranAt time.Time, durationMS int64, res RunScriptResult) bool {
 	out := res.Output
 	if out == nil {
-		return
+		return false
 	}
 
 	// 1. Persist optional memory_note into core.db.
@@ -1130,18 +1141,28 @@ func (e *Engine) handleJobSuccess(ctx context.Context, job JobMeta, triggerType 
 	switch mode {
 	case "agent":
 		if agent := e.Agent(); agent != nil {
-			reply, aErr := e.runAutoJobWithRetry(ctx, agent, job, triggerType, out)
-			if aErr != nil {
-				log.Printf("engine: autonomous agent for %q failed: %v", job.ID, aErr)
-				s := summarizeAgentError(aErr)
-				agentErrSummary = &s
-				shouldNotify = false
-			} else if reply.Action == ReplyActionReply && strings.TrimSpace(reply.Text) != "" {
-				shouldNotify = true
-				msgText = reply.Text
-			} else {
-				shouldNotify = false
+			profiles := agent.AutoJobProfileChain(job)
+			reply, aErr := runAutoJobForProfile(ctx, agent, job, profiles[0], out)
+			hasMoreAttempts := len(e.autoJobRetryDelays) > 0 || len(profiles) > 1
+			if aErr != nil && ctx.Err() == nil && llm.IsTransientError(aErr) && hasMoreAttempts {
+				if triggerType == "manual" {
+					log.Printf("engine: manual job %q hit transient LLM error on profile %q; continuing retries/fallbacks in background: %v",
+						job.ID, profileLabel(profiles[0]), aErr)
+					bgCtx := e.baseContext()
+					initialErr := aErr
+					e.beginAsyncTask()
+					go func() {
+						defer e.endAsyncTask()
+						defer e.releaseJobRun(job.ID)
+						finalReply, finalErr := e.continueAutoJobRetriesAndFallbacks(bgCtx, agent, job, triggerType, out, profiles, initialErr)
+						sn, mt, errSum := resolveAutoJobOutcome(job.ID, finalReply, finalErr)
+						e.finalizeJobSuccess(bgCtx, job, triggerType, ranAt, durationMS, res, mode, sn, mt, errSum, cleanupOnce)
+					}()
+					return true
+				}
+				reply, aErr = e.continueAutoJobRetriesAndFallbacks(ctx, agent, job, triggerType, out, profiles, aErr)
 			}
+			shouldNotify, msgText, agentErrSummary = resolveAutoJobOutcome(job.ID, reply, aErr)
 		} else if shouldNotify {
 			msgText = fallbackOutputMessage(out)
 		}
@@ -1165,6 +1186,40 @@ func (e *Engine) handleJobSuccess(ctx context.Context, job JobMeta, triggerType 
 		if shouldNotify {
 			msgText = fallbackOutputMessage(out)
 		}
+	}
+
+	e.finalizeJobSuccess(ctx, job, triggerType, ranAt, durationMS, res, mode, shouldNotify, msgText, agentErrSummary, cleanupOnce)
+	return false
+}
+
+func resolveAutoJobOutcome(jobID string, reply Reply, aErr error) (shouldNotify bool, msgText string, agentErrSummary *string) {
+	if aErr != nil {
+		log.Printf("engine: autonomous agent for %q failed: %v", jobID, aErr)
+		s := summarizeAgentError(aErr)
+		return false, "", &s
+	}
+	if reply.Action == ReplyActionReply && strings.TrimSpace(reply.Text) != "" {
+		return true, reply.Text, nil
+	}
+	return false, "", nil
+}
+
+func (e *Engine) finalizeJobSuccess(
+	ctx context.Context,
+	job JobMeta,
+	triggerType string,
+	ranAt time.Time,
+	durationMS int64,
+	res RunScriptResult,
+	mode string,
+	shouldNotify bool,
+	msgText string,
+	agentErrSummary *string,
+	cleanupOnce bool,
+) {
+	out := res.Output
+	if out == nil {
+		return
 	}
 
 	// Only casual notifications acquire casualDispatchMu (to serialize cooldown/daily-limit
@@ -1280,32 +1335,76 @@ func (e *Engine) handleJobSuccess(ctx context.Context, job JobMeta, triggerType 
 	}
 }
 
-func (e *Engine) runAutoJobWithRetry(ctx context.Context, agent *Agent, job JobMeta, triggerType string, out *ScriptOutput) (Reply, error) {
-	reply, err := agent.RunAutoJob(ctx, job, out)
-	if err == nil || triggerType == "manual" || ctx.Err() != nil || !llm.IsTransientError(err) || len(e.autoJobRetryDelays) == 0 {
-		return reply, err
+func runAutoJobForProfile(ctx context.Context, agent *Agent, job JobMeta, profile string, out *ScriptOutput) (Reply, error) {
+	jobCopy := job
+	if profile != "" {
+		jobCopy.ModelProfile = profile
 	}
-	totalAttempts := len(e.autoJobRetryDelays) + 1
-	for i, delay := range e.autoJobRetryDelays {
-		log.Printf("engine: autonomous agent for %q (%s) hit transient LLM error (attempt %d/%d), retrying in %s: %v",
-			job.ID, triggerType, i+1, totalAttempts, delay, err)
-		if delay > 0 {
-			timer := time.NewTimer(delay)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return Reply{}, ctx.Err()
-			case <-timer.C:
+	return agent.RunAutoJob(withModelFallbackSuppressed(ctx), jobCopy, out)
+}
+
+func profileLabel(profile string) string {
+	if strings.TrimSpace(profile) == "" {
+		return "default"
+	}
+	return profile
+}
+
+func waitRetryDelay(ctx context.Context, delay time.Duration) error {
+	if delay <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+// continueAutoJobRetriesAndFallbacks finishes the remaining delayed retries for profiles[0]
+// after its initial attempt failed with initialErr, then falls back through profiles[1:]
+// running the same initial + delayed retry schedule on each fallback profile.
+func (e *Engine) continueAutoJobRetriesAndFallbacks(
+	ctx context.Context,
+	agent *Agent,
+	job JobMeta,
+	triggerType string,
+	out *ScriptOutput,
+	profiles []string,
+	initialErr error,
+) (Reply, error) {
+	lastErr := initialErr
+	totalPerProfile := len(e.autoJobRetryDelays) + 1
+
+	for pIdx, profile := range profiles {
+		label := profileLabel(profile)
+		if pIdx > 0 {
+			log.Printf("engine: autonomous agent for %q (%s) exhausted retries on profile %q, falling back to profile %q: %v",
+				job.ID, triggerType, profileLabel(profiles[pIdx-1]), label, lastErr)
+			reply, err := runAutoJobForProfile(ctx, agent, job, profile, out)
+			if err == nil || ctx.Err() != nil || !llm.IsTransientError(err) {
+				return reply, err
 			}
-		} else if ctx.Err() != nil {
-			return Reply{}, ctx.Err()
+			lastErr = err
 		}
-		reply, err = agent.RunAutoJob(ctx, job, out)
-		if err == nil || ctx.Err() != nil || !llm.IsTransientError(err) {
-			return reply, err
+
+		for dIdx, delay := range e.autoJobRetryDelays {
+			log.Printf("engine: autonomous agent for %q (%s, profile=%s) hit transient LLM error (attempt %d/%d), retrying in %s: %v",
+				job.ID, triggerType, label, dIdx+1, totalPerProfile, delay, lastErr)
+			if err := waitRetryDelay(ctx, delay); err != nil {
+				return Reply{}, err
+			}
+			reply, err := runAutoJobForProfile(ctx, agent, job, profile, out)
+			if err == nil || ctx.Err() != nil || !llm.IsTransientError(err) {
+				return reply, err
+			}
+			lastErr = err
 		}
 	}
-	return reply, err
+	return Reply{}, lastErr
 }
 
 func summarizeAgentError(err error) string {
