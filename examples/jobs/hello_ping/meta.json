@@ -12,7 +12,7 @@
   "args": {
     "greeting": "こんにちは"
   },
-  "use_db": false,
+  "stores": [],
   "env_keys": [],
   "timeout_seconds": 30,
   "max_consecutive_failures": 3,

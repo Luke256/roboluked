@@ -52,13 +52,12 @@ func TestRunScriptNormalWithPEP723AndSQLite(t *testing.T) {
 # dependencies = []
 # ///
 import json
-import os
 import sqlite3
 import sys
 
 payload = json.load(sys.stdin)
-db_path = os.environ["JOB_DB_PATH"]
-conn = sqlite3.connect(db_path)
+db_path = payload["context"]["stores"]["weather_log"]["path"]
+conn = sqlite3.connect(db_path, timeout=5.0)
 conn.execute("CREATE TABLE IF NOT EXISTS runs (id INTEGER PRIMARY KEY AUTOINCREMENT, city TEXT, trigger TEXT)")
 conn.execute("INSERT INTO runs (city, trigger) VALUES (?, ?)", (payload["args"]["city"], payload["context"]["trigger"]))
 conn.commit()
@@ -84,7 +83,7 @@ print(json.dumps({
 		ID:             "weather_alert",
 		Name:           "朝の傘アラート",
 		Status:         JobStatusActive,
-		UseDB:          true,
+		Stores:         []StoreAccess{{Name: "weather_log", Mode: StoreModeRW}},
 		TimeoutSeconds: 30,
 		Args: map[string]any{
 			"city":      "Tokyo",
@@ -123,19 +122,20 @@ print(json.dumps({
 		t.Errorf("Stderr = %q, expected debug log", res.Stderr)
 	}
 
-	// Verify production data.db persisted the row.
-	sqlDB, err := sql.Open("sqlite", filepath.Join(jobDir, "data.db"))
+	// Verify production named store data.db persisted the row.
+	storeDBPath := filepath.Join(cfg.StoresDir(), "weather_log", "data.db")
+	sqlDB, err := sql.Open("sqlite", storeDBPath)
 	if err != nil {
-		t.Fatalf("open job data.db: %v", err)
+		t.Fatalf("open store data.db: %v", err)
 	}
 	defer sqlDB.Close()
 
 	var count int
 	if err := sqlDB.QueryRow("SELECT COUNT(*) FROM runs WHERE city = 'Tokyo'").Scan(&count); err != nil {
-		t.Fatalf("query job data.db: %v", err)
+		t.Fatalf("query store data.db: %v", err)
 	}
 	if count != 1 {
-		t.Errorf("job data.db count = %d, want 1", count)
+		t.Errorf("store data.db count = %d, want 1", count)
 	}
 
 	// Verify last_run.log was created.
@@ -289,13 +289,14 @@ func TestRunScriptDryRunDBProtection(t *testing.T) {
 # dependencies = []
 # ///
 import json
-import os
 import sqlite3
 import sys
 
 payload = json.load(sys.stdin)
-db_path = os.environ["JOB_DB_PATH"]
-conn = sqlite3.connect(db_path)
+st = payload["context"]["stores"]["kv_store"]
+db_path = st["path"]
+conn = sqlite3.connect(db_path, timeout=5.0)
+tables_before = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
 conn.execute("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v INTEGER)")
 row = conn.execute("SELECT v FROM kv WHERE k = 'counter'").fetchone()
 before = row[0] if row else 0
@@ -310,23 +311,25 @@ print(json.dumps({
     "data": {
         "before": before,
         "after": after,
+        "exists": st["exists"],
+        "had_table": "kv" in tables_before,
         "db_path": db_path,
         "dry_run": payload["context"]["dry_run"],
     },
 }))
 `
-	jobDir := writeJobScript(t, cfg, "db_job", "script.py", script)
-	prodDBPath := filepath.Join(jobDir, "data.db")
+	writeJobScript(t, cfg, "db_job", "script.py", script)
+	prodDBPath := filepath.Join(cfg.StoresDir(), "kv_store", "data.db")
 
 	job := JobMeta{
 		ID:             "db_job",
 		Status:         JobStatusActive,
-		UseDB:          true,
+		Stores:         []StoreAccess{{Name: "kv_store", Mode: StoreModeRW}},
 		TimeoutSeconds: 30,
 		Args:           map[string]any{"set_to": 1},
 	}
 
-	// 1. Dry-run before production DB exists should not create production data.db.
+	// 1. Dry-run before production store exists should not create production data.db.
 	res0, err := RunScript(context.Background(), cfg, job, RunScriptInput{
 		Trigger: "manual",
 		DryRun:  true,
@@ -337,8 +340,12 @@ print(json.dumps({
 	if _, err := os.Stat(prodDBPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("prod data.db should not exist after dry_run, stat err = %v", err)
 	}
+	data0 := res0.Output.Data.(map[string]any)
+	if data0["exists"] != false {
+		t.Errorf("initial dry_run exists = %v, want false", data0["exists"])
+	}
 
-	// 2. Real run seeds production DB with counter = 1.
+	// 2. Real run seeds production store with counter = 1.
 	res1, err := RunScript(context.Background(), cfg, job, RunScriptInput{
 		Trigger: "schedule",
 		DryRun:  false,
@@ -347,7 +354,8 @@ print(json.dumps({
 		t.Fatalf("real run error = %v, stderr = %s", err, res1.Stderr)
 	}
 
-	// 3. Dry-run mutates counter to 999 on temporary copy; production DB must remain 1.
+	// 3. Dry-run receives schema-only clone (table exists, zero rows -> before=0) and mutates to 999 safely;
+	// production DB must remain 1.
 	res2, err := RunScript(context.Background(), cfg, job, RunScriptInput{
 		Trigger:      "manual",
 		DryRun:       true,
@@ -360,8 +368,11 @@ print(json.dumps({
 	if !ok {
 		t.Fatalf("unexpected data type: %T", res2.Output.Data)
 	}
-	if int(data["before"].(float64)) != 1 || int(data["after"].(float64)) != 999 {
-		t.Errorf("dry_run data = %+v, want before=1 after=999", data)
+	if data["exists"] != true || data["had_table"] != true {
+		t.Errorf("expected schema-only clone to preserve table kv: %+v", data)
+	}
+	if int(data["before"].(float64)) != 0 || int(data["after"].(float64)) != 999 {
+		t.Errorf("dry_run data = %+v, want before=0 (schema-only, zero rows) and after=999", data)
 	}
 	if data["dry_run"] != true {
 		t.Errorf("context.dry_run = %v, want true", data["dry_run"])
@@ -390,25 +401,35 @@ print(json.dumps({
 	}
 }
 
-func TestRunScriptDryRunRelativeDBPath(t *testing.T) {
+func TestRunScriptProductionROSnapshotIsolation(t *testing.T) {
 	cfg := setupTestEnv(t)
-	job := JobMeta{ID: "relative_db", UseDB: true, TimeoutSeconds: 30}
-	jobDir := writeJobScript(t, cfg, job.ID, "script.py", `# /// script
+	job := JobMeta{
+		ID:             "ro_reader",
+		Stores:         []StoreAccess{{Name: "wal_store", Mode: StoreModeRO}},
+		TimeoutSeconds: 30,
+	}
+	writeJobScript(t, cfg, job.ID, "script.py", `# /// script
 # requires-python = ">=3.11"
 # dependencies = []
 # ///
 import json
 import sqlite3
+import sys
 
-conn = sqlite3.connect("data.db")
+payload = json.load(sys.stdin)
+st = payload["context"]["stores"]["wal_store"]
+conn = sqlite3.connect(st["path"], timeout=5.0)
 before = conn.execute("SELECT value FROM counter").fetchone()[0]
 conn.execute("UPDATE counter SET value = 999")
 conn.commit()
 after = conn.execute("SELECT value FROM counter").fetchone()[0]
 conn.close()
-print(json.dumps({"notify": False, "data": {"before": before, "after": after}}))
+print(json.dumps({"notify": False, "data": {"before": before, "after": after, "path": st["path"], "mode": st["mode"]}}))
 `)
-	prodPath := filepath.Join(jobDir, "data.db")
+	prodPath := filepath.Join(cfg.StoresDir(), "wal_store", "data.db")
+	if err := os.MkdirAll(filepath.Dir(prodPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	prod, err := sql.Open("sqlite", prodPath)
 	if err != nil {
 		t.Fatal(err)
@@ -423,17 +444,20 @@ print(json.dumps({"notify": False, "data": {"before": before, "after": after}}))
 		t.Fatalf("expected a nonempty production WAL: %v", err)
 	}
 
-	res, err := RunScript(context.Background(), cfg, job, RunScriptInput{DryRun: true})
+	res, err := RunScript(context.Background(), cfg, job, RunScriptInput{Trigger: "manual", DryRun: false})
 	if err != nil {
-		t.Fatalf("dry run failed: %v; stderr = %s", err, res.Stderr)
+		t.Fatalf("ro run failed: %v; stderr = %s", err, res.Stderr)
 	}
 	data, ok := res.Output.Data.(map[string]any)
-	if !ok || data["before"] != float64(41) || data["after"] != float64(999) {
-		t.Errorf("dry-run data = %v, want before=41 and after=999", res.Output.Data)
+	if !ok || data["before"] != float64(41) || data["after"] != float64(999) || data["mode"] != "ro" {
+		t.Errorf("ro data = %v, want before=41, after=999, mode=ro", res.Output.Data)
+	}
+	if data["path"] == prodPath {
+		t.Errorf("ro mount should never pass production DB path directly")
 	}
 	var value int
 	if err := prod.QueryRow("SELECT value FROM counter").Scan(&value); err != nil || value != 41 {
-		t.Errorf("production counter = %d, err = %v; want 41", value, err)
+		t.Errorf("production counter = %d, err = %v; want 41 (ro script must not mutate prod)", value, err)
 	}
 }
 
@@ -471,7 +495,6 @@ print(json.dumps({
 	job := JobMeta{
 		ID:             "env_check",
 		Status:         JobStatusActive,
-		UseDB:          false,
 		EnvKeys:        []string{"ALLOWED_API_KEY"},
 		TimeoutSeconds: 30,
 	}
@@ -509,7 +532,7 @@ print(json.dumps({
 		"WEBHOOK_TOKEN",
 		"ARBITRARY_PARENT_SECRET",
 		"FORBIDDEN_API_KEY",
-		"JOB_DB_PATH", // use_db is false
+		"JOB_DB_PATH", // legacy env var removed in favor of context.stores
 	}
 	for _, k := range forbidden {
 		if v, exists := envMap[k]; exists {
@@ -570,7 +593,7 @@ func TestJobMetaRoundTripAndValidation(t *testing.T) {
 			{Type: "event", Name: "home.left"},
 		},
 		Args:                   map[string]any{"city": "Tokyo"},
-		UseDB:                  false,
+		Stores:                 []StoreAccess{{Name: "weather_log", Mode: StoreModeRW}},
 		EnvKeys:                []string{"WEATHER_API_KEY"},
 		TimeoutSeconds:         30,
 		MaxConsecutiveFailures: 3,

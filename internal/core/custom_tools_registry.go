@@ -63,8 +63,8 @@ func registerCustomToolManagementTools(reg *ToolRegistry, eng *Engine) {
 			"type": "object",
 			"properties": map[string]any{
 				"tool_id":      map[string]any{"type": "string", "description": "Custom tool ID matching ^[a-z][a-z0-9_]{0,47}$ (without 'tool_' prefix)"},
-				"meta":         map[string]any{"type": "object", "description": "Optional meta.draft.json object or partial patch (name, description, status, parameters JSON Schema object, accepts_attachments, env_keys, timeout_seconds)"},
-				"script":       map[string]any{"type": "string", "description": "Optional PEP 723 Python script for script.draft.py. Reads JSON from sys.stdin ({args, context:{dry_run, attachments}}) and prints a single JSON object to stdout."},
+				"meta":         map[string]any{"type": "object", "description": "Optional meta.draft.json object or partial patch (name, description, status, parameters JSON Schema object, accepts_attachments, stores [{name, mode:'ro'|'rw'}], env_keys, timeout_seconds)"},
+				"script":       map[string]any{"type": "string", "description": "Optional PEP 723 Python script for script.draft.py. Reads JSON from sys.stdin ({args, context:{dry_run, attachments, stores}}) and prints a single JSON object to stdout."},
 				"replace_meta": map[string]any{"type": "boolean", "description": "If true, replace meta.draft.json instead of merging into existing tool metadata (default false)"},
 			},
 			"required": []string{"tool_id"},
@@ -287,6 +287,7 @@ func toolListCustomTools(eng *Engine) (map[string]any, error) {
 			"status":              meta.Status,
 			"parameters":          meta.Parameters,
 			"accepts_attachments": meta.AcceptsAttachments,
+			"stores":              meta.Stores,
 			"env_keys":            meta.EnvKeys,
 			"timeout_seconds":     meta.TimeoutSeconds,
 			"has_draft":           hasDraft,
@@ -363,8 +364,9 @@ func toolSaveCustomToolDraft(eng *Engine, args map[string]any) (map[string]any, 
 	}
 
 	effectiveAcceptsAtt := resolveEffectiveToolAcceptsAttachments(eng, toolID, metaPatch, replaceMeta)
+	effectiveStores := resolveEffectiveToolStores(eng, toolID, metaPatch, replaceMeta)
 	if scriptPtr != nil {
-		if err := validateCustomToolScript(effectiveAcceptsAtt, *scriptPtr); err != nil {
+		if err := validateCustomToolScript(effectiveAcceptsAtt, effectiveStores, *scriptPtr); err != nil {
 			return nil, err
 		}
 	}
@@ -383,7 +385,7 @@ func toolSaveCustomToolDraft(eng *Engine, args map[string]any) (map[string]any, 
 	}
 	if scriptPtr == nil {
 		if existingScript, ok := readEffectiveCustomToolScript(eng, toolID); ok {
-			if err := validateCustomToolScript(savedMeta.AcceptsAttachments, existingScript); err != nil {
+			if err := validateCustomToolScript(savedMeta.AcceptsAttachments, savedMeta.Stores, existingScript); err != nil {
 				resp["warnings"] = []string{err.Error()}
 			}
 		}
@@ -458,11 +460,11 @@ func toolDryRunCustomTool(ctx context.Context, eng *Engine, args map[string]any)
 	return redactToolOutput(eng, out), nil
 }
 
-func validateCustomToolScript(acceptsAttachments bool, script string) error {
+func validateCustomToolScript(acceptsAttachments bool, stores []StoreAccess, script string) error {
 	for _, badEnv := range nonexistentJobEnvVars {
 		if strings.Contains(script, badEnv) {
 			return fmt.Errorf(
-				"script references non-existent environment variable %q; roboluked passes args and context via sys.stdin JSON: payload = json.load(sys.stdin); args = payload.get('args', {}); ctx = payload.get('context', {})",
+				"script references non-existent environment variable %q; roboluked passes args, context, attachments, and stores via sys.stdin JSON: payload = json.load(sys.stdin); args = payload.get('args', {}); ctx = payload.get('context', {})",
 				badEnv,
 			)
 		}
@@ -477,6 +479,12 @@ func validateCustomToolScript(acceptsAttachments bool, script string) error {
 		if !strings.Contains(script, "dry_run") {
 			return errors.New("tool sets accepts_attachments=true, but script does not check context['dry_run']; during dry_run attachments are not mounted (available=False), so handle `payload['context'].get('dry_run')` cleanly")
 		}
+	}
+	if len(stores) == 0 && scriptReferencesContextStores(script) {
+		return errors.New("script reads context['stores'], but meta.stores is empty; declare top-level meta.stores: [{\"name\":\"...\",\"mode\":\"ro\"|\"rw\"}] so roboluked mounts the SQLite store")
+	}
+	if len(stores) > 0 && !strings.Contains(script, "stdin") {
+		return errors.New("tool declares stores, but script does not read sys.stdin; read input via `payload = json.load(sys.stdin)` and use `payload['context']['stores'][name]['path']`")
 	}
 	return nil
 }
@@ -495,7 +503,35 @@ func validateSavedToolDraftBeforeApproval(eng *Engine, toolID string) error {
 		meta = m
 	}
 	if script, ok := readEffectiveCustomToolScript(eng, toolID); ok {
-		return validateCustomToolScript(meta.AcceptsAttachments, script)
+		return validateCustomToolScript(meta.AcceptsAttachments, meta.Stores, script)
+	}
+	return nil
+}
+
+func resolveEffectiveToolStores(eng *Engine, toolID string, metaPatch map[string]any, replaceMeta bool) []StoreAccess {
+	if metaPatch != nil {
+		if raw, exists := metaPatch["stores"]; exists {
+			var parsed []StoreAccess
+			if err := decodePatchField("stores", raw, &parsed); err == nil {
+				return parsed
+			}
+			return nil
+		}
+		if replaceMeta {
+			return nil
+		}
+	}
+	dir, err := eng.CustomTools().ToolDir(toolID)
+	if err != nil {
+		return nil
+	}
+	if fileExists(filepath.Join(dir, "meta.draft.json")) {
+		if m, err := LoadToolMeta(filepath.Join(dir, "meta.draft.json")); err == nil {
+			return m.Stores
+		}
+	}
+	if m, err := eng.CustomTools().GetTool(toolID); err == nil {
+		return m.Stores
 	}
 	return nil
 }

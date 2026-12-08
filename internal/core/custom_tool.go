@@ -43,6 +43,7 @@ type ToolMeta struct {
 	Status             ToolStatus     `json:"status"`
 	Parameters         map[string]any `json:"parameters,omitempty"`
 	AcceptsAttachments bool           `json:"accepts_attachments,omitempty"`
+	Stores             []StoreAccess  `json:"stores,omitempty"`
 	EnvKeys            []string       `json:"env_keys"`
 	TimeoutSeconds     int            `json:"timeout_seconds"`
 	CreatedAt          time.Time      `json:"created_at"`

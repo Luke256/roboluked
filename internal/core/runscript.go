@@ -3,20 +3,16 @@ package core
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
-
-	"modernc.org/sqlite"
 
 	"roboluked/internal/config"
 )
@@ -59,11 +55,12 @@ type ScriptInput struct {
 
 // ScriptContext is the "context" object passed to the script on stdin.
 type ScriptContext struct {
-	Trigger      string             `json:"trigger"`
-	EventName    string             `json:"event_name"`
-	EventPayload any                `json:"event_payload"`
-	DryRun       bool               `json:"dry_run"`
-	Attachments  []ScriptAttachment `json:"attachments,omitempty"`
+	Trigger      string                      `json:"trigger"`
+	EventName    string                      `json:"event_name"`
+	EventPayload any                         `json:"event_payload"`
+	DryRun       bool                        `json:"dry_run"`
+	Attachments  []ScriptAttachment          `json:"attachments,omitempty"`
+	Stores       map[string]ScriptStoreMount `json:"stores,omitempty"`
 }
 
 // MemoryNote represents an optional TTL memory emitted by a job script.
@@ -120,8 +117,9 @@ type RunToolInput struct {
 
 // ToolScriptContext is the "context" object passed to a custom tool script on stdin.
 type ToolScriptContext struct {
-	DryRun      bool               `json:"dry_run"`
-	Attachments []ScriptAttachment `json:"attachments,omitempty"`
+	DryRun      bool                        `json:"dry_run"`
+	Attachments []ScriptAttachment          `json:"attachments,omitempty"`
+	Stores      map[string]ScriptStoreMount `json:"stores,omitempty"`
 }
 
 // ToolScriptInput is the JSON document passed to a custom tool script on stdin.
@@ -148,11 +146,11 @@ type sandboxSpec struct {
 	idEnvName   string
 	idValue     string
 	envKeys     []string
-	useDB       bool
+	stores      []StoreAccess
 	timeoutSec  int
 	dryRun      bool
 	attachments []ScriptAttachment
-	buildStdin  func(staged []ScriptAttachment) ([]byte, error)
+	buildStdin  func(stagedAtts []ScriptAttachment, stagedStores map[string]ScriptStoreMount) ([]byte, error)
 }
 
 type sandboxResult struct {
@@ -197,11 +195,11 @@ func RunScript(ctx context.Context, cfg *config.Config, job JobMeta, input RunSc
 		idEnvName:   "JOB_ID",
 		idValue:     job.ID,
 		envKeys:     job.EnvKeys,
-		useDB:       job.UseDB,
+		stores:      job.Stores,
 		timeoutSec:  job.TimeoutSeconds,
 		dryRun:      input.DryRun,
 		attachments: input.Attachments,
-		buildStdin: func(staged []ScriptAttachment) ([]byte, error) {
+		buildStdin: func(stagedAtts []ScriptAttachment, stagedStores map[string]ScriptStoreMount) ([]byte, error) {
 			return json.Marshal(ScriptInput{
 				Args: args,
 				Context: ScriptContext{
@@ -209,7 +207,8 @@ func RunScript(ctx context.Context, cfg *config.Config, job JobMeta, input RunSc
 					EventName:    input.EventName,
 					EventPayload: input.EventPayload,
 					DryRun:       input.DryRun,
-					Attachments:  staged,
+					Attachments:  stagedAtts,
+					Stores:       stagedStores,
 				},
 			})
 		},
@@ -269,16 +268,17 @@ func RunToolScript(ctx context.Context, cfg *config.Config, tool ToolMeta, input
 		idEnvName:   "TOOL_ID",
 		idValue:     tool.ID,
 		envKeys:     tool.EnvKeys,
-		useDB:       false,
+		stores:      tool.Stores,
 		timeoutSec:  tool.TimeoutSeconds,
 		dryRun:      input.DryRun,
 		attachments: input.Attachments,
-		buildStdin: func(staged []ScriptAttachment) ([]byte, error) {
+		buildStdin: func(stagedAtts []ScriptAttachment, stagedStores map[string]ScriptStoreMount) ([]byte, error) {
 			return json.Marshal(ToolScriptInput{
 				Args: args,
 				Context: ToolScriptContext{
 					DryRun:      input.DryRun,
-					Attachments: staged,
+					Attachments: stagedAtts,
+					Stores:      stagedStores,
 				},
 			})
 		},
@@ -350,21 +350,12 @@ func runPythonSandbox(ctx context.Context, cfg *config.Config, spec sandboxSpec)
 		return sandboxResult{}, fmt.Errorf("create isolated home dir: %w", err)
 	}
 
-	var jobDBPath string
-	if spec.useDB {
-		prodDBPath := filepath.Join(spec.workDir, "data.db")
-		if spec.dryRun {
-			tmpDBPath := filepath.Join(runTmpDir, "data.db")
-			if err := snapshotSQLiteIfExists(ctx, prodDBPath, tmpDBPath); err != nil {
-				return sandboxResult{}, fmt.Errorf("prepare dry-run db copy: %w", err)
-			}
-			jobDBPath = tmpDBPath
-		} else {
-			jobDBPath = prodDBPath
-		}
+	ctxStores, rwStoreDirs, err := stageScriptStores(ctx, cfg, runTmpDir, spec.dryRun, spec.stores)
+	if err != nil {
+		return sandboxResult{}, err
 	}
 
-	env, err := buildWhitelistedEnv(cfg, spec.idEnvName, spec.idValue, spec.envKeys, spec.useDB, homeDir, runTmpDir, uvCacheDir, jobDBPath)
+	env, err := buildWhitelistedEnv(cfg, spec.idEnvName, spec.idValue, spec.envKeys, homeDir, runTmpDir, uvCacheDir)
 	if err != nil {
 		return sandboxResult{}, err
 	}
@@ -374,7 +365,7 @@ func runPythonSandbox(ctx context.Context, cfg *config.Config, spec sandboxSpec)
 		return sandboxResult{}, err
 	}
 
-	stdinBytes, err := spec.buildStdin(ctxAttachments)
+	stdinBytes, err := spec.buildStdin(ctxAttachments, ctxStores)
 	if err != nil {
 		return sandboxResult{}, fmt.Errorf("marshal stdin payload: %w", err)
 	}
@@ -397,15 +388,12 @@ func runPythonSandbox(ctx context.Context, cfg *config.Config, spec sandboxSpec)
 	stderrBuf := newLimitedBuffer(maxOutputBytes)
 
 	creds := resolveSandboxCreds(cfg)
-	if err := prepareSandboxExecution(creds, runTmpDir, uvCacheDir, spec.workDir, spec.scriptPath, spec.useDB, spec.dryRun); err != nil {
+	if err := prepareSandboxExecution(creds, runTmpDir, uvCacheDir, spec.workDir, spec.scriptPath, rwStoreDirs); err != nil {
 		return sandboxResult{}, fmt.Errorf("prepare sandbox: %w", err)
 	}
 
 	cmd := exec.CommandContext(runCtx, "uv", "run", "--no-project", "--quiet", spec.scriptPath)
 	cmd.Dir = runTmpDir
-	if spec.useDB && !spec.dryRun {
-		cmd.Dir = spec.workDir
-	}
 	cmd.Env = env
 	cmd.Stdin = bytes.NewReader(stdinBytes)
 	cmd.Stdout = stdoutBuf
@@ -414,6 +402,7 @@ func runPythonSandbox(ctx context.Context, cfg *config.Config, spec sandboxSpec)
 	start := time.Now()
 	runErr := runProcess(cmd, creds)
 	duration := time.Since(start)
+	finalizeSandboxStoreOwnership(creds, rwStoreDirs)
 
 	res := sandboxResult{
 		stdoutBytes:     stdoutBuf.Bytes(),
@@ -454,7 +443,7 @@ func runPythonSandbox(ctx context.Context, cfg *config.Config, spec sandboxSpec)
 	return res, nil
 }
 
-func buildWhitelistedEnv(cfg *config.Config, idEnvName, idValue string, envKeys []string, useDB bool, homeDir, runTmpDir, uvCacheDir, jobDBPath string) ([]string, error) {
+func buildWhitelistedEnv(cfg *config.Config, idEnvName, idValue string, envKeys []string, homeDir, runTmpDir, uvCacheDir string) ([]string, error) {
 	tz := cfg.Timezone
 	if strings.TrimSpace(tz) == "" {
 		tz = "UTC"
@@ -484,10 +473,6 @@ func buildWhitelistedEnv(cfg *config.Config, idEnvName, idValue string, envKeys 
 		if sysRoot := os.Getenv("SYSTEMROOT"); sysRoot != "" {
 			env = append(env, "SYSTEMROOT="+sysRoot)
 		}
-	}
-
-	if useDB && jobDBPath != "" {
-		env = append(env, "JOB_DB_PATH="+jobDBPath)
 	}
 
 	if len(envKeys) > 0 {
@@ -521,35 +506,75 @@ func buildWhitelistedEnv(cfg *config.Config, idEnvName, idValue string, envKeys 
 	return env, nil
 }
 
-func snapshotSQLiteIfExists(ctx context.Context, srcPath, dstPath string) error {
-	if _, err := os.Stat(srcPath); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
-	srcURI := url.URL{Scheme: "file", Path: filepath.ToSlash(srcPath), OmitHost: true, RawQuery: "mode=ro&_pragma=busy_timeout(5000)"}
-	source, err := sql.Open("sqlite", srcURI.String())
+func stageScriptStores(ctx context.Context, cfg *config.Config, runTmpDir string, dryRun bool, stores []StoreAccess) (map[string]ScriptStoreMount, []string, error) {
+	validated, err := ValidateStoreAccesses(stores)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
-	defer source.Close()
+	if len(validated) == 0 {
+		return nil, nil, nil
+	}
+	storesRoot, err := filepath.Abs(cfg.StoresDir())
+	if err != nil {
+		return nil, nil, fmt.Errorf("resolve stores_dir: %w", err)
+	}
 
-	conn, err := source.Conn(ctx)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	return conn.Raw(func(driverConn any) error {
-		backup, err := driverConn.(interface {
-			NewBackup(string) (*sqlite.Backup, error)
-		}).NewBackup(dstPath)
-		if err != nil {
-			return err
+	tmpStoresRoot := filepath.Join(runTmpDir, "stores")
+	mounts := make(map[string]ScriptStoreMount, len(validated))
+	var rwStoreDirs []string
+
+	for _, st := range validated {
+		prodDir := filepath.Join(storesRoot, st.Name)
+		prodDBPath := filepath.Join(prodDir, "data.db")
+
+		switch {
+		case dryRun:
+			// Dry-run clones schema only (zero rows) so unapproved scripts can validate SQL
+			// against real table definitions without reading or mutating production data.
+			tmpDBPath := filepath.Join(tmpStoresRoot, st.Name+".db")
+			if err := os.MkdirAll(tmpStoresRoot, 0o700); err != nil {
+				return nil, nil, fmt.Errorf("create dry-run stores dir: %w", err)
+			}
+			exists, err := cloneSQLiteSchemaIfExists(ctx, prodDBPath, tmpDBPath)
+			if err != nil {
+				return nil, nil, fmt.Errorf("prepare dry-run schema clone for store %q: %w", st.Name, err)
+			}
+			mounts[st.Name] = ScriptStoreMount{
+				Path:   tmpDBPath,
+				Mode:   st.Mode,
+				Exists: exists,
+			}
+
+		case st.Mode == StoreModeRO:
+			// Production read-only mounts receive an isolated online Backup API snapshot in runTmpDir.
+			// This guarantees zero mutation of production DBs on every OS and avoids WAL -shm issues.
+			tmpDBPath := filepath.Join(tmpStoresRoot, st.Name+".db")
+			if err := os.MkdirAll(tmpStoresRoot, 0o700); err != nil {
+				return nil, nil, fmt.Errorf("create ro stores dir: %w", err)
+			}
+			exists, err := snapshotSQLiteIfExists(ctx, prodDBPath, tmpDBPath)
+			if err != nil {
+				return nil, nil, fmt.Errorf("prepare ro snapshot for store %q: %w", st.Name, err)
+			}
+			mounts[st.Name] = ScriptStoreMount{
+				Path:   tmpDBPath,
+				Mode:   StoreModeRO,
+				Exists: exists,
+			}
+
+		case st.Mode == StoreModeRW:
+			if err := ensureStoreDB(ctx, prodDBPath); err != nil {
+				return nil, nil, fmt.Errorf("prepare rw store %q: %w", st.Name, err)
+			}
+			rwStoreDirs = append(rwStoreDirs, prodDir)
+			mounts[st.Name] = ScriptStoreMount{
+				Path:   prodDBPath,
+				Mode:   StoreModeRW,
+				Exists: true,
+			}
 		}
-		_, err = backup.Step(-1)
-		return errors.Join(err, backup.Finish())
-	})
+	}
+	return mounts, rwStoreDirs, nil
 }
 
 func writeLastRunLog(logPath string, res RunScriptResult) error {

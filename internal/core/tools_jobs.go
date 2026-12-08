@@ -51,7 +51,7 @@ func toolListJobs(eng *Engine) (map[string]any, error) {
 			"status":           meta.Status,
 			"triggers":         meta.Triggers,
 			"args":             meta.Args,
-			"use_db":           meta.UseDB,
+			"stores":           meta.Stores,
 			"env_keys":         meta.EnvKeys,
 			"attachment_ids":   meta.AttachmentIDs,
 			"allowed_channels": meta.AllowedChannels,
@@ -134,11 +134,12 @@ func toolSaveDraft(eng *Engine, args map[string]any) (map[string]any, error) {
 
 	effectiveAttIDs := resolveEffectiveDraftAttachmentIDs(eng, jobID, metaPatch, replaceMeta)
 	effectiveArgs := resolveEffectiveDraftArgs(eng, jobID, metaPatch, replaceMeta)
+	effectiveStores := resolveEffectiveDraftStores(eng, jobID, metaPatch, replaceMeta)
 	if err := validateAgentDraftArgs(effectiveAttIDs, effectiveArgs); err != nil {
 		return nil, err
 	}
 	if scriptPtr != nil {
-		if err := validateAgentDraftScript(effectiveAttIDs, *scriptPtr); err != nil {
+		if err := validateAgentDraftScript(effectiveAttIDs, effectiveStores, *scriptPtr); err != nil {
 			return nil, err
 		}
 	}
@@ -156,7 +157,7 @@ func toolSaveDraft(eng *Engine, args map[string]any) (map[string]any, error) {
 	}
 	if scriptPtr == nil {
 		if existingScript, ok := readEffectiveJobScript(eng, jobID); ok {
-			if err := validateAgentDraftScript(savedMeta.AttachmentIDs, existingScript); err != nil {
+			if err := validateAgentDraftScript(savedMeta.AttachmentIDs, savedMeta.Stores, existingScript); err != nil {
 				resp["warnings"] = []string{err.Error()}
 			}
 		}
@@ -262,6 +263,7 @@ func toolDryRun(ctx context.Context, eng *Engine, args map[string]any) (map[stri
 var nonexistentJobEnvVars = []string{
 	"JOB_CONTEXT",
 	"JOB_ARGS",
+	"JOB_DB_PATH",
 	"JOB_ATTACHMENTS",
 	"JOB_ATTACHMENTS_JSON",
 	"ATTACHMENT_PATH",
@@ -275,8 +277,24 @@ var attachmentContextRefPatterns = []string{
 	`.get('attachments'`,
 }
 
+var storeContextRefPatterns = []string{
+	`["stores"]`,
+	`['stores']`,
+	`.get("stores"`,
+	`.get('stores'`,
+}
+
 func scriptReferencesContextAttachments(script string) bool {
 	for _, pat := range attachmentContextRefPatterns {
+		if strings.Contains(script, pat) {
+			return true
+		}
+	}
+	return false
+}
+
+func scriptReferencesContextStores(script string) bool {
+	for _, pat := range storeContextRefPatterns {
 		if strings.Contains(script, pat) {
 			return true
 		}
@@ -306,11 +324,11 @@ func validateAgentDraftArgs(attachmentIDs []string, args map[string]any) error {
 	return nil
 }
 
-func validateAgentDraftScript(attachmentIDs []string, script string) error {
+func validateAgentDraftScript(attachmentIDs []string, stores []StoreAccess, script string) error {
 	for _, badEnv := range nonexistentJobEnvVars {
 		if strings.Contains(script, badEnv) {
 			return fmt.Errorf(
-				"script references non-existent environment variable %q; roboluked passes args, context, and attachments via sys.stdin JSON: payload = json.load(sys.stdin); ctx = payload.get('context', {}); atts = ctx.get('attachments', [])",
+				"script references non-existent environment variable %q; roboluked passes args, context, attachments, and stores via sys.stdin JSON: payload = json.load(sys.stdin); ctx = payload.get('context', {}); stores = ctx.get('stores', {})",
 				badEnv,
 			)
 		}
@@ -325,6 +343,12 @@ func validateAgentDraftScript(attachmentIDs []string, script string) error {
 		if !strings.Contains(script, "dry_run") {
 			return errors.New("job declares attachment_ids, but script does not check context['dry_run']; during dry_run attachments are not mounted (available=False), so return early with notify=false when `payload['context'].get('dry_run')` is True")
 		}
+	}
+	if len(stores) == 0 && scriptReferencesContextStores(script) {
+		return errors.New("script reads context['stores'], but meta.stores is empty; declare top-level meta.stores: [{\"name\":\"...\",\"mode\":\"ro\"|\"rw\"}] so roboluked mounts the SQLite store")
+	}
+	if len(stores) > 0 && !strings.Contains(script, "stdin") {
+		return errors.New("job declares stores, but script does not read sys.stdin; read input via `payload = json.load(sys.stdin)` and use `payload['context']['stores'][name]['path']`")
 	}
 	return nil
 }
@@ -346,7 +370,35 @@ func validateSavedDraftBeforeApproval(eng *Engine, jobID string) error {
 		return err
 	}
 	if script, ok := readEffectiveJobScript(eng, jobID); ok {
-		return validateAgentDraftScript(meta.AttachmentIDs, script)
+		return validateAgentDraftScript(meta.AttachmentIDs, meta.Stores, script)
+	}
+	return nil
+}
+
+func resolveEffectiveDraftStores(eng *Engine, jobID string, metaPatch map[string]any, replaceMeta bool) []StoreAccess {
+	if metaPatch != nil {
+		if raw, exists := metaPatch["stores"]; exists {
+			var parsed []StoreAccess
+			if err := decodePatchField("stores", raw, &parsed); err == nil {
+				return parsed
+			}
+			return nil
+		}
+		if replaceMeta {
+			return nil
+		}
+	}
+	dir, err := eng.Jobs().JobDir(jobID)
+	if err != nil {
+		return nil
+	}
+	if fileExists(filepath.Join(dir, "meta.draft.json")) {
+		if m, err := LoadJobMeta(filepath.Join(dir, "meta.draft.json")); err == nil {
+			return m.Stores
+		}
+	}
+	if m, err := eng.Jobs().GetJob(jobID); err == nil {
+		return m.Stores
 	}
 	return nil
 }

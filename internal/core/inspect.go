@@ -71,7 +71,6 @@ type JobFileFlags struct {
 	HasDraftScript bool `json:"has_draft_script"`
 	HasPrev        bool `json:"has_prev"`
 	HasLastRunLog  bool `json:"has_last_run_log"`
-	HasDataDB      bool `json:"has_data_db"`
 }
 
 // JobFileFlags inspects which auxiliary files exist in jobs/<jobID>/.
@@ -88,7 +87,6 @@ func (e *Engine) JobFileFlags(jobID string) JobFileFlags {
 		HasDraftScript: fileExists(filepath.Join(dir, "script.draft.py")),
 		HasPrev:        fileExists(filepath.Join(dir, "meta.json.prev")) || fileExists(filepath.Join(dir, "script.py.prev")),
 		HasLastRunLog:  fileExists(filepath.Join(dir, "last_run.log")),
-		HasDataDB:      fileExists(filepath.Join(dir, "data.db")),
 	}
 }
 
@@ -105,8 +103,6 @@ type JobFilesSnapshot struct {
 	PrevScript     string   `json:"prev_script,omitempty"`
 	HasLastRunLog  bool     `json:"has_last_run_log"`
 	LastRunLog     string   `json:"last_run_log,omitempty"`
-	HasDataDB      bool     `json:"has_data_db"`
-	DataDBBytes    int64    `json:"data_db_bytes,omitempty"`
 	IsRunning      bool     `json:"is_running"`
 }
 
@@ -149,10 +145,6 @@ func (e *Engine) InspectJobFiles(jobID string) (JobFilesSnapshot, error) {
 	if txt, ok := e.readRedactedFile(filepath.Join(dir, "last_run.log"), maxInspectFileBytes); ok {
 		snap.HasLastRunLog = true
 		snap.LastRunLog = txt
-	}
-	if info, err := os.Stat(filepath.Join(dir, "data.db")); err == nil && !info.IsDir() {
-		snap.HasDataDB = true
-		snap.DataDBBytes = info.Size()
 	}
 	return snap, nil
 }

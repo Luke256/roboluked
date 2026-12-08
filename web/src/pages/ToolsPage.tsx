@@ -62,7 +62,7 @@ export function ToolsPage() {
                 <th>Tool ID / 関数名</th>
                 <th>状態</th>
                 <th>説明</th>
-                <th>添付 / Env</th>
+                <th>添付 / ストア / Env</th>
                 <th>操作</th>
               </tr>
             </thead>
@@ -108,6 +108,21 @@ export function ToolsPage() {
                         <Show when={t.accepts_attachments}>
                           <span class="badge badge-accent">attachments</span>{" "}
                         </Show>
+                        <For each={t.stores || []}>
+                          {(st) => (
+                            <>
+                              <a
+                                href={`#/stores/${encodeURIComponent(st.name)}`}
+                                class={[
+                                  "badge",
+                                  st.mode === "rw" ? "badge-warn" : "badge-accent",
+                                ]}
+                              >
+                                {st.name}:{st.mode}
+                              </a>{" "}
+                            </>
+                          )}
+                        </For>
                         <For each={t.env_keys || []}>
                           {(k) => (
                             <>

@@ -45,7 +45,7 @@ RUN groupadd --gid 10001 --system runner \
     && useradd --uid 10001 --gid 10001 --system --no-create-home --shell /usr/sbin/nologin runner
 
 WORKDIR /app
-RUN mkdir -p /app/data /app/jobs /app/uv-cache /app/tools \
+RUN mkdir -p /app/data /app/jobs /app/uv-cache /app/tools /app/stores \
     && chown runner:runner /app/uv-cache
 
 COPY --from=builder /out/roboluked /app/roboluked

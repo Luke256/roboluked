@@ -1,4 +1,4 @@
-import { Show, createEffect, createSignal, useContext } from "solid-js";
+import { For, Show, createEffect, createSignal, useContext } from "solid-js";
 import { apiFetch } from "../api/client.ts";
 import type { ToolDetailResponse } from "../api/types.ts";
 import { StatusBadge } from "../components/Badges.tsx";
@@ -174,9 +174,32 @@ export function ToolDetailPage(props: { toolID: string }) {
                       </div>
                     </div>
                     <div>
-                      <div class="kv-label">EnvKeys</div>
+                      <div class="kv-label">データストア / EnvKeys</div>
                       <div class="kv-val mono">
-                        {(meta().env_keys?.length ?? 0) > 0 ? meta().env_keys!.join(", ") : "なし"}
+                        <Show
+                          when={(meta().stores?.length ?? 0) > 0}
+                          fallback={<span>ストアなし</span>}
+                        >
+                          <For each={meta().stores}>
+                            {(st) => (
+                              <>
+                                <a
+                                  href={`#/stores/${encodeURIComponent(st.name)}`}
+                                  class={[
+                                    "badge",
+                                    st.mode === "rw" ? "badge-warn" : "badge-accent",
+                                  ]}
+                                >
+                                  {st.name}:{st.mode}
+                                </a>{" "}
+                              </>
+                            )}
+                          </For>
+                        </Show>
+                        {" · "}
+                        {(meta().env_keys?.length ?? 0) > 0
+                          ? meta().env_keys!.join(", ")
+                          : "envなし"}
                       </div>
                     </div>
                   </div>

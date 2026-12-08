@@ -1498,7 +1498,6 @@ print(json.dumps({"notify": True, "mode": "direct", "message": f"{city}:{has_key
 		Status:                 JobStatusActive,
 		Triggers:               []Trigger{{Type: "schedule", Expr: "0 7 * * *"}},
 		Args:                   map[string]any{"city": "Tokyo"},
-		UseDB:                  false,
 		EnvKeys:                []string{"WEATHER_API_KEY"},
 		TimeoutSeconds:         30,
 		MaxConsecutiveFailures: 3,

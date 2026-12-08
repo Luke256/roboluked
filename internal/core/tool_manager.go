@@ -136,6 +136,11 @@ func (tm *CustomToolManager) SaveTool(meta ToolMeta) (ToolMeta, error) {
 		return ToolMeta{}, err
 	}
 	meta.EnvKeys = envKeys
+	stores, err := ValidateStoreAccesses(meta.Stores)
+	if err != nil {
+		return ToolMeta{}, err
+	}
+	meta.Stores = stores
 	params, err := NormalizeToolParameters(meta.Parameters)
 	if err != nil {
 		return ToolMeta{}, err
@@ -250,6 +255,17 @@ func (tm *CustomToolManager) SaveDraftPatch(toolID string, metaPatch map[string]
 				}
 				merged.AcceptsAttachments = v
 				changedFields = append(changedFields, "accepts_attachments")
+			case "stores":
+				if rawVal == nil {
+					merged.Stores = nil
+				} else {
+					var v []StoreAccess
+					if err := decodePatchField(key, rawVal, &v); err != nil {
+						return ToolMeta{}, nil, err
+					}
+					merged.Stores = v
+				}
+				changedFields = append(changedFields, "stores")
 			case "env_keys":
 				var v []string
 				if err := decodePatchField(key, rawVal, &v); err != nil {
@@ -282,6 +298,11 @@ func (tm *CustomToolManager) SaveDraftPatch(toolID string, metaPatch map[string]
 			return ToolMeta{}, nil, err
 		}
 		merged.EnvKeys = envKeys
+		stores, err := ValidateStoreAccesses(merged.Stores)
+		if err != nil {
+			return ToolMeta{}, nil, err
+		}
+		merged.Stores = stores
 		params, err := NormalizeToolParameters(merged.Parameters)
 		if err != nil {
 			return ToolMeta{}, nil, err
@@ -406,6 +427,11 @@ func (tm *CustomToolManager) PromoteDraft(ctx context.Context, requestID, resolv
 			return ToolMeta{}, fmt.Errorf("validate draft env_keys: %w", err)
 		}
 		draftMeta.EnvKeys = envKeys
+		stores, err := ValidateStoreAccesses(draftMeta.Stores)
+		if err != nil {
+			return ToolMeta{}, fmt.Errorf("validate draft stores: %w", err)
+		}
+		draftMeta.Stores = stores
 		params, err := NormalizeToolParameters(draftMeta.Parameters)
 		if err != nil {
 			return ToolMeta{}, fmt.Errorf("validate draft parameters: %w", err)
@@ -574,6 +600,9 @@ func (tm *CustomToolManager) buildDraftChangeSummary(dir string, hasMetaDraft, h
 				if draftMeta.AcceptsAttachments {
 					summary.Changes = append(summary.Changes, "accepts_attachments: true (添付ファイル受け渡し可)")
 				}
+				if len(draftMeta.Stores) > 0 {
+					summary.Changes = append(summary.Changes, "stores: "+formatStoreAccessesWithNewFlag(draftMeta.Stores, tm.cfg.StoresDir()))
+				}
 				if len(draftMeta.EnvKeys) > 0 {
 					summary.Changes = append(summary.Changes, "env_keys: "+strings.Join(draftMeta.EnvKeys, ", "))
 				}
@@ -592,6 +621,11 @@ func (tm *CustomToolManager) buildDraftChangeSummary(dir string, hasMetaDraft, h
 				}
 				if prodMeta.AcceptsAttachments != draftMeta.AcceptsAttachments {
 					summary.Changes = append(summary.Changes, fmt.Sprintf("accepts_attachments: %t -> %t", prodMeta.AcceptsAttachments, draftMeta.AcceptsAttachments))
+				}
+				if !equalStoreAccesses(prodMeta.Stores, draftMeta.Stores) {
+					summary.Changes = append(summary.Changes, fmt.Sprintf("stores: [%s] -> [%s]",
+						FormatStoreAccessesSummary(prodMeta.Stores),
+						formatStoreAccessesWithNewFlag(draftMeta.Stores, tm.cfg.StoresDir())))
 				}
 				if !equalStringSlices(prodMeta.EnvKeys, draftMeta.EnvKeys) {
 					summary.Changes = append(summary.Changes, fmt.Sprintf("env_keys: [%s] -> [%s]", strings.Join(prodMeta.EnvKeys, ", "), strings.Join(draftMeta.EnvKeys, ", ")))

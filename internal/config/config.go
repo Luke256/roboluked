@@ -74,6 +74,7 @@ type PathsConfig struct {
 	DataDir        string `yaml:"data_dir"`
 	JobsDir        string `yaml:"jobs_dir"`
 	ToolsDir       string `yaml:"tools_dir"`
+	StoresDir      string `yaml:"stores_dir"`
 	UVCacheDir     string `yaml:"uv_cache_dir"`
 	JobSecretsFile string `yaml:"job_secrets_file"`
 }
@@ -606,9 +607,21 @@ func (c *Config) ToolsDir() string {
 	return "./tools"
 }
 
-// EnsureDirs creates runtime directories (data_dir, jobs_dir, tools_dir, uv_cache_dir, attachments_dir) if missing.
+// StoresDir returns the configured named SQLite stores directory,
+// defaulting to a "stores" sibling of jobs_dir (e.g. "./stores").
+func (c *Config) StoresDir() string {
+	if strings.TrimSpace(c.Paths.StoresDir) != "" {
+		return c.Paths.StoresDir
+	}
+	if strings.TrimSpace(c.Paths.JobsDir) != "" {
+		return filepath.Join(filepath.Dir(filepath.Clean(c.Paths.JobsDir)), "stores")
+	}
+	return "./stores"
+}
+
+// EnsureDirs creates runtime directories (data_dir, jobs_dir, tools_dir, stores_dir, uv_cache_dir, attachments_dir) if missing.
 func (c *Config) EnsureDirs() error {
-	for _, dir := range []string{c.Paths.DataDir, c.Paths.JobsDir, c.ToolsDir(), c.Paths.UVCacheDir, c.AttachmentsDir()} {
+	for _, dir := range []string{c.Paths.DataDir, c.Paths.JobsDir, c.ToolsDir(), c.StoresDir(), c.Paths.UVCacheDir, c.AttachmentsDir()} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return fmt.Errorf("create dir %q: %w", dir, err)
 		}

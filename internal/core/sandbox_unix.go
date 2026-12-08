@@ -126,6 +126,26 @@ func HardenSandboxPaths(cfg *config.Config) {
 		}
 	}
 
+	if storesDir := strings.TrimSpace(cfg.StoresDir()); storesDir != "" {
+		if entries, err := os.ReadDir(storesDir); err == nil {
+			for _, e := range entries {
+				if !e.IsDir() {
+					continue
+				}
+				sDir := filepath.Join(storesDir, e.Name())
+				inheritOwnerIfRoot(sDir)
+				_ = stripOtherPermissions(sDir)
+				for _, name := range []string{"data.db", "data.db-wal", "data.db-shm"} {
+					fp := filepath.Join(sDir, name)
+					if fileExists(fp) {
+						inheritOwnerIfRoot(fp)
+						_ = stripOtherPermissions(fp)
+					}
+				}
+			}
+		}
+	}
+
 	log.Printf("sandbox: enabled for script execution (user=%s uid=%d gid=%d)", creds.username, creds.uid, creds.gid)
 }
 
@@ -146,7 +166,7 @@ func stripOtherPermissions(path string) error {
 	return os.Chmod(path, (mode&^os.ModePerm)|newPerm)
 }
 
-func prepareSandboxExecution(creds sandboxCreds, runTmpDir, uvCacheDir, workDir, scriptPath string, useDB, dryRun bool) error {
+func prepareSandboxExecution(creds sandboxCreds, runTmpDir, uvCacheDir, workDir, scriptPath string, rwStoreDirs []string) error {
 	if !creds.enabled {
 		return nil
 	}
@@ -162,33 +182,52 @@ func prepareSandboxExecution(creds sandboxCreds, runTmpDir, uvCacheDir, workDir,
 		_ = ensurePathOwnedBy(pyDir, creds.uid, creds.gid)
 	}
 
-	// Ensure the script itself is readable (but NEVER writable) by the runner group,
+	// Ensure the script itself and its job/tool directory are readable (NEVER writable) by runner,
 	// preserving original owner so host/Arcane ownership stays intact.
+	if err := ensureGroupTraverseDir(workDir, creds.gid); err != nil {
+		return fmt.Errorf("grant workdir traverse access: %w", err)
+	}
 	if err := ensureGroupReadableFile(scriptPath, creds.gid); err != nil {
 		return fmt.Errorf("grant script read access: %w", err)
 	}
 
-	if useDB && !dryRun {
-		// Grant sticky group-rwx on the job dir so SQLite can create -wal/-shm/-journal
-		// while sticky bit prevents runner from unlinking or replacing root-owned script.py/meta.json.
-		if err := ensureStickyGroupWritableDir(workDir, creds.gid); err != nil {
-			return fmt.Errorf("prepare job dir for db access: %w", err)
+	// Grant group-rwx (0770) on declared rw store dirs and group-rw (0660) on their SQLite files,
+	// keeping host/Arcane owner intact and stripping "other" permissions.
+	for _, storeDir := range rwStoreDirs {
+		if err := ensureStoreDirGroupWritable(storeDir, creds.gid); err != nil {
+			return fmt.Errorf("prepare store dir %q for rw access: %w", filepath.Base(storeDir), err)
 		}
-		prodDB := filepath.Join(workDir, "data.db")
+		prodDB := filepath.Join(storeDir, "data.db")
 		for _, dbFile := range []string{prodDB, prodDB + "-wal", prodDB + "-shm"} {
 			if fileExists(dbFile) {
-				if err := ensureGroupWritableFile(dbFile, creds.gid); err != nil {
-					return fmt.Errorf("grant db access on %q: %w", filepath.Base(dbFile), err)
+				if err := ensureStoreFileGroupWritable(dbFile, creds.gid); err != nil {
+					return fmt.Errorf("grant store db access on %q: %w", filepath.Base(dbFile), err)
 				}
 			}
-		}
-	} else {
-		if err := ensureGroupTraverseDir(workDir, creds.gid); err != nil {
-			return fmt.Errorf("grant workdir traverse access: %w", err)
 		}
 	}
 
 	return nil
+}
+
+// finalizeSandboxStoreOwnership restores inherited host/Arcane non-root UID on SQLite files
+// created by runner (such as -wal/-shm) while preserving runner group rw access (0660).
+func finalizeSandboxStoreOwnership(creds sandboxCreds, rwStoreDirs []string) {
+	if !creds.enabled || len(rwStoreDirs) == 0 {
+		return
+	}
+	for _, storeDir := range rwStoreDirs {
+		prodDB := filepath.Join(storeDir, "data.db")
+		for _, dbFile := range []string{prodDB, prodDB + "-wal", prodDB + "-shm"} {
+			if !fileExists(dbFile) {
+				continue
+			}
+			if uid, _, ok := ancestorNonRootOwner(storeDir); ok {
+				_ = os.Lchown(dbFile, uid, int(creds.gid))
+			}
+			_ = ensureStoreFileGroupWritable(dbFile, creds.gid)
+		}
+	}
 }
 
 func ensurePathOwnedBy(path string, uid, gid uint32) error {
@@ -241,7 +280,7 @@ func ensureGroupReadableFile(path string, gid uint32) error {
 	return os.Chmod(path, (mode&^os.ModePerm)|newPerm)
 }
 
-func ensureGroupWritableFile(path string, gid uint32) error {
+func ensureStoreFileGroupWritable(path string, gid uint32) error {
 	info, err := os.Stat(path)
 	if err != nil {
 		return err
@@ -251,7 +290,7 @@ func ensureGroupWritableFile(path string, gid uint32) error {
 	}
 	mode := info.Mode()
 	perm := mode.Perm()
-	newPerm := perm | 0o060
+	newPerm := (perm | 0o060) &^ 0o007
 	if newPerm == perm {
 		return nil
 	}
@@ -275,7 +314,7 @@ func ensureGroupTraverseDir(dir string, gid uint32) error {
 	return os.Chmod(dir, (mode&^os.ModePerm)|newPerm)
 }
 
-func ensureStickyGroupWritableDir(dir string, gid uint32) error {
+func ensureStoreDirGroupWritable(dir string, gid uint32) error {
 	info, err := os.Stat(dir)
 	if err != nil {
 		return err
@@ -284,11 +323,12 @@ func ensureStickyGroupWritableDir(dir string, gid uint32) error {
 		return err
 	}
 	mode := info.Mode()
-	newMode := mode | os.ModeSticky | 0o070
-	if newMode == mode {
+	perm := mode.Perm()
+	newPerm := (perm | 0o070) &^ 0o007
+	if newPerm == perm {
 		return nil
 	}
-	return os.Chmod(dir, newMode)
+	return os.Chmod(dir, (mode&^os.ModePerm)|newPerm)
 }
 
 func statOwner(path string) (uid, gid int, ok bool) {

@@ -10,6 +10,8 @@ import { JobRunsPage } from "./pages/JobRunsPage.tsx";
 import { JobsPage } from "./pages/JobsPage.tsx";
 import { MemoriesPage } from "./pages/MemoriesPage.tsx";
 import { OverviewPage } from "./pages/OverviewPage.tsx";
+import { StoreDetailPage } from "./pages/StoreDetailPage.tsx";
+import { StoresPage } from "./pages/StoresPage.tsx";
 import { SystemPage } from "./pages/SystemPage.tsx";
 import { TimelinePage } from "./pages/TimelinePage.tsx";
 import { ToolDetailPage } from "./pages/ToolDetailPage.tsx";
@@ -139,6 +141,10 @@ export default function App() {
               <span class="nav-icon">⚒</span>
               <span>カスタムツール</span>
             </a>
+            <a href="#/stores" class={["nav-item", { active: route().section === "stores" }]}>
+              <span class="nav-icon">⛁</span>
+              <span>データストア</span>
+            </a>
             <a href="#/memories" class={["nav-item", { active: route().section === "memories" }]}>
               <span class="nav-icon">◎</span>
               <span>記憶・リマインダー</span>
@@ -232,6 +238,12 @@ export default function App() {
               </Match>
               <Match when={route().section === "tools"}>
                 <ToolsPage />
+              </Match>
+              <Match when={route().section === "stores" && route().id !== ""}>
+                <StoreDetailPage storeName={route().id} />
+              </Match>
+              <Match when={route().section === "stores"}>
+                <StoresPage />
               </Match>
               <Match when={route().section === "approvals"}>
                 <ApprovalsPage />

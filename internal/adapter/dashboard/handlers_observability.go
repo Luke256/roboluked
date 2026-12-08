@@ -268,6 +268,13 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	storeCount := 0
+	if s.engine.Stores() != nil {
+		if stores, err := s.engine.Stores().ListStores(ctx); err == nil {
+			storeCount = len(stores)
+		}
+	}
+
 	pendingApprovals := 0
 	pendingReminders := 0
 	activeMemories := 0
@@ -391,6 +398,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		"counts": map[string]any{
 			"jobs":              jobCounts,
 			"tools":             toolCounts,
+			"stores":            storeCount,
 			"pending_approvals": pendingApprovals,
 			"pending_reminders": pendingReminders,
 			"active_memories":   activeMemories,
@@ -464,7 +472,8 @@ func (s *Server) handleConfig(w http.ResponseWriter, _ *http.Request) {
 		"paths": map[string]any{
 			"data_dir":     cfg.Paths.DataDir,
 			"jobs_dir":     cfg.Paths.JobsDir,
-			"tools_dir":    cfg.Paths.ToolsDir,
+			"tools_dir":    cfg.ToolsDir(),
+			"stores_dir":   cfg.StoresDir(),
 			"uv_cache_dir": cfg.Paths.UVCacheDir,
 		},
 		"llm": map[string]any{

@@ -3,6 +3,7 @@ package dashboard
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	_ "modernc.org/sqlite"
 
 	"roboluked/internal/config"
 	"roboluked/internal/core"
@@ -548,5 +551,88 @@ func TestDashboardMemoriesPurgeOnActiveRead(t *testing.T) {
 	}
 	if len(remaining) != 1 || remaining[0].Content != "active fact" {
 		t.Fatalf("remaining rows = %+v, want only active fact", remaining)
+	}
+}
+
+func TestDashboardStoresEndpoints(t *testing.T) {
+	srv, eng, _, _ := setupTestDashboard(t)
+	ctx := context.Background()
+	h := srv.Handler()
+
+	// Seed a named store with a table and rows (including a secret value to verify redaction).
+	dbPath, err := eng.Stores().EnsureStore(ctx, "reading_log")
+	if err != nil {
+		t.Fatalf("EnsureStore: %v", err)
+	}
+	sdb, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open store db: %v", err)
+	}
+	if _, err := sdb.Exec(`
+		CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT NOT NULL, note TEXT);
+		INSERT INTO books (title, note) VALUES ('Go言語プログラミング', 'token=super_secret_token_999');
+		INSERT INTO books (title, note) VALUES ('SQLite詳解', '良書');
+	`); err != nil {
+		_ = sdb.Close()
+		t.Fatalf("seed store db: %v", err)
+	}
+	_ = sdb.Close()
+
+	// Reference store from a job.
+	if _, err := eng.Jobs().SaveJob(core.JobMeta{
+		ID:       "book_digest",
+		Name:     "読書まとめ",
+		Status:   core.JobStatusActive,
+		Triggers: []core.Trigger{{Type: "schedule", Expr: "0 21 * * 0"}},
+		Stores:   []core.StoreAccess{{Name: "reading_log", Mode: core.StoreModeRO}},
+	}); err != nil {
+		t.Fatalf("SaveJob: %v", err)
+	}
+
+	// 1. Update description.
+	if rr := doJSONReq(t, h, http.MethodPut, "/api/stores/reading_log", map[string]any{
+		"description": "読書ログ管理",
+	}); rr.Code != http.StatusOK {
+		t.Fatalf("PUT /api/stores/reading_log status = %d: %s", rr.Code, rr.Body.String())
+	}
+
+	// 2. List stores.
+	rr := doJSONReq(t, h, http.MethodGet, "/api/stores", nil)
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"reading_log"`) || !strings.Contains(rr.Body.String(), "読書ログ管理") {
+		t.Fatalf("GET /api/stores status = %d: %s", rr.Code, rr.Body.String())
+	}
+
+	// 3. Get store detail.
+	rr = doJSONReq(t, h, http.MethodGet, "/api/stores/reading_log", nil)
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"book_digest"`) || !strings.Contains(rr.Body.String(), `"books"`) {
+		t.Fatalf("GET /api/stores/reading_log status = %d: %s", rr.Code, rr.Body.String())
+	}
+
+	// 4. Preview table rows with pagination and secret redaction.
+	rr = doJSONReq(t, h, http.MethodGet, "/api/stores/reading_log/tables/books?limit=1&offset=0", nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET table preview status = %d: %s", rr.Code, rr.Body.String())
+	}
+	if strings.Contains(rr.Body.String(), "super_secret_token_999") {
+		t.Fatalf("table preview leaked secret: %s", rr.Body.String())
+	}
+	var preview struct {
+		RowCount  int   `json:"row_count"`
+		TotalRows int64 `json:"total_rows"`
+		HasMore   bool  `json:"has_more"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &preview); err != nil {
+		t.Fatalf("decode preview: %v", err)
+	}
+	if preview.RowCount != 1 || preview.TotalRows != 2 || !preview.HasMore {
+		t.Fatalf("unexpected preview pagination: %+v", preview)
+	}
+
+	// 5. DELETE without force fails with 409 while referenced; with force=true succeeds.
+	if rr := doJSONReq(t, h, http.MethodDelete, "/api/stores/reading_log", nil); rr.Code != http.StatusConflict {
+		t.Fatalf("DELETE referenced store status = %d, want 409: %s", rr.Code, rr.Body.String())
+	}
+	if rr := doJSONReq(t, h, http.MethodDelete, "/api/stores/reading_log?force=true", nil); rr.Code != http.StatusOK {
+		t.Fatalf("DELETE force store status = %d, want 200: %s", rr.Code, rr.Body.String())
 	}
 }

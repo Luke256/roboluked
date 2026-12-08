@@ -3,7 +3,7 @@ import { apiFetch } from "../api/client.ts";
 import type { JobDetailResponse } from "../api/types.ts";
 import { StatusBadge } from "../components/Badges.tsx";
 import { AppContext } from "../lib/appState.tsx";
-import { fmtBytes, fmtDuration, fmtJSON, fmtNum, fmtShortTime, fmtTime } from "../lib/format.ts";
+import { fmtDuration, fmtJSON, fmtNum, fmtShortTime, fmtTime } from "../lib/format.ts";
 import { navigate } from "../lib/router.ts";
 
 type JobTab = "runs" | "script" | "draft" | "log" | "meta" | "traces";
@@ -231,13 +231,28 @@ export function JobDetailPage(props: { jobID: string }) {
                       </div>
                     </div>
                     <div>
-                      <div class="kv-label">DB / EnvKeys</div>
+                      <div class="kv-label">データストア / EnvKeys</div>
                       <div class="kv-val mono">
-                        {snap().has_data_db
-                          ? `data.db (${fmtBytes(snap().data_db_bytes)})`
-                          : meta().use_db
-                            ? "use_db=true"
-                            : "DBなし"}
+                        <Show
+                          when={(meta().stores?.length ?? 0) > 0}
+                          fallback={<span>ストアなし</span>}
+                        >
+                          <For each={meta().stores}>
+                            {(st) => (
+                              <>
+                                <a
+                                  href={`#/stores/${encodeURIComponent(st.name)}`}
+                                  class={[
+                                    "badge",
+                                    st.mode === "rw" ? "badge-warn" : "badge-accent",
+                                  ]}
+                                >
+                                  {st.name}:{st.mode}
+                                </a>{" "}
+                              </>
+                            )}
+                          </For>
+                        </Show>
                         {" · "}
                         {(meta().env_keys?.length ?? 0) > 0
                           ? meta().env_keys!.join(", ")

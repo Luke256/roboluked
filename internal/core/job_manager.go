@@ -150,6 +150,11 @@ func (jm *JobManager) SaveJob(meta JobMeta) (JobMeta, error) {
 		return JobMeta{}, err
 	}
 	meta.EnvKeys = envKeys
+	stores, err := ValidateStoreAccesses(meta.Stores)
+	if err != nil {
+		return JobMeta{}, err
+	}
+	meta.Stores = stores
 	attIDs, err := ValidateAttachmentIDs(meta.AttachmentIDs)
 	if err != nil {
 		return JobMeta{}, err
@@ -226,6 +231,11 @@ func (jm *JobManager) SaveDraft(jobID string, meta *JobMeta, script *string) err
 			return err
 		}
 		m.EnvKeys = envKeys
+		stores, err := ValidateStoreAccesses(m.Stores)
+		if err != nil {
+			return err
+		}
+		m.Stores = stores
 		attIDs, err := ValidateAttachmentIDs(m.AttachmentIDs)
 		if err != nil {
 			return err
@@ -388,12 +398,16 @@ func (jm *JobManager) SaveDraftPatch(jobID string, metaPatch map[string]any, scr
 					base.Args = v
 				}
 				changedFields = append(changedFields, key)
-			case "use_db":
-				var v bool
-				if err := decodePatchField(key, rawVal, &v); err != nil {
-					return JobMeta{}, nil, err
+			case "stores":
+				if rawVal == nil {
+					base.Stores = nil
+				} else {
+					var v []StoreAccess
+					if err := decodePatchField(key, rawVal, &v); err != nil {
+						return JobMeta{}, nil, err
+					}
+					base.Stores = v
 				}
-				base.UseDB = v
 				changedFields = append(changedFields, key)
 			case "env_keys":
 				var v []string
@@ -463,6 +477,11 @@ func (jm *JobManager) SaveDraftPatch(jobID string, metaPatch map[string]any, scr
 			return JobMeta{}, nil, err
 		}
 		base.EnvKeys = envKeys
+		stores, err := ValidateStoreAccesses(base.Stores)
+		if err != nil {
+			return JobMeta{}, nil, err
+		}
+		base.Stores = stores
 		attIDs, err := ValidateAttachmentIDs(base.AttachmentIDs)
 		if err != nil {
 			return JobMeta{}, nil, err
@@ -606,6 +625,11 @@ func (jm *JobManager) PromoteDraft(ctx context.Context, requestID, resolvedBy st
 			return JobMeta{}, fmt.Errorf("validate draft env_keys: %w", err)
 		}
 		draftMeta.EnvKeys = envKeys
+		stores, err := ValidateStoreAccesses(draftMeta.Stores)
+		if err != nil {
+			return JobMeta{}, fmt.Errorf("validate draft stores: %w", err)
+		}
+		draftMeta.Stores = stores
 		attIDs, err := ValidateAttachmentIDs(draftMeta.AttachmentIDs)
 		if err != nil {
 			return JobMeta{}, fmt.Errorf("validate draft attachment_ids: %w", err)
@@ -912,6 +936,11 @@ func (jm *JobManager) RollbackJob(jobID string) (JobMeta, error) {
 			return JobMeta{}, fmt.Errorf("validate meta.json.prev env_keys: %w", err)
 		}
 		prevMeta.EnvKeys = envKeys
+		stores, err := ValidateStoreAccesses(prevMeta.Stores)
+		if err != nil {
+			return JobMeta{}, fmt.Errorf("validate meta.json.prev stores: %w", err)
+		}
+		prevMeta.Stores = stores
 		normalized, err := NormalizeTriggers(prevMeta.Triggers, now, jm.loc)
 		if err != nil {
 			return JobMeta{}, fmt.Errorf("validate meta.json.prev triggers: %w", err)
@@ -1009,8 +1038,8 @@ func (jm *JobManager) buildDraftChangeSummary(ctx context.Context, dir string, h
 				if draftMeta.ModelProfile != "" {
 					summary.Changes = append(summary.Changes, "model_profile: "+draftMeta.ModelProfile)
 				}
-				if draftMeta.UseDB {
-					summary.Changes = append(summary.Changes, "use_db: true")
+				if len(draftMeta.Stores) > 0 {
+					summary.Changes = append(summary.Changes, "stores: "+formatStoreAccessesWithNewFlag(draftMeta.Stores, jm.cfg.StoresDir()))
 				}
 			} else {
 				if prodMeta.Name != draftMeta.Name {
@@ -1045,8 +1074,10 @@ func (jm *JobManager) buildDraftChangeSummary(ctx context.Context, dir string, h
 						emptyFallback(prodMeta.ModelProfile, "既定"),
 						emptyFallback(draftMeta.ModelProfile, "既定")))
 				}
-				if prodMeta.UseDB != draftMeta.UseDB {
-					summary.Changes = append(summary.Changes, fmt.Sprintf("use_db: %t -> %t", prodMeta.UseDB, draftMeta.UseDB))
+				if !equalStoreAccesses(prodMeta.Stores, draftMeta.Stores) {
+					summary.Changes = append(summary.Changes, fmt.Sprintf("stores: [%s] -> [%s]",
+						FormatStoreAccessesSummary(prodMeta.Stores),
+						formatStoreAccessesWithNewFlag(draftMeta.Stores, jm.cfg.StoresDir())))
 				}
 				if prodMeta.TimeoutSeconds != draftMeta.TimeoutSeconds {
 					summary.Changes = append(summary.Changes, fmt.Sprintf("timeout_seconds: %d -> %d", prodMeta.TimeoutSeconds, draftMeta.TimeoutSeconds))

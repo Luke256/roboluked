@@ -8,11 +8,12 @@ services:
     restart: unless-stopped
     # 注意: スクリプト実行時の UID 降格（runner.sandbox_user=runner）を使うため、
     # コンテナ自体には `user:` を指定せず root 起動のままにしてください。
-    # ./data, ./jobs, ./tools 配下の既存オーナー（例: Arcane の 1000:1000）は自動で維持されます。
+    # ./data, ./jobs, ./tools, ./stores 配下の既存オーナー（例: Arcane の 1000:1000）は自動で維持されます。
     volumes:
       - ./data:/app/data
       - ./jobs:/app/jobs
       - ./tools:/app/tools
+      - ./stores:/app/stores
       - ./uv-cache:/app/uv-cache
     environment:
       TZ: ${TZ:-Asia/Tokyo}

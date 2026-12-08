@@ -209,6 +209,7 @@ export interface OverviewResponse {
   counts: {
     jobs: Record<string, number>;
     tools: Record<string, number>;
+    stores?: number;
     pending_approvals: number;
     pending_reminders: number;
     active_memories: number;
@@ -240,6 +241,66 @@ export interface JobTrigger {
   name?: string;
 }
 
+export interface StoreAccess {
+  name: string;
+  mode: "ro" | "rw";
+}
+
+export interface StoreReference {
+  kind: "job" | "tool";
+  id: string;
+  name?: string;
+  status: string;
+  mode: "ro" | "rw";
+}
+
+export interface StoreTableInfo {
+  name: string;
+  sql: string;
+  row_count: number;
+}
+
+export interface StoreObjectInfo {
+  name: string;
+  table_name?: string;
+  sql: string;
+}
+
+export interface StoreSummary {
+  name: string;
+  description?: string;
+  exists: boolean;
+  size_bytes: number;
+  updated_at?: string | null;
+  tables: string[];
+  table_count: number;
+  referenced_by: StoreReference[];
+}
+
+export interface StoreDetail {
+  name: string;
+  description?: string;
+  exists: boolean;
+  size_bytes: number;
+  updated_at?: string | null;
+  tables: StoreTableInfo[];
+  views: StoreObjectInfo[];
+  indexes: StoreObjectInfo[];
+  referenced_by: StoreReference[];
+}
+
+export interface StoreTablePreview {
+  store: string;
+  table: string;
+  columns: string[];
+  rows: unknown[][];
+  row_count: number;
+  total_rows: number;
+  limit: number;
+  offset: number;
+  has_more: boolean;
+}
+
 export interface JobMeta {
   id: string;
   name: string;
@@ -247,7 +308,7 @@ export interface JobMeta {
   status: string;
   triggers: JobTrigger[];
   args?: Record<string, unknown>;
-  use_db: boolean;
+  stores?: StoreAccess[];
   env_keys?: string[];
   attachment_ids?: string[];
   allowed_channels?: string[];
@@ -270,7 +331,7 @@ export interface JobListItem {
   status: string;
   triggers: JobTrigger[];
   triggers_summary: string;
-  use_db: boolean;
+  stores?: StoreAccess[];
   env_keys?: string[];
   allowed_channels?: string[];
   model_profile?: string;
@@ -287,7 +348,6 @@ export interface JobListItem {
   has_draft_script: boolean;
   has_prev: boolean;
   has_last_run_log: boolean;
-  has_data_db: boolean;
   latest_run?: JobRunItem;
 }
 
@@ -304,8 +364,6 @@ export interface JobDetailResponse {
     prev_script?: string;
     has_last_run_log: boolean;
     last_run_log?: string;
-    has_data_db: boolean;
-    data_db_bytes?: number;
     is_running: boolean;
   };
   recent_runs?: JobRunItem[];
@@ -319,6 +377,7 @@ export interface ToolMeta {
   status: string;
   parameters?: Record<string, unknown>;
   accepts_attachments?: boolean;
+  stores?: StoreAccess[];
   env_keys?: string[];
   timeout_seconds: number;
   created_at: string;
@@ -332,6 +391,7 @@ export interface ToolListItem {
   description: string;
   status: string;
   accepts_attachments: boolean;
+  stores?: StoreAccess[];
   env_keys?: string[];
   timeout_seconds: number;
   parameters?: Record<string, unknown>;
@@ -411,6 +471,7 @@ export interface ConfigResponse {
     data_dir: string;
     jobs_dir: string;
     tools_dir: string;
+    stores_dir: string;
     uv_cache_dir: string;
   };
   llm: {

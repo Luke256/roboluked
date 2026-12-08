@@ -47,7 +47,7 @@ type JobMeta struct {
 	Status                 JobStatus      `json:"status"`
 	Triggers               []Trigger      `json:"triggers"`
 	Args                   map[string]any `json:"args"`
-	UseDB                  bool           `json:"use_db"`
+	Stores                 []StoreAccess  `json:"stores,omitempty"`
 	EnvKeys                []string       `json:"env_keys"`
 	AttachmentIDs          []string       `json:"attachment_ids,omitempty"`
 	AllowedChannels        []string       `json:"allowed_channels,omitempty"`

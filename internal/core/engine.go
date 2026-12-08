@@ -109,6 +109,7 @@ type Engine struct {
 	db             *db.DB
 	jobs           *JobManager
 	customTools    *CustomToolManager
+	stores         *StoreManager
 	attachments    *AttachmentManager
 	scheduler      *Scheduler
 	dispatcher     *Dispatcher
@@ -191,6 +192,10 @@ func NewEngine(cfg *config.Config, coreDB *db.DB, opts ...EngineOption) (*Engine
 		return nil, err
 	}
 	tm.SetExtraRedactionSecrets(e.coreSecretValues)
+	sm, err := NewStoreManager(cfg, coreDB, jm, tm, e.now)
+	if err != nil {
+		return nil, err
+	}
 	am, err := NewAttachmentManager(cfg, coreDB, e.now)
 	if err != nil {
 		return nil, err
@@ -201,6 +206,7 @@ func NewEngine(cfg *config.Config, coreDB *db.DB, opts ...EngineOption) (*Engine
 	}
 	e.jobs = jm
 	e.customTools = tm
+	e.stores = sm
 	e.attachments = am
 	e.dispatcher = disp
 	e.scheduler = NewScheduler(jm, loc, e.now, e.onScheduledTrigger, e.onExpiredOnce)
@@ -211,6 +217,7 @@ func (e *Engine) Config() *config.Config          { return e.cfg }
 func (e *Engine) DB() *db.DB                      { return e.db }
 func (e *Engine) Jobs() *JobManager               { return e.jobs }
 func (e *Engine) CustomTools() *CustomToolManager { return e.customTools }
+func (e *Engine) Stores() *StoreManager           { return e.stores }
 func (e *Engine) Attachments() *AttachmentManager { return e.attachments }
 func (e *Engine) Scheduler() *Scheduler           { return e.scheduler }
 func (e *Engine) Dispatcher() *Dispatcher         { return e.dispatcher }
@@ -512,6 +519,11 @@ func (e *Engine) Approve(ctx context.Context, requestID, resolvedBy string) (Job
 	if err != nil {
 		return JobMeta{}, err
 	}
+	if e.stores != nil && len(meta.Stores) > 0 {
+		if err := e.stores.EnsureRWDeclaredStores(ctx, meta.Stores); err != nil {
+			log.Printf("engine: ensure rw stores for approved job %q failed: %v", meta.ID, err)
+		}
+	}
 	log.Printf("engine: approved request %q by %s -> promoted job %q (status=%s triggers=%q)",
 		requestID, resolvedBy, meta.ID, meta.Status, FormatTriggersSummary(meta.Triggers))
 	e.scheduler.SyncJob(meta)
@@ -532,6 +544,11 @@ func (e *Engine) ApproveRequest(ctx context.Context, requestID, resolvedBy strin
 		meta, err := e.customTools.PromoteDraft(ctx, requestID, resolvedBy)
 		if err != nil {
 			return ApprovalResult{}, err
+		}
+		if e.stores != nil && len(meta.Stores) > 0 {
+			if err := e.stores.EnsureRWDeclaredStores(ctx, meta.Stores); err != nil {
+				log.Printf("engine: ensure rw stores for approved tool %q failed: %v", meta.ID, err)
+			}
 		}
 		log.Printf("engine: approved tool request %q by %s -> promoted tool %q (status=%s accepts_attachments=%t)",
 			requestID, resolvedBy, meta.ID, meta.Status, meta.AcceptsAttachments)
@@ -662,6 +679,15 @@ func (e *Engine) ExecuteCustomTool(ctx context.Context, toolID string, args map[
 			return RunToolResult{}, err
 		}
 		atts = resolved
+	}
+	if e.stores != nil {
+		if rwNames := RWStoreNames(tool.Stores); len(rwNames) > 0 {
+			unlock, err := e.stores.AcquireRWLocks(ctx, rwNames)
+			if err != nil {
+				return RunToolResult{}, err
+			}
+			defer unlock()
+		}
 	}
 	res, runErr := e.toolRunner(ctx, e.cfg, tool, RunToolInput{
 		Args:        args,
@@ -877,6 +903,16 @@ func (e *Engine) ExecuteJob(ctx context.Context, jobID string, input RunScriptIn
 			return RunScriptResult{}, err
 		}
 		input.Attachments = atts
+	}
+
+	if !input.DryRun && e.stores != nil {
+		if rwNames := RWStoreNames(job.Stores); len(rwNames) > 0 {
+			unlock, err := e.stores.AcquireRWLocks(ctx, rwNames)
+			if err != nil {
+				return RunScriptResult{}, err
+			}
+			defer unlock()
+		}
 	}
 
 	res, runErr := e.runner(ctx, e.cfg, job, input)

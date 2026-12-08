@@ -40,7 +40,7 @@ func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request) {
 			"status":                   j.Status,
 			"triggers":                 j.Triggers,
 			"triggers_summary":         core.FormatTriggersSummary(j.Triggers),
-			"use_db":                   j.UseDB,
+			"stores":                   j.Stores,
 			"env_keys":                 j.EnvKeys,
 			"allowed_channels":         j.AllowedChannels,
 			"model_profile":            j.ModelProfile,
@@ -57,7 +57,6 @@ func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request) {
 			"has_draft_script":         flags.HasDraftScript,
 			"has_prev":                 flags.HasPrev,
 			"has_last_run_log":         flags.HasLastRunLog,
-			"has_data_db":              flags.HasDataDB,
 		}
 		if lr, ok := latestRuns[j.ID]; ok {
 			entry["latest_run"] = s.formatJobRun(lr)
@@ -245,6 +244,7 @@ func (s *Server) handleListTools(w http.ResponseWriter, _ *http.Request) {
 			"description":         t.Description,
 			"status":              t.Status,
 			"accepts_attachments": t.AcceptsAttachments,
+			"stores":              t.Stores,
 			"env_keys":            t.EnvKeys,
 			"timeout_seconds":     t.TimeoutSeconds,
 			"parameters":          t.Parameters,

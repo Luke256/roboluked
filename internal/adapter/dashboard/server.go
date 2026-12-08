@@ -87,6 +87,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/tools/{id}/discard-draft", s.handleDiscardToolDraft)
 	mux.HandleFunc("DELETE /api/tools/{id}", s.handleDeleteTool)
 
+	// Named SQLite data stores
+	mux.HandleFunc("GET /api/stores", s.handleListStores)
+	mux.HandleFunc("GET /api/stores/{name}", s.handleGetStore)
+	mux.HandleFunc("GET /api/stores/{name}/tables/{table}", s.handlePreviewStoreTable)
+	mux.HandleFunc("PUT /api/stores/{name}", s.handleUpdateStore)
+	mux.HandleFunc("DELETE /api/stores/{name}", s.handleDeleteStore)
+
 	// Approvals
 	mux.HandleFunc("GET /api/approvals", s.handleListApprovals)
 	mux.HandleFunc("POST /api/approvals/{request_id}/approve", s.handleApprove)

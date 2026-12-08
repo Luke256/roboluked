@@ -12,6 +12,7 @@ import (
 
 type promptSnapshot struct {
 	jobs           []JobMeta
+	stores         []StoreSummary
 	memories       []db.Memory
 	reminders      []db.Reminder
 	hasAttachments bool
@@ -22,6 +23,11 @@ func (a *Agent) loadPromptSnapshot(ctx context.Context, mode string) (promptSnap
 	if mode != "llm_wrap" && a.jobs != nil {
 		if jobs, err := a.jobs.ListJobs(); err == nil {
 			snap.jobs = jobs
+		}
+	}
+	if mode != "llm_wrap" && a.engine != nil && a.engine.Stores() != nil {
+		if stores, err := a.engine.Stores().ListStores(ctx); err == nil {
+			snap.stores = stores
 		}
 	}
 	if a.db != nil {
@@ -87,7 +93,7 @@ func (a *Agent) formatSystemPrompt(mode string, snap promptSnapshot, hasEscalati
 		}
 		if hasEscalation {
 			b.WriteString("\n## 上位モデルへの引き継ぎ (escalate_model)\n")
-			b.WriteString("- 普段の雑談・相槌・リアクション/沈黙判断・質問回答・一般的な調べもの（複数回の `web_search` や `fetch_url` による事実確認・要点まとめを含む）・`search_messages` による過去メッセージ確認・`create_reminder`・記憶の保存/削除・既存ジョブや既存ツールの単純な確認/実行/下書き破棄は、昇格せずそのまま自分で完結させてください。\n")
+			b.WriteString("- 普段の雑談・相槌・リアクション/沈黙判断・質問回答・一般的な調べもの（複数回の `web_search` や `fetch_url` による事実確認・要点まとめを含む）・`search_messages` による過去メッセージ確認・`list_stores`/`inspect_store`/`query_store` によるデータストア参照/集計・`create_reminder`・記憶の保存/削除・既存ジョブや既存ツールの単純な確認/実行/下書き破棄は、昇格せずそのまま自分で完結させてください。\n")
 			b.WriteString("- 以下のいずれかに該当する場合のみ、`escalate_model` ツールを呼んで上位モデルへ引き継いでください:\n")
 			b.WriteString("  - ジョブやカスタムツールの新規作成・スクリプト修正（ドラフト作成・テスト・承認依頼が必要な作業）\n")
 			b.WriteString("  - 複雑なコード生成・デバッグ・設計や構成の深い相談\n")
@@ -98,8 +104,10 @@ func (a *Agent) formatSystemPrompt(mode string, snap promptSnapshot, hasEscalati
 				b.WriteString("- 引き継ぎは1ターン1回限りです。最初のステップで上位モデル向きだと分かったら、余計な説明を出さず直ちに `escalate_model` を呼んでください。\n")
 			}
 		}
-		b.WriteString("\n## 検索・単発リマインダー・自己診断の使い分け\n")
+		b.WriteString("\n## 検索・データストア・単発リマインダー・自己診断の使い分け\n")
 		b.WriteString("- URL が分からない最新情報の調査は `web_search`（Google 検索）を使い、特定ページを詳しく読む場合のみ `fetch_url` を使ってください。\n")
+		b.WriteString("- 永続データの使い分け: 毎ターン頭に入れておきたい短い好み・事実・一時メモは `memories`（`save_memory`）、構造化データ・件数が多いデータ・履歴蓄積・ジョブとツールで共有するデータは名前付き SQLite ストア（`stores`）を使ってください。\n")
+		b.WriteString("- 既存ストアの中身を検索・集計・分析したい場合は、`inspect_store` でテーブル構造を確認した上で読み取り専用の `query_store` を直接使ってください（参照・集計だけなら新しいカスタムツールを作る必要はありません）。\n")
 		b.WriteString("- Python 実行や外部データ取得が不要な「指定時刻に通知するだけの単発リマインド」は、ジョブを作らず `create_reminder` を使ってください（承認不要で即予約されます。確認は `list_reminders`、取消は `cancel_reminder`）。\n")
 		b.WriteString("- 自分自身の稼働状況・エラー・遅かった応答・ジョブ実行履歴を振り返る場合は、`list_agent_traces`（必要に応じて `read_agent_trace`）と `list_job_runs` を使って原因を分析してください。問題のある既存ジョブやカスタムツールを見つけた場合は、修正ドラフトを作成して承認を依頼できます。\n")
 		if !hasEscalation {
@@ -127,7 +135,13 @@ func (a *Agent) formatSystemPrompt(mode string, snap promptSnapshot, hasEscalati
 			b.WriteString("- 承認済みのカスタムツールは `tool_<tool_id>` としてすでにあなたのツール一覧に並んでいます。同じ機能を作り直さず、既存の `tool_<tool_id>` をそのまま呼び出して活用してください。\n")
 			b.WriteString("- 新規作成・既存更新ともに、必ず save_tool_draft -> dry_run_tool -> request_tool_approval の手順を踏んでください（1ツール1責務を保ち、機能追加・バグ修正は新IDを切らず read_tool -> save_tool_draft で既存ツールを更新）。\n")
 			b.WriteString("- 任意のコードやコマンドを実行する汎用ラッパーなど、承認機構を回避できる危険なツールは作らないでください。\n")
-			b.WriteString("- カスタムツールの script.py は stdin JSON (`{\"args\":{...},\"context\":{\"dry_run\":false,\"attachments\":[...]}}`) を読み込み、stdout に任意の単一 JSON オブジェクトを返します（ジョブ用の notify/mode は不要）。添付を受け取るツールは meta.accepts_attachments: true を指定し、dry_run 時は available=False を前提に早期 return してください。\n")
+			b.WriteString("- カスタムツールの script.py は stdin JSON (`{\"args\":{...},\"context\":{\"dry_run\":false,\"attachments\":[...],\"stores\":{...}}}`) を読み込み、stdout に任意の単一 JSON オブジェクトを返します（ジョブ用の notify/mode は不要）。添付を受け取るツールは meta.accepts_attachments: true を指定し、dry_run 時は available=False を前提に早期 return してください。\n")
+			b.WriteString("\n## 名前付きデータストア (stores) を使うジョブ・ツールのルール\n")
+			b.WriteString("- 永続 SQLite ストアを使うジョブ・カスタムツールは、meta.stores に `[{\"name\":\"<store_id>\",\"mode\":\"ro\"|\"rw\"}]` を明示宣言してください（読み取りのみなら必ず `\"ro\"`、書き込みが必要な場合のみ `\"rw\"`。`name` は `^[a-z][a-z0-9_]{0,47}$`）。\n")
+			b.WriteString("- 既存ストアを使う前や新規ストア名を決める前は、必ず `list_stores` / `inspect_store` で既存ストアとテーブル定義を確認し、重複ストアを乱立させず既存スキーマと整合させてください。\n")
+			b.WriteString("- script.py では `store = payload[\"context\"][\"stores\"][\"<name>\"]; conn = sqlite3.connect(store[\"path\"], timeout=5.0)` で接続します（`JOB_DB_PATH` は廃止されており存在しません）。テーブル作成は必ず `CREATE TABLE IF NOT EXISTS` を使い、書き込み後は `conn.commit()` してください。\n")
+			b.WriteString("- `dry_run` 時はセキュリティ保護のため本番 DB の**スキーマのみ（行データ 0 件）**が一時ディレクトリへ複製されます。`dry_run` 中に `SELECT` が 0 件でも正常動作するように書いてください。\n")
+			b.WriteString("- データストアはジョブ・ツールと寿命が分離されているため、ジョブ（`once` の取り込みジョブ含む）やツールを削除しても `stores/<name>/data.db` は保持されます。\n")
 		}
 		if snap.hasAttachments {
 			b.WriteString("\n## 添付ファイルの扱い\n")
@@ -177,6 +191,9 @@ func (a *Agent) formatSystemPrompt(mode string, snap promptSnapshot, hasEscalati
 				if tr := FormatTriggersSummary(j.Triggers); tr != "" {
 					fmt.Fprintf(&b, " triggers=%s", tr)
 				}
+				if st := FormatStoreAccessesSummary(j.Stores); st != "" {
+					fmt.Fprintf(&b, " stores=[%s]", st)
+				}
 				if len(j.AllowedChannels) > 0 {
 					fmt.Fprintf(&b, " allowed_channels=[%s]", strings.Join(j.AllowedChannels, ","))
 				}
@@ -184,6 +201,29 @@ func (a *Agent) formatSystemPrompt(mode string, snap promptSnapshot, hasEscalati
 					fmt.Fprintf(&b, " model_profile=%s", j.ModelProfile)
 				}
 				if desc := strings.TrimSpace(j.Description); desc != "" {
+					fmt.Fprintf(&b, " — %s", truncateRunes(desc, 80))
+				}
+				b.WriteByte('\n')
+			}
+		}
+		if len(snap.stores) > 0 {
+			b.WriteString("\n## データストア (stores)\n")
+			for _, st := range snap.stores {
+				fmt.Fprintf(&b, "- %s", st.Name)
+				if !st.Exists {
+					b.WriteString(" [未初期化]")
+				} else if len(st.Tables) > 0 {
+					shown := st.Tables
+					suffix := ""
+					if len(shown) > 6 {
+						shown = shown[:6]
+						suffix = ", ..."
+					}
+					fmt.Fprintf(&b, " (tables: %s%s)", strings.Join(shown, ", "), suffix)
+				} else {
+					b.WriteString(" (空)")
+				}
+				if desc := strings.TrimSpace(st.Description); desc != "" {
 					fmt.Fprintf(&b, " — %s", truncateRunes(desc, 80))
 				}
 				b.WriteByte('\n')

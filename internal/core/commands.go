@@ -154,6 +154,8 @@ func MatchesBotName(content string, names []string) bool {
 //   - /run <id>
 //   - /tools
 //   - /tool <disable|enable|rollback|delete> <id>
+//   - /stores
+//   - /store delete <name>
 //   - /reminders
 //   - /reminder cancel <id>
 func (e *Engine) HandleCommand(ctx context.Context, text string) (bool, string, error) {
@@ -181,6 +183,9 @@ func (e *Engine) HandleCommand(ctx context.Context, text string) (bool, string, 
 			fmt.Fprintf(&b, "- `%s` (%s) [%s]", j.ID, jobDisplayName(j), j.Status)
 			if tr := FormatTriggersSummary(j.Triggers); tr != "" {
 				fmt.Fprintf(&b, " triggers=%s", tr)
+			}
+			if st := FormatStoreAccessesSummary(j.Stores); st != "" {
+				fmt.Fprintf(&b, " stores=[%s]", st)
 			}
 			if len(j.AllowedChannels) > 0 {
 				fmt.Fprintf(&b, " channels=[%s]", strings.Join(j.AllowedChannels, ","))
@@ -281,6 +286,9 @@ func (e *Engine) HandleCommand(ctx context.Context, text string) (bool, string, 
 			if t.AcceptsAttachments {
 				b.WriteString(" attachments=on")
 			}
+			if st := FormatStoreAccessesSummary(t.Stores); st != "" {
+				fmt.Fprintf(&b, " stores=[%s]", st)
+			}
 			if len(t.EnvKeys) > 0 {
 				fmt.Fprintf(&b, " env=[%s]", strings.Join(t.EnvKeys, ","))
 			}
@@ -324,6 +332,53 @@ func (e *Engine) HandleCommand(ctx context.Context, text string) (bool, string, 
 		default:
 			return true, "使い方: `/tool <disable|enable|rollback|delete> <tool_id>`", nil
 		}
+
+	case "/stores":
+		if e.stores == nil {
+			return true, "データストア管理が有効ではありません。", nil
+		}
+		items, err := e.stores.ListStores(ctx)
+		if err != nil {
+			return true, "", err
+		}
+		if len(items) == 0 {
+			return true, "登録されているデータストアはありません。", nil
+		}
+		var b strings.Builder
+		b.WriteString("データストア一覧:\n")
+		for _, s := range items {
+			fmt.Fprintf(&b, "- `%s`", s.Name)
+			if !s.Exists {
+				b.WriteString(" [未初期化]")
+			} else {
+				fmt.Fprintf(&b, " (%d tables, %s)", s.TableCount, formatBytesSimple(s.SizeBytes))
+			}
+			if len(s.ReferencedBy) > 0 {
+				refs := make([]string, 0, len(s.ReferencedBy))
+				for _, r := range s.ReferencedBy {
+					refs = append(refs, fmt.Sprintf("%s:%s(%s)", r.Kind, r.ID, r.Mode))
+				}
+				fmt.Fprintf(&b, " refs=[%s]", strings.Join(refs, ", "))
+			}
+			if desc := strings.TrimSpace(s.Description); desc != "" {
+				fmt.Fprintf(&b, " — %s", truncateRunes(desc, 60))
+			}
+			b.WriteByte('\n')
+		}
+		return true, strings.TrimSpace(b.String()), nil
+
+	case "/store":
+		if len(fields) < 3 || strings.ToLower(fields[1]) != "delete" {
+			return true, "使い方: `/store delete <name>`", nil
+		}
+		if e.stores == nil {
+			return true, "データストア管理が有効ではありません。", nil
+		}
+		storeName := fields[2]
+		if err := e.stores.DeleteStore(ctx, storeName, false); err != nil {
+			return true, fmt.Sprintf("データストア `%s` の削除に失敗しました: %v", storeName, err), nil
+		}
+		return true, fmt.Sprintf("データストア `%s` を削除しました。", storeName), nil
 
 	case "/reminders":
 		items, err := e.ListPendingReminders(ctx)
@@ -484,4 +539,15 @@ func (e *Engine) HandleIncomingMessage(ctx context.Context, msg IncomingMessage)
 		}
 	}
 	return reply, nil
+}
+
+func formatBytesSimple(b int64) string {
+	switch {
+	case b >= 1<<20:
+		return fmt.Sprintf("%.1f MiB", float64(b)/(1<<20))
+	case b >= 1<<10:
+		return fmt.Sprintf("%.1f KiB", float64(b)/(1<<10))
+	default:
+		return fmt.Sprintf("%d B", b)
+	}
 }

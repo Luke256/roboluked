@@ -22,9 +22,11 @@ func resolveSandboxCreds(_ *config.Config) sandboxCreds {
 // HardenSandboxPaths is a no-op on Windows (UID-based sandbox isolation applies on Linux/Unix).
 func HardenSandboxPaths(_ *config.Config) {}
 
-func prepareSandboxExecution(_ sandboxCreds, _, _, _, _ string, _, _ bool) error {
+func prepareSandboxExecution(_ sandboxCreds, _, _, _, _ string, _ []string) error {
 	return nil
 }
+
+func finalizeSandboxStoreOwnership(_ sandboxCreds, _ []string) {}
 
 func inheritFileOwner(_, _ string) {}
 

@@ -42,23 +42,25 @@ Raspberry Pi 4 上で常駐し、日常の定点観測・情報収集・気配�
 ├── web/dist/                 # ビルド済み管理用ダッシュボード SPA（コンテナ内では /app/web/dist）
 ├── jobs/
 │   └── <job_id>/
-│       ├── meta.json         # 本番メタデータ（トリガー・権限・状態等）
+│       ├── meta.json         # 本番メタデータ（トリガー・権限・stores・状態等）
 │       ├── meta.draft.json   # 変更案メタデータ（承認前）
 │       ├── meta.json.prev    # 直前の本番メタデータ（ロールバック用）
 │       ├── script.py         # 本番スクリプト（PEP 723 形式）
 │       ├── script.draft.py   # 下書き・修正案（承認前）
 │       ├── script.py.prev    # 直前の本番スクリプト
-│       ├── data.db           # ジョブ専用 SQLite（use_db: true のときのみ使用）
 │       └── last_run.log      # 直近の本番実行ログ（stdout / stderr）
-└── tools/
-    └── <tool_id>/
-        ├── meta.json         # 本番メタデータ（parameters JSON Schema・accepts_attachments・env_keys 等）
-        ├── meta.draft.json   # 変更案メタデータ（承認前）
-        ├── meta.json.prev    # 直前の本番メタデータ（ロールバック用）
-        ├── script.py         # 本番スクリプト（PEP 723 形式）
-        ├── script.draft.py   # 下書き・修正案（承認前）
-        ├── script.py.prev    # 直前の本番スクリプト
-        └── last_run.log      # 直近の本番実行ログ（stdout / stderr）
+├── tools/
+│   └── <tool_id>/
+│       ├── meta.json         # 本番メタデータ（parameters JSON Schema・accepts_attachments・stores・env_keys 等）
+│       ├── meta.draft.json   # 変更案メタデータ（承認前）
+│       ├── meta.json.prev    # 直前の本番メタデータ（ロールバック用）
+│       ├── script.py         # 本番スクリプト（PEP 723 形式）
+│       ├── script.draft.py   # 下書き・修正案（承認前）
+│       ├── script.py.prev    # 直前の本番スクリプト
+│       └── last_run.log      # 直近の本番実行ログ（stdout / stderr）
+└── stores/
+    └── <store_id>/
+        └── data.db           # ジョブ・カスタムツール・Agent 共有の名前付き永続 SQLite（WAL モード）
 ```
 
 ---
@@ -84,9 +86,10 @@ Core Engine (`internal/core`)
 * **`Agent`:** 対話（`chat` / `ambient_chat`）・自律ジョブ（`auto_job`）・整形（`llm_wrap`）・検索サブ呼び出し（`search`）を担う統一実体。記憶参照、継続チャットセッションキャッシュ、プロンプト構築、Tool Calling ループ、モデル動的エスカレーション、実行トレース記録（`agent_traces`）を担当。
 * **`JobManager`:** ジョブ（`jobs/<id>/`）のライフサイクル管理、ドラフト保存・ハッシュ検証・昇格、`approvals` の原子的更新、`.prev` ロールバック、連続失敗カウント。
 * **`CustomToolManager`:** カスタムツール（`tools/<id>/`）のライフサイクル管理、JSON Schema 検証、ドラフト昇格（`approvals.job_id = "tool:<tool_id>"`）、有効化／無効化、`.prev` ロールバック。
+* **`StoreManager`:** 名前付き SQLite データストア（`stores/<name>/data.db`）の WAL 初期化、ストア単位の `rw` 書込ロック、スキーマ検査（`inspect_store`）、読み取り専用 SQL クエリ（`query_store`）、テーブルプレビュー、参照チェック付き削除を担当。
 * **`AttachmentManager`:** 受信添付ファイルのストリーミング保存（SHA-256 計算・サイズ上限・TTL/件数上限クリーンアップ）、バイナリ判定、テキスト部分読み取り。
 * **`Scheduler`:** `schedule`（cron / `@every`）、`once`、`state.next_run_at` の発火管理。ジョブ単位の多重起動防止は `Engine` の `running` マップで行う。
-* **`RunScript` / `RunToolScript`:** 環境変数ホワイトリスト隔離、タイムアウト・プロセスグループ強制終了、出力サイズ制限（最大 1MB）、ドライラン用 `data.db` SQLite Backup API スナップショット、添付ファイルの使い捨て一時コピー配置、`stdin`/`stdout` JSON 変換。
+* **`RunScript` / `RunToolScript`:** 環境変数ホワイトリスト隔離、タイムアウト・プロセスグループ強制終了、出力サイズ制限（最大 1MB）、名前付きストアのマウント（本番 `rw` は WAL 初期化＋直接マウント、本番 `ro` は SQLite Backup API 複製、`dry_run` はスキーマのみ複製）、添付ファイルの使い捨て一時コピー配置、`stdin`/`stdout` JSON 変換。
 * **`Dispatcher`:** 複数 `FrontendSink` への配信、論理チャンネル解決、おやすみ時間帯・クールダウン・日次上限制御（`Engine` 側 `casualDispatchMu` と連携して並列 `casual` 通知のレースを防止）。
 
 ### CLI 起動モード（`cmd/roboluked`）
@@ -111,7 +114,8 @@ timezone: "Asia/Tokyo"
 paths:
   data_dir: "./data"
   jobs_dir: "./jobs"
-  tools_dir: "./tools"              # 省略時は data_dir の親配下の ./tools
+  tools_dir: "./tools"              # 省略時は jobs_dir の親配下の ./tools
+  stores_dir: "./stores"            # 省略時は jobs_dir の親配下の ./stores
   uv_cache_dir: "./uv-cache"
   job_secrets_file: "./data/job_secrets.env"
 
@@ -261,7 +265,9 @@ agent_trace:
     "city": "Tokyo",
     "threshold": 50
   },
-  "use_db": false,
+  "stores": [
+    { "name": "weather_log", "mode": "rw" }
+  ],
   "env_keys": ["WEATHER_API_KEY"],
   "attachment_ids": [],
   "allowed_channels": ["discord_main", "traq_times"],
@@ -323,6 +329,9 @@ Agent が対話・自律処理中に直接呼び出せる再利用可能な Pyth
     "required": ["query"]
   },
   "accepts_attachments": true,
+  "stores": [
+    { "name": "tasks", "mode": "rw" }
+  ],
   "env_keys": [],
   "timeout_seconds": 30,
   "created_at": "2026-12-05T12:00:00+09:00",
@@ -345,12 +354,16 @@ Agent が対話・自律処理中に直接呼び出せる再利用可能な Pyth
 * **環境変数（ホワイトリスト方式）:** 親プロセス（Core）の環境変数は継承しない。以下のみ渡す。
   * 最小実行環境: `PATH`, `TZ`, `UV_CACHE_DIR`, `UV_PYTHON_INSTALL_DIR`（`<uv_cache_dir>/python`）, `HOME`（実行ごとの一時ディレクトリ）
   * Windows のみ追加: `USERPROFILE`, `TEMP`, `TMP`, `SYSTEMROOT`
-  * Core 自動注入: ジョブは `JOB_ID`（および `use_db: true` 時のみ `JOB_DB_PATH`）、カスタムツールは `TOOL_ID`
+  * Core 自動注入: ジョブは `JOB_ID`、カスタムツールは `TOOL_ID`
   * 許可シークレット: `meta.json` の `env_keys` に列挙されたキーのみ `job_secrets.env` から抽出して注入（予約済みシステム変数名は拒否）
-* **OS ユーザー隔離（Linux / Docker 本番）:** Core が `root` で起動し `runner.sandbox_user`（既定 `"runner"`、コンテナ内 UID/GID `10001`）が存在する場合、`uv run` 子プロセスのみ `SysProcAttr.Credential` で非特権 UID/GID へ降格する。起動時に `data/` 配下の `other` 権限（`o-rwx`）のみを落とし、さらに `jobs/`・`tools/`・`data/` 配下のファイル作成・アトミック上書き時はマウント元の非 root 所有者（例: Arcane の `1000:1000`）を自動継承するため、ホスト・Arcane からの読み書きを保ったまま子プロセスから `/proc/1/environ`・`core.db`・`job_secrets.env`・`attachments/`・他ジョブのスクリプト改ざんを OS 権限で遮断する（コンテナに `user:` を指定して非 root 起動した場合は UID 降格が無効化され、起動ログに理由が出力される）。本番 `use_db: true` のジョブディレクトリのみ sticky bit 付きグループ書き込み（`01775`）で `data.db` 作成・更新を許可しつつ `script.py` / `meta.json` の置換を防ぐ。
-* **作業ディレクトリ:** 本番かつ `use_db: true` のジョブは `<jobs>/<id>/`、それ以外（`dry_run`・`use_db: false`・カスタムツール）は実行ごとの一時ディレクトリ。
-* **ドライラン時の保護:**
-  * `use_db: true` の場合、本番 `data.db` を SQLite Backup API で一時ディレクトリへスナップショット複製し、そのパスを `JOB_DB_PATH` として渡す（終了後に破棄）。
+* **OS ユーザー隔離（Linux / Docker 本番）:** Core が `root` で起動し `runner.sandbox_user`（既定 `"runner"`、コンテナ内 UID/GID `10001`）が存在する場合、`uv run` 子プロセスのみ `SysProcAttr.Credential` で非特権 UID/GID へ降格する。起動時に `data/` 配下の `other` 権限（`o-rwx`）のみを落とし、さらに `jobs/`・`tools/`・`stores/`・`data/` 配下のファイル作成・アトミック上書き時はマウント元の非 root 所有者（例: Arcane の `1000:1000`）を自動継承するため、ホスト・Arcane からの読み書きを保ったまま子プロセスから `/proc/1/environ`・`core.db`・`job_secrets.env`・`attachments/`・スクリプト改ざんを OS 権限で遮断する（コンテナに `user:` を指定して非 root 起動した場合は UID 降格が無効化され、起動ログに理由が出力される）。`jobs/<id>/`・`tools/<id>/` は常に読み取り・通過のみ（書込不可）とし、本番 `mode: "rw"` 宣言された `stores/<name>/` のみ `runner` グループ書込可（`0770` / `0660`）にする。
+* **作業ディレクトリ:** すべてのジョブ・カスタムツールで常に実行ごとの使い捨て一時ディレクトリ（`runTmpDir`）。
+* **名前付きデータストア（`stores`）のマウントと保護:**
+  * ジョブ・カスタムツール共通で `meta.json` の `stores: [{"name": "<id>", "mode": "ro"|"rw"}]` を宣言し、`stdin` の `context.stores.<name>`（`{path, mode, exists}`）として受け取る。
+  * **本番 `rw`:** Core が `stores/<name>/data.db` を WAL モードで事前初期化し、ストア単位の排他ロック（複数宣言時は名前昇順で獲得）のもと直接マウントする。
+  * **本番 `ro`:** `stores/<name>/data.db` を SQLite Backup API で `runTmpDir/stores/<name>.db` へ使い捨て複製して渡す（本番変更不可・WAL ロック競合なし）。
+  * **`dry_run` 時（`ro`/`rw` 共通）:** 未承認コードへの実データ露出を防ぎ高速検証するため、`stores/<name>/data.db` の**スキーマのみ（テーブル／ビュー／インデックス／トリガー定義、行データ 0 件）**を `runTmpDir/stores/<name>.db` へ複製して渡す（終了後に破棄）。
+* **添付ファイルのドライラン保護:**
   * `attachment_ids` があっても `dry_run` では実ファイルをステージせず、`available: false`・`path: ""` のメタ情報のみ渡す。本番実行時のみ `runTmpDir/attachments/<id>/<filename>` へ使い捨てコピー（`0o600`、SQLite WAL 添付にも対応しつつ `data/attachments/` 本体から隔離）を配置する。
 * **タイムアウト・出力制限:** タイムアウト超過時はプロセスグループごと強制終了する。`stdout` / `stderr` はそれぞれ `runner.max_output_bytes`（既定 1MB）で打ち切り、本番実行時のみ `last_run.log` へ保存する。
 * **`stdin`（JSON）:**
@@ -363,7 +376,10 @@ Agent が対話・自律処理中に直接呼び出せる再利用可能な Pyth
         "event_name": "",
         "event_payload": null,
         "dry_run": false,
-        "attachments": []
+        "attachments": [],
+        "stores": {
+          "weather_log": { "path": "/app/stores/weather_log/data.db", "mode": "rw", "exists": true }
+        }
       }
     }
     ```
@@ -373,7 +389,10 @@ Agent が対話・自律処理中に直接呼び出せる再利用可能な Pyth
       "args": { "query": "SELECT COUNT(*) FROM items" },
       "context": {
         "dry_run": false,
-        "attachments": []
+        "attachments": [],
+        "stores": {
+          "tasks": { "path": "/app/stores/tasks/data.db", "mode": "rw", "exists": true }
+        }
       }
     }
     ```
@@ -417,6 +436,7 @@ Agent が対話・自律処理中に直接呼び出せる再利用可能な Pyth
    * `/jobs`
    * `/pause <id>`, `/resume <id>`, `/archive <id>`, `/delete <id>`, `/rollback <id>`, `/run <id>`
    * `/tools`, `/tool <disable|enable|rollback|delete> <id>`
+   * `/stores`, `/store delete <name>`
    * `/reminders`, `/reminder cancel <id>`
    * 承認ボタン操作（Approve / Reject）
 2. **Agent 起動条件:**
@@ -443,6 +463,7 @@ type Reply struct {
 * **ジョブ管理:** `list_jobs`, `read_job`, `list_available_secrets`（キー名のみ、値は非公開）, `save_draft`, `discard_draft`, `dry_run`, `request_approval`
 * **カスタムツール管理・実行:** `list_tools`, `read_tool`, `save_tool_draft`, `discard_tool_draft`, `dry_run_tool`, `request_tool_approval`, および承認済み有効ツールの動的登録 `tool_<tool_id>`
 * **記憶・履歴・リマインダー:** `save_memory`, `delete_memory`, `search_messages`, `create_reminder`, `list_reminders`, `cancel_reminder`
+* **名前付きデータストア（読み取り専用）:** `list_stores`, `inspect_store`（DDL・行数・参照元確認）, `query_store`（`mode=ro` + `PRAGMA query_only=ON`・タイムアウト／行数上限付き任意 `SELECT`/`WITH`/`EXPLAIN`）
 * **情報取得・添付:** `fetch_url`（SSRF 対策付き読み取り専用 HTTP GET）, `web_search`（`llm.routes.search` による Google Search Grounding 独立サブ呼び出し）, `list_attachments`, `read_attachment`（テキスト部分読み取り・バイナリ拒否）
 * **自己診断（読み取り専用）:** `list_agent_traces`, `read_agent_trace`, `list_job_runs`
 * **ターン制御（モード別自動付与）:** `react_message`, `stay_silent`, `notify_progress`, `escalate_model`
@@ -481,6 +502,7 @@ type Reply struct {
   * **監視・閲覧:** `GET /healthz`, `GET /api/overview`, `GET /api/config`, `GET /api/traces`, `GET /api/traces/{id}`, `GET /api/timeline`, `GET /api/job-runs`, `GET /api/attachments`
   * **ジョブ管理:** `GET /api/jobs`, `GET /api/jobs/{id}`, `POST /api/jobs/{id}/{run|pause|resume|archive|rollback|discard-draft}`, `DELETE /api/jobs/{id}`
   * **カスタムツール管理:** `GET /api/tools`, `GET /api/tools/{id}`, `POST /api/tools/{id}/{enable|disable|rollback|discard-draft}`, `DELETE /api/tools/{id}`
+  * **データストア管理:** `GET /api/stores`, `GET /api/stores/{name}`, `GET /api/stores/{name}/tables/{table}`, `PUT /api/stores/{name}`, `DELETE /api/stores/{name}`
   * **承認・記憶・リマインダー:** `GET /api/approvals`, `POST /api/approvals/{request_id}/{approve|reject}`, `GET/POST /api/memories`, `PUT/DELETE /api/memories/{id}`, `GET/POST /api/reminders`, `POST /api/reminders/{id}/cancel`
 
 ---
@@ -488,7 +510,7 @@ type Reply struct {
 ## 11. データベース設計
 
 ### Core SQLite（`./data/core.db`）
-接続時に単一コネクションプール（`SetMaxOpenConns(1)`）とし、以下の PRAGMA と連番マイグレーション（`schema_migrations`、現在 v1〜v6）を適用する：
+接続時に単一コネクションプール（`SetMaxOpenConns(1)`）とし、以下の PRAGMA と連番マイグレーション（`schema_migrations`、現在 v1〜v7）を適用する：
 ```sql
 PRAGMA journal_mode = WAL;
 PRAGMA busy_timeout = 5000;
@@ -610,6 +632,14 @@ CREATE TABLE IF NOT EXISTS reminders (
     fired_at   DATETIME
 );
 CREATE INDEX IF NOT EXISTS idx_reminders_status_time ON reminders(status, remind_at ASC);
+
+-- 8. 名前付きデータストアの補助メタデータ（v7、説明文等）
+CREATE TABLE IF NOT EXISTS store_metadata (
+    name        TEXT PRIMARY KEY,
+    description TEXT NOT NULL DEFAULT '',
+    created_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
 ```
 
 ### traQ マルコフ専用 SQLite（`./data/traq_messages.db`）

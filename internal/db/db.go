@@ -174,6 +174,19 @@ CREATE INDEX IF NOT EXISTS idx_messages_session_source_time ON messages(session_
 ALTER TABLE agent_traces ADD COLUMN turn_input TEXT NOT NULL DEFAULT '';
 `,
 	},
+	{
+		version: 7,
+		name:    "store_metadata",
+		sql: `
+-- 8. 名前付きデータストアの補助メタデータ（説明文等）
+CREATE TABLE IF NOT EXISTS store_metadata (
+    name        TEXT PRIMARY KEY,
+    description TEXT NOT NULL DEFAULT '',
+    created_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+`,
+	},
 }
 
 // Open opens (or creates) the SQLite database at path, applies required PRAGMAs,
