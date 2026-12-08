@@ -23,6 +23,7 @@ paths:
 llm:
   agent_max_steps_chat: 15
   agent_max_steps_auto: 3
+  auto_job_retry_delays: ["2m", "10m"]
   models:
     fast:
       provider: "gemini"
@@ -96,6 +97,12 @@ runner:
 	if cfg.LLM.AgentMaxStepsChat != 15 || cfg.LLM.AgentMaxStepsAuto != 3 {
 		t.Errorf("LLM limits = %+v", cfg.LLM)
 	}
+	if !reflect.DeepEqual(cfg.LLM.AutoJobRetryDelays, []string{"2m", "10m"}) {
+		t.Errorf("LLM.AutoJobRetryDelays = %v, want [2m 10m]", cfg.LLM.AutoJobRetryDelays)
+	}
+	if parsed := cfg.LLM.ParsedAutoJobRetryDelays(); len(parsed) != 2 || parsed[0].String() != "2m0s" || parsed[1].String() != "10m0s" {
+		t.Errorf("ParsedAutoJobRetryDelays() = %v", parsed)
+	}
 	if cfg.LLM.Models["fast"].Provider != "gemini" || cfg.LLM.Models["fast"].Model != "gemini-3.5-flash-lite" {
 		t.Errorf("LLM.Models[fast] = %+v", cfg.LLM.Models["fast"])
 	}
@@ -145,6 +152,21 @@ func TestLoadConfigPartialUsesDefaults(t *testing.T) {
 	if cfg.Runner.MaxOutputBytes != 1048576 {
 		t.Errorf("MaxOutputBytes = %d, want 1048576", cfg.Runner.MaxOutputBytes)
 	}
+	if !reflect.DeepEqual(cfg.LLM.AutoJobRetryDelays, []string{"5m", "15m", "30m"}) {
+		t.Errorf("default AutoJobRetryDelays = %v, want [5m 15m 30m]", cfg.LLM.AutoJobRetryDelays)
+	}
+	// Explicit empty list disables delayed retries rather than falling back to defaults.
+	emptyPath := filepath.Join(dir, "empty_retry.yaml")
+	if err := os.WriteFile(emptyPath, []byte("llm:\n  auto_job_retry_delays: []\n"), 0o600); err != nil {
+		t.Fatalf("write empty retry config: %v", err)
+	}
+	emptyCfg, err := Load(emptyPath)
+	if err != nil {
+		t.Fatalf("Load(empty_retry) error = %v", err)
+	}
+	if parsed := emptyCfg.LLM.ParsedAutoJobRetryDelays(); parsed == nil || len(parsed) != 0 {
+		t.Errorf("empty auto_job_retry_delays ParsedAutoJobRetryDelays() = %#v, want non-nil empty slice", parsed)
+	}
 	if cfg.Attachments.MaxFileSizeBytes != 25<<20 || cfg.Attachments.TTLHours != 24 || cfg.Attachments.MaxCachedFiles != 20 || cfg.Attachments.ReadMaxChars != 8000 {
 		t.Errorf("unexpected default Attachments = %+v", cfg.Attachments)
 	}
@@ -176,6 +198,10 @@ func TestLoadConfigValidationErrors(t *testing.T) {
 		{name: "self fallback cycle", yaml: "llm:\n  models:\n    fast:\n      provider: \"gemini\"\n      model: \"gemini-3.5-flash-lite\"\n      fallback: \"fast\"\n"},
 		{name: "mutual fallback cycle", yaml: "llm:\n  models:\n    fast:\n      provider: \"gemini\"\n      model: \"m1\"\n      fallback: \"strong\"\n    strong:\n      provider: \"gemini\"\n      model: \"m2\"\n      fallback: \"fast\"\n"},
 		{name: "non-positive chat max steps", yaml: "llm:\n  agent_max_steps_chat: 0\n"},
+		{name: "empty auto_job_retry_delays item", yaml: "llm:\n  auto_job_retry_delays: [\"\"]\n"},
+		{name: "invalid auto_job_retry_delays duration", yaml: "llm:\n  auto_job_retry_delays: [\"not-a-duration\"]\n"},
+		{name: "zero auto_job_retry_delays duration", yaml: "llm:\n  auto_job_retry_delays: [\"0s\"]\n"},
+		{name: "negative auto_job_retry_delays duration", yaml: "llm:\n  auto_job_retry_delays: [\"-5m\"]\n"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

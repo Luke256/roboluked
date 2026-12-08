@@ -98,20 +98,22 @@ type LLMRoutesConfig struct {
 }
 
 type LLMConfig struct {
-	Models            map[string]LLMModelConfig `yaml:"models"`
-	Routes            LLMRoutesConfig           `yaml:"routes"`
-	AgentMaxStepsChat int                       `yaml:"agent_max_steps_chat"`
-	AgentMaxStepsAuto int                       `yaml:"agent_max_steps_auto"`
+	Models             map[string]LLMModelConfig `yaml:"models"`
+	Routes             LLMRoutesConfig           `yaml:"routes"`
+	AgentMaxStepsChat  int                       `yaml:"agent_max_steps_chat"`
+	AgentMaxStepsAuto  int                       `yaml:"agent_max_steps_auto"`
+	AutoJobRetryDelays []string                  `yaml:"auto_job_retry_delays"`
 }
 
 // UnmarshalYAML loads LLMConfig. When "models" is explicitly specified in YAML,
 // it replaces the default map rather than merging stale default entries.
 func (l *LLMConfig) UnmarshalYAML(value *yaml.Node) error {
 	type rawLLMConfig struct {
-		Models            map[string]LLMModelConfig `yaml:"models"`
-		Routes            *LLMRoutesConfig          `yaml:"routes"`
-		AgentMaxStepsChat *int                      `yaml:"agent_max_steps_chat"`
-		AgentMaxStepsAuto *int                      `yaml:"agent_max_steps_auto"`
+		Models             map[string]LLMModelConfig `yaml:"models"`
+		Routes             *LLMRoutesConfig          `yaml:"routes"`
+		AgentMaxStepsChat  *int                      `yaml:"agent_max_steps_chat"`
+		AgentMaxStepsAuto  *int                      `yaml:"agent_max_steps_auto"`
+		AutoJobRetryDelays *[]string                 `yaml:"auto_job_retry_delays"`
 	}
 	var raw rawLLMConfig
 	if err := value.Decode(&raw); err != nil {
@@ -142,7 +144,31 @@ func (l *LLMConfig) UnmarshalYAML(value *yaml.Node) error {
 	if raw.AgentMaxStepsAuto != nil {
 		l.AgentMaxStepsAuto = *raw.AgentMaxStepsAuto
 	}
+	if raw.AutoJobRetryDelays != nil {
+		out := make([]string, len(*raw.AutoJobRetryDelays))
+		for i, s := range *raw.AutoJobRetryDelays {
+			out[i] = strings.TrimSpace(s)
+		}
+		l.AutoJobRetryDelays = out
+	}
 	return nil
+}
+
+// ParsedAutoJobRetryDelays parses AutoJobRetryDelays into time.Duration values.
+// Returns nil when AutoJobRetryDelays is nil (unset), or an empty non-nil slice when
+// explicitly configured as empty (disabling delayed retries).
+func (l LLMConfig) ParsedAutoJobRetryDelays() []time.Duration {
+	if l.AutoJobRetryDelays == nil {
+		return nil
+	}
+	out := make([]time.Duration, 0, len(l.AutoJobRetryDelays))
+	for _, raw := range l.AutoJobRetryDelays {
+		d, err := time.ParseDuration(strings.TrimSpace(raw))
+		if err == nil && d > 0 {
+			out = append(out, d)
+		}
+	}
+	return out
 }
 
 // RouteProfile returns the configured model profile name for a given Agent mode.
@@ -303,8 +329,9 @@ func Default() *Config {
 				AutoJob:     DefaultLLMModelProfile,
 				LLMWrap:     DefaultLLMModelProfile,
 			},
-			AgentMaxStepsChat: 20,
-			AgentMaxStepsAuto: 5,
+			AgentMaxStepsChat:  20,
+			AgentMaxStepsAuto:  5,
+			AutoJobRetryDelays: []string{"5m", "15m", "30m"},
 		},
 		Bot: BotConfig{
 			Names:                     []string{"相棒", "アシスタント"},
@@ -502,6 +529,19 @@ func (c *Config) Validate() error {
 	}
 	if c.LLM.AgentMaxStepsAuto <= 0 {
 		return errors.New("llm.agent_max_steps_auto must be positive")
+	}
+	for i, raw := range c.LLM.AutoJobRetryDelays {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			return fmt.Errorf("llm.auto_job_retry_delays[%d] must not be empty", i)
+		}
+		d, err := time.ParseDuration(s)
+		if err != nil {
+			return fmt.Errorf("llm.auto_job_retry_delays[%d] invalid duration %q: %w", i, raw, err)
+		}
+		if d <= 0 {
+			return fmt.Errorf("llm.auto_job_retry_delays[%d] must be positive (got %q)", i, raw)
+		}
 	}
 	if c.Bot.HistoryLimit <= 0 {
 		return errors.New("bot.history_limit must be positive")

@@ -484,10 +484,11 @@ func (s *Server) handleConfig(w http.ResponseWriter, _ *http.Request) {
 			"uv_cache_dir": cfg.Paths.UVCacheDir,
 		},
 		"llm": map[string]any{
-			"agent_max_steps_chat": cfg.LLM.AgentMaxStepsChat,
-			"agent_max_steps_auto": cfg.LLM.AgentMaxStepsAuto,
-			"models":               models,
-			"routes":               routes,
+			"agent_max_steps_chat":  cfg.LLM.AgentMaxStepsChat,
+			"agent_max_steps_auto":  cfg.LLM.AgentMaxStepsAuto,
+			"auto_job_retry_delays": cfg.LLM.AutoJobRetryDelays,
+			"models":                models,
+			"routes":                routes,
 		},
 		"bot": map[string]any{
 			"names":                        cfg.Bot.Names,

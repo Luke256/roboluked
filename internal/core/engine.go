@@ -17,8 +17,9 @@ import (
 )
 
 var defaultAutoJobRetryDelays = []time.Duration{
-	1 * time.Minute,
-	3 * time.Minute,
+	5 * time.Minute,
+	15 * time.Minute,
+	30 * time.Minute,
 }
 
 var (
@@ -185,19 +186,24 @@ func NewEngine(cfg *config.Config, coreDB *db.DB, opts ...EngineOption) (*Engine
 	idleCh := make(chan struct{})
 	close(idleCh)
 
+	autoJobRetryDelays := cfg.LLM.ParsedAutoJobRetryDelays()
+	if autoJobRetryDelays == nil {
+		autoJobRetryDelays = append([]time.Duration(nil), defaultAutoJobRetryDelays...)
+	}
+
 	e := &Engine{
-		cfg:            cfg,
-		db:             coreDB,
-		loc:            loc,
-		now:            time.Now,
+		cfg:                cfg,
+		db:                 coreDB,
+		loc:                loc,
+		now:                time.Now,
 		runner:             RunScript,
 		toolRunner:         RunToolScript,
 		busyRetryDelay:     1 * time.Second,
-		autoJobRetryDelays: append([]time.Duration(nil), defaultAutoJobRetryDelays...),
+		autoJobRetryDelays: autoJobRetryDelays,
 		running:            make(map[string]bool),
-		lastEventAt:     make(map[string]time.Time),
-		reminderCancels: make(map[int64]context.CancelFunc),
-		idleCh:          idleCh,
+		lastEventAt:        make(map[string]time.Time),
+		reminderCancels:    make(map[int64]context.CancelFunc),
+		idleCh:             idleCh,
 	}
 	for _, opt := range opts {
 		opt(e)

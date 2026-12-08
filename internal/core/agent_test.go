@@ -2705,4 +2705,57 @@ func TestEngineAutoJobDelayedRetryOnTransientError(t *testing.T) {
 			t.Fatalf("once-only job directory should be preserved after agent failure, got err=%v", err)
 		}
 	})
+
+	t.Run("reads retry delays from config and honors empty slice to disable", func(t *testing.T) {
+		cfgWithDelays := setupTestEnv(t)
+		cfgWithDelays.Dispatcher.QuietHours.Enabled = false
+		cfgWithDelays.LLM.AutoJobRetryDelays = []string{"5ms", "5ms"}
+
+		eng1, sink1 := newTestEngine(t, cfgWithDelays, WithScriptRunner(stubRunner))
+		mock1 := &outcomeLLM{outcomes: []struct {
+			resp llm.GenerateResponse
+			err  error
+		}{
+			{err: highDemandErr},
+			{err: highDemandErr},
+			{resp: llm.GenerateResponse{Text: "config設定の2回目リトライで成功"}},
+		}}
+		ag1, err := NewAgent(eng1, mock1)
+		if err != nil {
+			t.Fatalf("NewAgent: %v", err)
+		}
+		eng1.SetAgent(ag1)
+		if _, err := eng1.Jobs().SaveJob(JobMeta{ID: "cfg_retry", Name: "設定リトライ", Status: JobStatusActive}); err != nil {
+			t.Fatalf("SaveJob: %v", err)
+		}
+		if _, err := eng1.ExecuteJob(ctx, "cfg_retry", RunScriptInput{Trigger: "schedule"}); err != nil {
+			t.Fatalf("ExecuteJob: %v", err)
+		}
+		if len(mock1.Requests()) != 3 || len(sink1.Notifications()) != 1 {
+			t.Fatalf("calls=%d notes=%d, want 3/1", len(mock1.Requests()), len(sink1.Notifications()))
+		}
+
+		cfgDisabled := setupTestEnv(t)
+		cfgDisabled.Dispatcher.QuietHours.Enabled = false
+		cfgDisabled.LLM.AutoJobRetryDelays = []string{}
+		eng2, _ := newTestEngine(t, cfgDisabled, WithScriptRunner(stubRunner))
+		mock2 := &outcomeLLM{outcomes: []struct {
+			resp llm.GenerateResponse
+			err  error
+		}{{err: highDemandErr}}}
+		ag2, err := NewAgent(eng2, mock2)
+		if err != nil {
+			t.Fatalf("NewAgent: %v", err)
+		}
+		eng2.SetAgent(ag2)
+		if _, err := eng2.Jobs().SaveJob(JobMeta{ID: "cfg_no_retry", Name: "リトライ無効", Status: JobStatusActive}); err != nil {
+			t.Fatalf("SaveJob: %v", err)
+		}
+		if _, err := eng2.ExecuteJob(ctx, "cfg_no_retry", RunScriptInput{Trigger: "schedule"}); err != nil {
+			t.Fatalf("ExecuteJob: %v", err)
+		}
+		if len(mock2.Requests()) != 1 {
+			t.Fatalf("disabled retry calls = %d, want 1", len(mock2.Requests()))
+		}
+	})
 }
