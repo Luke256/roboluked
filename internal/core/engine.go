@@ -132,6 +132,7 @@ type Engine struct {
 	customTools    *CustomToolManager
 	stores         *StoreManager
 	attachments    *AttachmentManager
+	channelContext *ChannelContextBuffer
 	scheduler      *Scheduler
 	dispatcher     *Dispatcher
 	loc            *time.Location
@@ -236,6 +237,7 @@ func NewEngine(cfg *config.Config, coreDB *db.DB, opts ...EngineOption) (*Engine
 	e.customTools = tm
 	e.stores = sm
 	e.attachments = am
+	e.channelContext = NewChannelContextBuffer(DefaultChannelContextMaxEntries, DefaultChannelContextMaxContentRunes)
 	e.dispatcher = disp
 	e.scheduler = NewScheduler(jm, loc, e.now, e.onScheduledTrigger, e.onExpiredOnce)
 	return e, nil

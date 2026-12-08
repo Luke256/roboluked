@@ -388,7 +388,11 @@ func (a *Agent) RunAutoJob(ctx context.Context, job JobMeta, out *ScriptOutput) 
 		maxSteps = 5
 	}
 	userPrompt := prompt.String()
-	turnMsg, err := a.buildTurnUserMessage(ctx, "auto_job", 0, nil, userPrompt)
+	var channelCtx []ChannelContextMessage
+	if a.engine != nil {
+		channelCtx = a.engine.SnapshotActiveChannelContexts(ctx, a.now())
+	}
+	turnMsg, err := a.buildTurnUserMessage(ctx, "auto_job", 0, channelCtx, userPrompt)
 	if err != nil {
 		return Reply{}, err
 	}

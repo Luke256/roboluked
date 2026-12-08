@@ -11,10 +11,12 @@ import (
 	"roboluked/internal/db"
 )
 
-// ChannelContextMessage represents a recent in-memory message observed in the same
-// channel (including third-party users outside allowed_user_ids). It is used solely as
-// read-only prompt context and is never persisted to core.db.
+// ChannelContextMessage represents a recent short-term cached message observed in a
+// channel (including third-party users and other bots such as Markov). It is kept in a
+// bounded TTL cache separate from the long-term messages timeline.
 type ChannelContextMessage struct {
+	Source       string
+	Channel      string
 	AuthorName   string
 	IsThirdParty bool
 	IsBot        bool

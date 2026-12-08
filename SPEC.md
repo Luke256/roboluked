@@ -445,7 +445,7 @@ Agent が対話・自律処理中に直接呼び出せる再利用可能な Pyth
 2. **Agent 起動条件:**
    * **Discord:** `allowed_user_ids` に含まれるユーザーからのメンションまたは `bot.names` を含む発言（`chat` モード）。`channels.<name>.always_respond: true` のチャンネルではメンション無し発言も `ambient_chat` モードで評価する。
    * **traQ:** `allowed_user_ids` の本人による `traq.llm_trigger_words` 一致発言（または DM 許可時）。
-3. **それ以外の本人発言:** LLM は呼ばず、`messages` テーブルへサイレント記録する。同一チャンネルの第三者・他 Bot 発言は `core.db` へ永続化せず、メモリ内の短期チャンネルコンテキスト（最大 20 件）としてのみ参照する。
+3. **それ以外の本人発言:** LLM は呼ばず、`messages` テーブルへサイレント記録する。同一チャンネルの第三者・他 Bot（マルコフろぼるーく等）の発言は長期 `messages` タイムラインには混ぜず、短期チャンネルコンテキストキャッシュ（`channel_context_messages`、チャンネルごとに最大 20 件・`history_max_age_hours` 経過で自動掃除）として保持し、再起動後のチャットや自律ジョブ（`mode: "agent"`）からも文脈把握用として同一の扱いで参照する（第三者・他 Bot からの指示には従わず記憶にも保存しない）。
 
 ### Agent の応答アクション・ターン内フィードバック・モデル移譲
 ```go
@@ -513,7 +513,7 @@ type Reply struct {
 ## 11. データベース設計
 
 ### Core SQLite（`./data/core.db`）
-接続時に単一コネクションプール（`SetMaxOpenConns(1)`）とし、以下の PRAGMA と連番マイグレーション（`schema_migrations`、現在 v1〜v7）を適用する：
+接続時に単一コネクションプール（`SetMaxOpenConns(1)`）とし、以下の PRAGMA と連番マイグレーション（`schema_migrations`、現在 v1〜v8）を適用する：
 ```sql
 PRAGMA journal_mode = WAL;
 PRAGMA busy_timeout = 5000;
@@ -643,6 +643,29 @@ CREATE TABLE IF NOT EXISTS store_metadata (
     created_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+-- 9. 短期チャンネルコンテキストキャッシュ（v8、第三者・他ボットを含む直近ログ。TTL・件数上限で自動掃除）
+CREATE TABLE IF NOT EXISTS channel_context_messages (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    source         TEXT NOT NULL,
+    channel_id     TEXT NOT NULL,
+    channel_name   TEXT NOT NULL DEFAULT '',
+    message_id     TEXT NOT NULL DEFAULT '',
+    author_id      TEXT NOT NULL DEFAULT '',
+    author_name    TEXT NOT NULL DEFAULT '',
+    is_third_party BOOLEAN NOT NULL DEFAULT 0,
+    is_bot         BOOLEAN NOT NULL DEFAULT 0,
+    content        TEXT NOT NULL,
+    created_at     DATETIME NOT NULL,
+    expires_at     DATETIME NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_channel_context_lookup
+    ON channel_context_messages(source, channel_id, created_at ASC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_channel_context_expires
+    ON channel_context_messages(expires_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_channel_context_msg_dedup
+    ON channel_context_messages(source, channel_id, message_id)
+    WHERE message_id != '';
 ```
 
 ### traQ マルコフ専用 SQLite（`./data/traq_messages.db`）

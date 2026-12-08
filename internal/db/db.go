@@ -187,6 +187,34 @@ CREATE TABLE IF NOT EXISTS store_metadata (
 );
 `,
 	},
+	{
+		version: 8,
+		name:    "channel_context_messages",
+		sql: `
+-- 9. 短期チャンネルコンテキストキャッシュ（第三者・他ボットを含む直近ログ。TTL・件数上限で自動掃除）
+CREATE TABLE IF NOT EXISTS channel_context_messages (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    source         TEXT NOT NULL,
+    channel_id     TEXT NOT NULL,
+    channel_name   TEXT NOT NULL DEFAULT '',
+    message_id     TEXT NOT NULL DEFAULT '',
+    author_id      TEXT NOT NULL DEFAULT '',
+    author_name    TEXT NOT NULL DEFAULT '',
+    is_third_party BOOLEAN NOT NULL DEFAULT 0,
+    is_bot         BOOLEAN NOT NULL DEFAULT 0,
+    content        TEXT NOT NULL,
+    created_at     DATETIME NOT NULL,
+    expires_at     DATETIME NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_channel_context_lookup
+    ON channel_context_messages(source, channel_id, created_at ASC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_channel_context_expires
+    ON channel_context_messages(expires_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_channel_context_msg_dedup
+    ON channel_context_messages(source, channel_id, message_id)
+    WHERE message_id != '';
+`,
+	},
 }
 
 // Open opens (or creates) the SQLite database at path, applies required PRAGMAs,

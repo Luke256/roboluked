@@ -190,17 +190,31 @@ func (a *Adapter) ensureChannelContext() *core.ChannelContextBuffer {
 }
 
 func (a *Adapter) recordChannelContext(channelID string, entry channelContextEntry) {
+	if a.engine != nil {
+		logicalChannel := ""
+		if a.cfg != nil {
+			logicalChannel = a.cfg.LookupLogicalChannel("discord", channelID)
+		}
+		a.engine.RecordChannelContext(a.baseContext(), "discord", channelID, logicalChannel, entry, a.currentTime())
+		return
+	}
 	a.ensureChannelContext().Record(channelID, entry, a.currentTime(), a.cfg.Bot.HistoryMaxAgeHours)
 }
 
-// snapshotChannelContext returns recent in-memory channel messages when at least one
-// third-party message is present within the retention window; otherwise returns nil so
-// private/single-user channels avoid redundant prompt context.
+// snapshotChannelContext returns recent cached channel messages when at least one
+// third-party or named external bot message is present within the retention window;
+// otherwise returns nil so private/single-user channels avoid redundant prompt context.
 func (a *Adapter) snapshotChannelContext(channelID, excludeMessageID string) []core.ChannelContextMessage {
-	return a.ensureChannelContext().Snapshot(channelID, excludeMessageID, a.currentTime(), a.cfg.Bot.HistoryMaxAgeHours, false)
+	if a.engine != nil {
+		return a.engine.SnapshotChannelContext(a.baseContext(), "discord", channelID, excludeMessageID, a.currentTime(), true)
+	}
+	return a.ensureChannelContext().Snapshot(channelID, excludeMessageID, a.currentTime(), a.cfg.Bot.HistoryMaxAgeHours, true)
 }
 
 func (a *Adapter) lookupChannelMessageAuthor(channelID, messageID string) string {
+	if a.engine != nil {
+		return a.engine.LookupChannelContextAuthor(a.baseContext(), "discord", channelID, messageID, a.currentTime())
+	}
 	return a.ensureChannelContext().LookupAuthor(channelID, messageID)
 }
 

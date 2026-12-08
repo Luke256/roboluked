@@ -930,6 +930,14 @@ func (a *Adapter) ensureChannelContext() *core.ChannelContextBuffer {
 }
 
 func (a *Adapter) recordChannelContext(channelID string, entry channelContextEntry) {
+	if a.engine != nil {
+		logicalChannel := ""
+		if a.cfg != nil {
+			logicalChannel = a.cfg.LookupLogicalChannel("traq", channelID)
+		}
+		a.engine.RecordChannelContext(a.baseContext(), "traq", channelID, logicalChannel, entry, a.currentTime())
+		return
+	}
 	a.ensureChannelContext().Record(channelID, entry, a.currentTime(), a.cfg.Bot.HistoryMaxAgeHours)
 }
 
@@ -937,6 +945,9 @@ func (a *Adapter) snapshotChannelContext(channelID, excludeMessageID string) []c
 	// Include channelContext whenever third-party messages OR external/named bot
 	// (e.g. Markov) messages exist, so the LLM sees non-DB channel exchanges without
 	// duplicating solo owner+assistant chats already stored in core.db.
+	if a.engine != nil {
+		return a.engine.SnapshotChannelContext(a.baseContext(), "traq", channelID, excludeMessageID, a.currentTime(), true)
+	}
 	return a.ensureChannelContext().Snapshot(channelID, excludeMessageID, a.currentTime(), a.cfg.Bot.HistoryMaxAgeHours, true)
 }
 

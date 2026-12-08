@@ -501,3 +501,84 @@ func TestTraQEmbedFormattingAndSoloChannelContextOmission(t *testing.T) {
 		}
 	}
 }
+
+func TestTraQChannelContextSurvivesAdapterRestart(t *testing.T) {
+	adapter1, client, mockLLM, eng, markovStore := setupTraQTestEnv(t,
+		llm.GenerateResponse{Text: "三田線の駅だね！"},
+	)
+
+	base := time.Now().Add(-10 * time.Second)
+	// Seed markov corpus so Markov generates a reply.
+	adapter1.handleMessageCreated(payload.Message{
+		ID:        "seed-restart-1",
+		ChannelID: "ch-times",
+		User:      payload.User{ID: "owner-uuid", Name: "luke"},
+		Text:      "武蔵小山、目黒、日比谷、神保町",
+		PlainText: "武蔵小山、目黒、日比谷、神保町",
+		CreatedAt: base,
+	}, false)
+
+	// Owner calls Markov and a third-party chimes in.
+	adapter1.handleMessageCreated(payload.Message{
+		ID:        "call-1",
+		ChannelID: "ch-times",
+		User:      payload.User{ID: "owner-uuid", Name: "luke"},
+		Text:      "ろぼるーく、何か提案して",
+		PlainText: "ろぼるーく、何か提案して",
+		CreatedAt: base.Add(time.Second),
+	}, false)
+	adapter1.wg.Wait()
+	posts := client.snapshotPosts()
+	if len(posts) < 1 {
+		t.Fatalf("expected markov post after calling")
+	}
+	markovReply := posts[len(posts)-1].content
+	adapter1.handleMessageCreated(payload.Message{
+		ID:        "tp-1",
+		ChannelID: "ch-times",
+		User:      payload.User{ID: "alice-uuid", Name: "alice", DisplayName: "アリス"},
+		Text:      "それ三田線では",
+		PlainText: "それ三田線では",
+		CreatedAt: time.Now().Add(time.Second),
+	}, false)
+
+	// Simulate restart: construct a brand-new Engine and Adapter sharing the same core.db.
+	eng2, err := core.NewEngine(adapter1.cfg, eng.DB())
+	if err != nil {
+		t.Fatalf("NewEngine restart: %v", err)
+	}
+	ag2, err := core.NewAgent(eng2, mockLLM)
+	if err != nil {
+		t.Fatalf("NewAgent restart: %v", err)
+	}
+	eng2.SetAgent(ag2)
+	markovEng2, err := markov.NewWithDeps(markovStore, simpleTok{}, 30)
+	if err != nil {
+		t.Fatalf("markov.NewWithDeps: %v", err)
+	}
+	adapter2 := newAdapterWithClient(adapter1.cfg, eng2, client, markovEng2, "bot-uuid")
+	t.Cleanup(func() { _ = adapter2.Close() })
+
+	// Owner asks LLM in the same channel after restart -> both Markov and third-party context are present.
+	adapter2.handleMessageCreated(payload.Message{
+		ID:        "ask-after-restart",
+		ChannelID: "ch-times",
+		User:      payload.User{ID: "owner-uuid", Name: "luke"},
+		Text:      "@BOT_roboluke AIるーく さっきの何？",
+		PlainText: "@BOT_roboluke AIるーく さっきの何？",
+		CreatedAt: time.Now().Add(2 * time.Second),
+	}, false)
+
+	if mockLLM.count() != 1 {
+		t.Fatalf("LLM calls = %d, want 1", mockLLM.count())
+	}
+	reqPrompt := mockLLM.requests[0].Messages[0].Text
+	for _, want := range []string{
+		"bot:roboluke_markov] " + markovReply,
+		"third_party:アリス] それ三田線では",
+	} {
+		if !strings.Contains(reqPrompt, want) {
+			t.Errorf("post-restart prompt missing %q:\n%s", want, reqPrompt)
+		}
+	}
+}

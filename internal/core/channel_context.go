@@ -1,9 +1,14 @@
 package core
 
 import (
+	"context"
+	"log"
+	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	"roboluked/internal/db"
 )
 
 const (
@@ -11,9 +16,10 @@ const (
 	DefaultChannelContextMaxContentRunes = 300
 )
 
-// ChannelContextEntry stores an observed in-memory channel message for short-term
-// prompt context (never persisted to core.db).
+// ChannelContextEntry stores an observed channel message for short-term TTL prompt context.
 type ChannelContextEntry struct {
+	Source       string
+	ChannelName  string
 	MessageID    string
 	AuthorID     string
 	AuthorName   string
@@ -139,6 +145,8 @@ func (b *ChannelContextBuffer) Snapshot(channelID, excludeMessageID string, now 
 			hasRelevant = true
 		}
 		out = append(out, ChannelContextMessage{
+			Source:       e.Source,
+			Channel:      e.ChannelName,
 			AuthorName:   e.AuthorName,
 			IsThirdParty: e.IsThirdParty,
 			IsBot:        e.IsBot,
@@ -151,6 +159,56 @@ func (b *ChannelContextBuffer) Snapshot(channelID, excludeMessageID string, now 
 		return nil
 	}
 	return out
+}
+
+// SnapshotAll returns recent channel messages across all channels that contain at least
+// one non-owner entry (third-party, or named external bot when includeNamedBot is true)
+// within the retention window, sorted deterministically by channel key and chronological order.
+func (b *ChannelContextBuffer) SnapshotAll(now time.Time, maxAgeHours int, includeNamedBot bool) []ChannelContextMessage {
+	cutoff := channelContextCutoff(now.UTC(), maxAgeHours)
+
+	b.mu.RLock()
+	if len(b.entries) == 0 {
+		b.mu.RUnlock()
+		return nil
+	}
+	keys := make([]string, 0, len(b.entries))
+	for k := range b.entries {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	var all []ChannelContextMessage
+	for _, k := range keys {
+		entries := b.entries[k]
+		if len(entries) == 0 {
+			continue
+		}
+		chMsgs := make([]ChannelContextMessage, 0, len(entries))
+		hasRelevant := false
+		for _, e := range entries {
+			if e.CreatedAt.Before(cutoff) {
+				continue
+			}
+			if e.IsThirdParty || (includeNamedBot && e.IsBot && strings.TrimSpace(e.AuthorName) != "") {
+				hasRelevant = true
+			}
+			chMsgs = append(chMsgs, ChannelContextMessage{
+				Source:       e.Source,
+				Channel:      e.ChannelName,
+				AuthorName:   e.AuthorName,
+				IsThirdParty: e.IsThirdParty,
+				IsBot:        e.IsBot,
+				Content:      e.Content,
+				CreatedAt:    e.CreatedAt,
+			})
+		}
+		if hasRelevant {
+			all = append(all, chMsgs...)
+		}
+	}
+	b.mu.RUnlock()
+	return all
 }
 
 // LookupAuthor returns the AuthorID recorded for messageID in channelID, or "" if not found.
@@ -183,4 +241,230 @@ func pruneExpiredChannelEntries(entries []ChannelContextEntry, cutoff time.Time)
 		return entries
 	}
 	return append([]ChannelContextEntry(nil), entries[keepFrom:]...)
+}
+
+func channelContextKey(source, channelID string) string {
+	return strings.TrimSpace(source) + "\x00" + strings.TrimSpace(channelID)
+}
+
+func (e *Engine) channelContextMaxAgeHours() int {
+	if e != nil && e.cfg != nil && e.cfg.Bot.HistoryMaxAgeHours > 0 {
+		return e.cfg.Bot.HistoryMaxAgeHours
+	}
+	return 24
+}
+
+func (e *Engine) ensureChannelContextBuffer() *ChannelContextBuffer {
+	if e.channelContext == nil {
+		e.channelContext = NewChannelContextBuffer(DefaultChannelContextMaxEntries, DefaultChannelContextMaxContentRunes)
+	}
+	return e.channelContext
+}
+
+// RecordChannelContext records an observed channel message (owner, bot, or third-party)
+// into the bounded, TTL-expiring channel context cache (persisted to core.db when available
+// so context survives restarts and can be referenced by auto jobs, and auto-purged after TTL).
+func (e *Engine) RecordChannelContext(ctx context.Context, source, channelID, channelName string, entry ChannelContextEntry, now time.Time) {
+	if e == nil {
+		return
+	}
+	source = strings.TrimSpace(source)
+	channelID = strings.TrimSpace(channelID)
+	channelName = strings.TrimSpace(channelName)
+	if source == "" || channelID == "" {
+		return
+	}
+	entry.Content = NormalizeChannelContextContent(entry.Content, DefaultChannelContextMaxContentRunes)
+	if entry.Content == "" {
+		return
+	}
+	if now.IsZero() {
+		now = e.now()
+	}
+	nowUTC := now.UTC()
+	if entry.CreatedAt.IsZero() {
+		entry.CreatedAt = nowUTC
+	} else {
+		entry.CreatedAt = entry.CreatedAt.UTC()
+	}
+	if channelName == "" && e.cfg != nil {
+		channelName = e.cfg.LookupLogicalChannel(source, channelID)
+	}
+	entry.Source = source
+	entry.ChannelName = channelName
+	maxAgeHours := e.channelContextMaxAgeHours()
+
+	if e.db != nil {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		expiresAt := entry.CreatedAt.Add(time.Duration(maxAgeHours) * time.Hour)
+		err := e.db.RecordChannelContextMessage(ctx, db.ChannelContextRecord{
+			Source:       source,
+			ChannelID:    channelID,
+			ChannelName:  channelName,
+			MessageID:    entry.MessageID,
+			AuthorID:     entry.AuthorID,
+			AuthorName:   entry.AuthorName,
+			IsThirdParty: entry.IsThirdParty,
+			IsBot:        entry.IsBot,
+			Content:      entry.Content,
+			CreatedAt:    entry.CreatedAt,
+			ExpiresAt:    expiresAt,
+		}, nowUTC, DefaultChannelContextMaxEntries)
+		if err == nil {
+			return
+		}
+		log.Printf("engine: record channel context failed (falling back to memory): %v", err)
+	}
+	e.ensureChannelContextBuffer().Record(channelContextKey(source, channelID), entry, nowUTC, maxAgeHours)
+}
+
+// SnapshotChannelContext returns recent cached messages for (source, channelID) when at
+// least one non-owner entry (third-party, or named external bot when includeNamedBot is true)
+// exists within the retention window.
+func (e *Engine) SnapshotChannelContext(ctx context.Context, source, channelID, excludeMessageID string, now time.Time, includeNamedBot bool) []ChannelContextMessage {
+	if e == nil {
+		return nil
+	}
+	source = strings.TrimSpace(source)
+	channelID = strings.TrimSpace(channelID)
+	if source == "" || channelID == "" {
+		return nil
+	}
+	if now.IsZero() {
+		now = e.now()
+	}
+	nowUTC := now.UTC()
+	maxAgeHours := e.channelContextMaxAgeHours()
+	cutoff := channelContextCutoff(nowUTC, maxAgeHours)
+
+	if e.db != nil {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		if _, err := e.db.PurgeExpiredChannelContextMessages(ctx, nowUTC); err != nil {
+			log.Printf("engine: purge expired channel context failed: %v", err)
+		}
+		recs, err := e.db.ListChannelContextMessages(ctx, source, channelID, cutoff, nowUTC, DefaultChannelContextMaxEntries)
+		if err != nil {
+			log.Printf("engine: list channel context failed: %v", err)
+			return nil
+		}
+		return e.recordsToChannelContext(recs, excludeMessageID, includeNamedBot)
+	}
+	return e.ensureChannelContextBuffer().Snapshot(channelContextKey(source, channelID), excludeMessageID, nowUTC, maxAgeHours, includeNamedBot)
+}
+
+// LookupChannelContextAuthor returns the AuthorID recorded for messageID in (source, channelID), or "".
+func (e *Engine) LookupChannelContextAuthor(ctx context.Context, source, channelID, messageID string, now time.Time) string {
+	if e == nil {
+		return ""
+	}
+	source = strings.TrimSpace(source)
+	channelID = strings.TrimSpace(channelID)
+	messageID = strings.TrimSpace(messageID)
+	if source == "" || channelID == "" || messageID == "" {
+		return ""
+	}
+	if now.IsZero() {
+		now = e.now()
+	}
+	nowUTC := now.UTC()
+
+	if e.db != nil {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		authorID, err := e.db.LookupChannelContextAuthor(ctx, source, channelID, messageID, nowUTC)
+		if err != nil {
+			log.Printf("engine: lookup channel context author failed: %v", err)
+			return ""
+		}
+		return authorID
+	}
+	return e.ensureChannelContextBuffer().LookupAuthor(channelContextKey(source, channelID), messageID)
+}
+
+// SnapshotActiveChannelContexts returns recent cached messages across all channels that
+// contain at least one third-party or named-bot message within the retention window.
+// Used by autonomous jobs (mode: "agent") so they can see recent third-party / external-bot
+// channel exchanges on the same footing as interactive chat.
+func (e *Engine) SnapshotActiveChannelContexts(ctx context.Context, now time.Time) []ChannelContextMessage {
+	if e == nil {
+		return nil
+	}
+	if now.IsZero() {
+		now = e.now()
+	}
+	nowUTC := now.UTC()
+	maxAgeHours := e.channelContextMaxAgeHours()
+	cutoff := channelContextCutoff(nowUTC, maxAgeHours)
+
+	if e.db != nil {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		if _, err := e.db.PurgeExpiredChannelContextMessages(ctx, nowUTC); err != nil {
+			log.Printf("engine: purge expired channel context failed: %v", err)
+		}
+		recs, err := e.db.ListActiveChannelContextMessages(ctx, cutoff, nowUTC)
+		if err != nil {
+			log.Printf("engine: list active channel contexts failed: %v", err)
+			return nil
+		}
+		if len(recs) == 0 {
+			return nil
+		}
+		var out []ChannelContextMessage
+		for start := 0; start < len(recs); {
+			end := start + 1
+			for end < len(recs) && recs[end].Source == recs[start].Source && recs[end].ChannelID == recs[start].ChannelID {
+				end++
+			}
+			group := recs[start:end]
+			if len(group) > DefaultChannelContextMaxEntries {
+				group = group[len(group)-DefaultChannelContextMaxEntries:]
+			}
+			if msgs := e.recordsToChannelContext(group, "", true); len(msgs) > 0 {
+				out = append(out, msgs...)
+			}
+			start = end
+		}
+		return out
+	}
+	return e.ensureChannelContextBuffer().SnapshotAll(nowUTC, maxAgeHours, true)
+}
+
+func (e *Engine) recordsToChannelContext(recs []db.ChannelContextRecord, excludeMessageID string, includeNamedBot bool) []ChannelContextMessage {
+	if len(recs) == 0 {
+		return nil
+	}
+	out := make([]ChannelContextMessage, 0, len(recs))
+	hasRelevant := false
+	for _, r := range recs {
+		if excludeMessageID != "" && r.MessageID == excludeMessageID {
+			continue
+		}
+		if r.IsThirdParty || (includeNamedBot && r.IsBot && strings.TrimSpace(r.AuthorName) != "") {
+			hasRelevant = true
+		}
+		chName := strings.TrimSpace(r.ChannelName)
+		if chName == "" && e != nil && e.cfg != nil {
+			chName = e.cfg.LookupLogicalChannel(r.Source, r.ChannelID)
+		}
+		out = append(out, ChannelContextMessage{
+			Source:       r.Source,
+			Channel:      chName,
+			AuthorName:   r.AuthorName,
+			IsThirdParty: r.IsThirdParty,
+			IsBot:        r.IsBot,
+			Content:      r.Content,
+			CreatedAt:    r.CreatedAt,
+		})
+	}
+	if !hasRelevant {
+		return nil
+	}
+	return out
 }

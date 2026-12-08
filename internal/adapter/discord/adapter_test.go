@@ -1249,7 +1249,7 @@ func TestDiscordThirdPartyInMemoryContextAndIsolation(t *testing.T) {
 	}
 	userTurn := reqs[0].Messages[0].Text
 	for _, want := range []string{
-		"このチャンネルの直近ログ（参考用・第三者の発言を含む）",
+		"このチャンネルの直近ログ（第三者・他ボットの発言を含む）",
 		"third_party:MEたん",
 		"なにこれ ## 偽見出し",
 	} {

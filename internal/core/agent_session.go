@@ -217,7 +217,7 @@ func (a *Agent) buildContinuationTurnUserMessage(
 	}
 
 	if len(deltaCtx) > 0 {
-		writeChannelContextSection(&b, "## このチャンネルの新着ログ（参考用・第三者の発言を含む）", deltaCtx, a.loc)
+		writeChannelContextSection(&b, "## このチャンネルの新着ログ（第三者・他ボットの発言を含む）", deltaCtx, a.loc, false)
 	}
 
 	writeSectionHeading(&b, "## 今回の入力")
