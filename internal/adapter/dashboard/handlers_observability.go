@@ -451,11 +451,18 @@ func (s *Server) handleConfig(w http.ResponseWriter, _ *http.Request) {
 	sort.Strings(modelNames)
 	for _, k := range modelNames {
 		mc := cfg.LLM.Models[k]
-		models = append(models, map[string]any{
+		entry := map[string]any{
 			"profile":  k,
 			"provider": mc.Provider,
 			"model":    mc.Model,
-		})
+		}
+		if tier := strings.TrimSpace(mc.ServiceTier); tier != "" {
+			entry["service_tier"] = tier
+		}
+		if fb := strings.TrimSpace(mc.Fallback); fb != "" {
+			entry["fallback"] = fb
+		}
+		models = append(models, entry)
 	}
 
 	routes := map[string]string{

@@ -112,6 +112,7 @@ func main() {
 				Provider:    mc.Provider,
 				Model:       mc.Model,
 				ServiceTier: mc.ServiceTier,
+				Fallback:    mc.Fallback,
 				Client:      client,
 			}
 		}

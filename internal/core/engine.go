@@ -13,7 +13,13 @@ import (
 
 	"roboluked/internal/config"
 	"roboluked/internal/db"
+	"roboluked/internal/llm"
 )
+
+var defaultAutoJobRetryDelays = []time.Duration{
+	1 * time.Minute,
+	3 * time.Minute,
+}
 
 var (
 	ErrJobAlreadyRunning     = errors.New("job is already running")
@@ -94,6 +100,20 @@ func WithBusyRetryDelay(d time.Duration) EngineOption {
 	}
 }
 
+// WithAutoJobRetryDelays overrides the delayed retry backoff schedule used when an
+// asynchronously triggered autonomous job (mode: "agent") encounters a transient LLM error.
+// Passing an empty non-nil slice disables delayed retries.
+func WithAutoJobRetryDelays(delays []time.Duration) EngineOption {
+	return func(e *Engine) {
+		if delays == nil {
+			return
+		}
+		cp := make([]time.Duration, len(delays))
+		copy(cp, delays)
+		e.autoJobRetryDelays = cp
+	}
+}
+
 // WithCoreSecrets registers Core-level secrets (Discord/traQ/LLM/Webhook tokens) so
 // Engine redaction masks them alongside job_secrets.env without reading process env directly.
 func WithCoreSecrets(secrets config.CoreSecrets) EngineOption {
@@ -115,11 +135,12 @@ type Engine struct {
 	dispatcher     *Dispatcher
 	loc            *time.Location
 	now            func() time.Time
-	runner           ScriptRunnerFunc
-	toolRunner       ToolRunnerFunc
-	busyRetryDelay   time.Duration
-	startedAt        time.Time
-	coreSecretValues []string
+	runner             ScriptRunnerFunc
+	toolRunner         ToolRunnerFunc
+	busyRetryDelay     time.Duration
+	autoJobRetryDelays []time.Duration
+	startedAt          time.Time
+	coreSecretValues   []string
 
 	agentMu sync.RWMutex
 	agent   *Agent
@@ -169,10 +190,11 @@ func NewEngine(cfg *config.Config, coreDB *db.DB, opts ...EngineOption) (*Engine
 		db:             coreDB,
 		loc:            loc,
 		now:            time.Now,
-		runner:         RunScript,
-		toolRunner:     RunToolScript,
-		busyRetryDelay: 1 * time.Second,
-		running:         make(map[string]bool),
+		runner:             RunScript,
+		toolRunner:         RunToolScript,
+		busyRetryDelay:     1 * time.Second,
+		autoJobRetryDelays: append([]time.Duration(nil), defaultAutoJobRetryDelays...),
+		running:            make(map[string]bool),
 		lastEventAt:     make(map[string]time.Time),
 		reminderCancels: make(map[int64]context.CancelFunc),
 		idleCh:          idleCh,
@@ -1097,13 +1119,16 @@ func (e *Engine) handleJobSuccess(ctx context.Context, job JobMeta, triggerType 
 
 	shouldNotify := out.Notify
 	var msgText string
+	var agentErrSummary *string
 
 	switch mode {
 	case "agent":
 		if agent := e.Agent(); agent != nil {
-			reply, aErr := agent.RunAutoJob(ctx, job, out)
+			reply, aErr := e.runAutoJobWithRetry(ctx, agent, job, triggerType, out)
 			if aErr != nil {
 				log.Printf("engine: autonomous agent for %q failed: %v", job.ID, aErr)
+				s := summarizeAgentError(aErr)
+				agentErrSummary = &s
 				shouldNotify = false
 			} else if reply.Action == ReplyActionReply && strings.TrimSpace(reply.Text) != "" {
 				shouldNotify = true
@@ -1200,13 +1225,14 @@ func (e *Engine) handleJobSuccess(ctx context.Context, job JobMeta, triggerType 
 
 	if e.db != nil {
 		_, _ = e.db.InsertJobRun(ctx, db.JobRun{
-			JobID:       job.ID,
-			TriggerType: triggerType,
-			ExitCode:    res.ExitCode,
-			Notified:    notified,
-			Priority:    priorityPtr,
-			DurationMS:  durationMS,
-			RanAt:       ranAt,
+			JobID:        job.ID,
+			TriggerType:  triggerType,
+			ExitCode:     res.ExitCode,
+			Notified:     notified,
+			Priority:     priorityPtr,
+			DurationMS:   durationMS,
+			ErrorSummary: agentErrSummary,
+			RanAt:        ranAt,
 		})
 	}
 
@@ -1238,7 +1264,7 @@ func (e *Engine) handleJobSuccess(ctx context.Context, job JobMeta, triggerType 
 
 	// 6. Auto-delete completed once-only job directories so ad-hoc one-shot jobs do not
 	// accumulate under jobs/. Execution history remains in core.db (job_runs / messages).
-	if cleanupOnce {
+	if cleanupOnce && agentErrSummary == nil {
 		if cleaned, cErr := e.jobs.CleanupArchivedOnce(job.ID); cErr != nil {
 			log.Printf("engine: auto-delete completed once job %q failed: %v", job.ID, cErr)
 		} else if cleaned {
@@ -1246,6 +1272,42 @@ func (e *Engine) handleJobSuccess(ctx context.Context, job JobMeta, triggerType 
 			log.Printf("engine: auto-deleted completed once job %q", job.ID)
 		}
 	}
+}
+
+func (e *Engine) runAutoJobWithRetry(ctx context.Context, agent *Agent, job JobMeta, triggerType string, out *ScriptOutput) (Reply, error) {
+	reply, err := agent.RunAutoJob(ctx, job, out)
+	if err == nil || triggerType == "manual" || ctx.Err() != nil || !llm.IsTransientError(err) || len(e.autoJobRetryDelays) == 0 {
+		return reply, err
+	}
+	totalAttempts := len(e.autoJobRetryDelays) + 1
+	for i, delay := range e.autoJobRetryDelays {
+		log.Printf("engine: autonomous agent for %q (%s) hit transient LLM error (attempt %d/%d), retrying in %s: %v",
+			job.ID, triggerType, i+1, totalAttempts, delay, err)
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return Reply{}, ctx.Err()
+			case <-timer.C:
+			}
+		} else if ctx.Err() != nil {
+			return Reply{}, ctx.Err()
+		}
+		reply, err = agent.RunAutoJob(ctx, job, out)
+		if err == nil || ctx.Err() != nil || !llm.IsTransientError(err) {
+			return reply, err
+		}
+	}
+	return reply, err
+}
+
+func summarizeAgentError(err error) string {
+	s := strings.TrimSpace(err.Error())
+	if len(s) > 300 {
+		s = s[:300] + "..."
+	}
+	return "agent: " + s
 }
 
 func (e *Engine) resolveNextRun(spec *NextRunSpec, ranAt time.Time) (time.Time, error) {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"sync"
@@ -198,6 +199,32 @@ func (a *Agent) escalationTarget(mode, currentProfile string) *llm.ModelTarget {
 	return &t
 }
 
+func (a *Agent) fallbackTarget(currentProfile string, failedProfiles map[string]bool) (llm.ModelTarget, bool) {
+	if a.router == nil {
+		return llm.ModelTarget{}, false
+	}
+	for _, candidate := range a.router.FallbackChain(currentProfile) {
+		if failedProfiles[candidate.Profile] {
+			continue
+		}
+		return candidate, true
+	}
+	return llm.ModelTarget{}, false
+}
+
+func (a *Agent) hasFallbackFor(profile string) bool {
+	if a.router == nil {
+		return false
+	}
+	return len(a.router.FallbackChain(profile)) > 0
+}
+
+func isSameUnderlyingModel(a, b llm.ModelTarget) bool {
+	return a.Model != "" &&
+		strings.EqualFold(a.Provider, b.Provider) &&
+		strings.EqualFold(a.Model, b.Model)
+}
+
 // Tools returns the Agent's ToolRegistry.
 func (a *Agent) Tools() *ToolRegistry {
 	return a.tools
@@ -257,7 +284,7 @@ func (a *Agent) runInteractive(ctx context.Context, mode, userMessage string, ex
 	loopRes, err := a.runToolLoop(ctx, mode, target, escTarget, snap, sysPrompt, priorMessages, turnMsg, buildFullTurnMsg, a.chatMaxSteps, rec)
 	rec.finish(ctx, loopRes.reply, err)
 
-	if err == nil && !loopRes.escalated && !loopRes.hitMaxRounds && loopRes.reply.Action == ReplyActionReply && len(loopRes.messages) > 0 {
+	if err == nil && !loopRes.escalated && !loopRes.fellBack && !loopRes.hitMaxRounds && loopRes.reply.Action == ReplyActionReply && len(loopRes.messages) > 0 {
 		nextTurnCount := 1
 		if sess != nil {
 			nextTurnCount = sess.turnCount + 1
@@ -366,28 +393,45 @@ func (a *Agent) WrapJobData(ctx context.Context, job JobMeta, out *ScriptOutput)
 		return "", err
 	}
 	rec := a.newTraceRecorder("llm_wrap", 0, job.ID, target.Model, sysPrompt, userPrompt, turnMsg)
-	stepStart := time.Now()
-	resp, err := target.Client.Generate(ctx, llm.GenerateRequest{
-		SystemPrompt: sysPrompt,
-		Messages:     []llm.Message{{Role: llm.RoleUser, Text: turnMsg}},
-		Tools:        nil,
-	})
-	step := TraceStep{
-		Step:       1,
-		Profile:    target.Profile,
-		Model:      target.Model,
-		DurationMS: time.Since(stepStart).Milliseconds(),
-		Usage:      resp.Usage,
-		Thoughts:   truncateTraceText(resp.Thoughts, rec.maxFieldChars),
-		ModelText:  truncateTraceText(resp.Text, rec.maxFieldChars),
-	}
-	if err != nil {
-		step.Error = err.Error()
+	activeTarget := target
+	failedProfiles := make(map[string]bool)
+	var resp llm.GenerateResponse
+	stepNum := 0
+	for {
+		stepNum++
+		stepStart := time.Now()
+		resp, err = activeTarget.Client.Generate(ctx, llm.GenerateRequest{
+			SystemPrompt: sysPrompt,
+			Messages:     []llm.Message{{Role: llm.RoleUser, Text: turnMsg}},
+			Tools:        nil,
+		})
+		step := TraceStep{
+			Step:       stepNum,
+			Profile:    activeTarget.Profile,
+			Model:      activeTarget.Model,
+			DurationMS: time.Since(stepStart).Milliseconds(),
+			Usage:      resp.Usage,
+			Thoughts:   truncateTraceText(resp.Thoughts, rec.maxFieldChars),
+			ModelText:  truncateTraceText(resp.Text, rec.maxFieldChars),
+		}
+		if err != nil {
+			step.Error = err.Error()
+			rec.recordStep(step)
+			if ctx.Err() == nil && llm.IsTransientError(err) {
+				failedProfiles[activeTarget.Profile] = true
+				if nextTarget, ok := a.fallbackTarget(activeTarget.Profile, failedProfiles); ok {
+					log.Printf("agent: llm_wrap transient error on profile %q (%s), falling back to %q (%s): %v",
+						activeTarget.Profile, activeTarget.Model, nextTarget.Profile, nextTarget.Model, err)
+					activeTarget = nextTarget
+					continue
+				}
+			}
+			rec.finish(ctx, Reply{}, err)
+			return "", err
+		}
 		rec.recordStep(step)
-		rec.finish(ctx, Reply{}, err)
-		return "", err
+		break
 	}
-	rec.recordStep(step)
 
 	text := strings.TrimSpace(resp.Text)
 	if text == "" {
@@ -433,38 +477,52 @@ func (a *Agent) SearchWeb(ctx context.Context, query string) (SearchWebResult, e
 	sysPrompt := "あなたはWeb検索リサーチャーです。Google検索の結果に基づき、最新の事実と要点を簡潔にまとめてください。確認できなかったことは推測しないでください。"
 	userPrompt := fmt.Sprintf("現在時刻: %s (%s)\n検索内容: %s", now.In(a.loc).Format(time.RFC3339), tz, q)
 
-	callStart := time.Now()
-	resp, err := target.Client.Generate(ctx, llm.GenerateRequest{
-		SystemPrompt: sysPrompt,
-		Messages:     []llm.Message{{Role: llm.RoleUser, Text: userPrompt}},
-		GoogleSearch: true,
-	})
-	subCall := TraceSubLLMCall{
-		Profile:      target.Profile,
-		Model:        target.Model,
-		DurationMS:   time.Since(callStart).Milliseconds(),
-		Usage:        resp.Usage,
-		SystemPrompt: sysPrompt,
-		UserPrompt:   userPrompt,
-	}
-	if err != nil {
-		subCall.Error = err.Error()
+	activeTarget := target
+	failedProfiles := make(map[string]bool)
+	var resp llm.GenerateResponse
+	for {
+		callStart := time.Now()
+		resp, err = activeTarget.Client.Generate(ctx, llm.GenerateRequest{
+			SystemPrompt: sysPrompt,
+			Messages:     []llm.Message{{Role: llm.RoleUser, Text: userPrompt}},
+			GoogleSearch: true,
+		})
+		subCall := TraceSubLLMCall{
+			Profile:      activeTarget.Profile,
+			Model:        activeTarget.Model,
+			DurationMS:   time.Since(callStart).Milliseconds(),
+			Usage:        resp.Usage,
+			SystemPrompt: sysPrompt,
+			UserPrompt:   userPrompt,
+		}
+		if err != nil {
+			subCall.Error = err.Error()
+			recordSubLLMCall(ctx, subCall)
+			if ctx.Err() == nil && llm.IsTransientError(err) {
+				failedProfiles[activeTarget.Profile] = true
+				if nextTarget, ok := a.fallbackTarget(activeTarget.Profile, failedProfiles); ok {
+					log.Printf("agent: search transient error on profile %q (%s), falling back to %q (%s): %v",
+						activeTarget.Profile, activeTarget.Model, nextTarget.Profile, nextTarget.Model, err)
+					activeTarget = nextTarget
+					continue
+				}
+			}
+			return SearchWebResult{}, err
+		}
+		sources := resp.Sources
+		if len(sources) > 10 {
+			sources = sources[:10]
+		}
+		subCall.ResponseText = truncateTraceText(strings.TrimSpace(resp.Text), a.traceMaxFieldChars())
+		subCall.Sources = sources
 		recordSubLLMCall(ctx, subCall)
-		return SearchWebResult{}, err
+		return SearchWebResult{
+			Query:   q,
+			Profile: activeTarget.Profile,
+			Model:   activeTarget.Model,
+			Answer:  truncateRunes(strings.TrimSpace(resp.Text), 6000),
+			Sources: sources,
+			Usage:   resp.Usage,
+		}, nil
 	}
-	sources := resp.Sources
-	if len(sources) > 10 {
-		sources = sources[:10]
-	}
-	subCall.ResponseText = truncateTraceText(strings.TrimSpace(resp.Text), a.traceMaxFieldChars())
-	subCall.Sources = sources
-	recordSubLLMCall(ctx, subCall)
-	return SearchWebResult{
-		Query:   q,
-		Profile: target.Profile,
-		Model:   target.Model,
-		Answer:  truncateRunes(strings.TrimSpace(resp.Text), 6000),
-		Sources: sources,
-		Usage:   resp.Usage,
-	}, nil
 }

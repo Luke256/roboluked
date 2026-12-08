@@ -13,6 +13,7 @@ type ModelTarget struct {
 	Provider    string
 	Model       string
 	ServiceTier string
+	Fallback    string
 	Client      Client
 }
 
@@ -40,7 +41,26 @@ func NewRouter(profiles map[string]ModelTarget, routes map[string]string, escala
 			return nil, fmt.Errorf("llm router profile %q has nil client", key)
 		}
 		target.Profile = key
+		target.Fallback = strings.TrimSpace(target.Fallback)
 		cleanProfiles[key] = target
+	}
+
+	for name, target := range cleanProfiles {
+		if target.Fallback == "" {
+			continue
+		}
+		if _, ok := cleanProfiles[target.Fallback]; !ok {
+			return nil, fmt.Errorf("llm profile %q fallback references unknown profile %q", name, target.Fallback)
+		}
+		visited := map[string]bool{name: true}
+		cur := target.Fallback
+		for cur != "" {
+			if visited[cur] {
+				return nil, fmt.Errorf("llm profile %q fallback cycle detected at %q", name, cur)
+			}
+			visited[cur] = true
+			cur = cleanProfiles[cur].Fallback
+		}
 	}
 
 	cleanRoutes := make(map[string]string, len(routes))
@@ -104,6 +124,31 @@ func (r *Router) ForProfile(profile string) (ModelTarget, error) {
 	return target, nil
 }
 
+// FallbackChain returns the ordered fallback ModelTargets configured for startProfile,
+// following each profile's Fallback reference while guarding against cycles.
+func (r *Router) FallbackChain(startProfile string) []ModelTarget {
+	if r == nil {
+		return nil
+	}
+	cur, ok := r.profiles[strings.TrimSpace(startProfile)]
+	if !ok || cur.Fallback == "" {
+		return nil
+	}
+	visited := map[string]bool{cur.Profile: true}
+	var chain []ModelTarget
+	nextName := cur.Fallback
+	for nextName != "" && !visited[nextName] {
+		nextTarget, exists := r.profiles[nextName]
+		if !exists {
+			break
+		}
+		visited[nextName] = true
+		chain = append(chain, nextTarget)
+		nextName = nextTarget.Fallback
+	}
+	return chain
+}
+
 // EscalateTarget returns the target profile for dynamic handoff when configured
 // and distinct in capability from currentProfile (same provider/model profiles such as
 // strong_flex vs strong do not escalate to each other).
@@ -142,10 +187,14 @@ func (r *Router) Summary() string {
 		if tier := strings.ToLower(strings.TrimSpace(t.ServiceTier)); tier != "" && tier != "standard" {
 			tierSuffix = "[" + tier + "]"
 		}
+		fallbackSuffix := ""
+		if fb := strings.TrimSpace(t.Fallback); fb != "" {
+			fallbackSuffix = "(fallback->" + fb + ")"
+		}
 		if t.Provider != "" {
-			profileParts = append(profileParts, fmt.Sprintf("%s=%s/%s%s", name, t.Provider, t.Model, tierSuffix))
+			profileParts = append(profileParts, fmt.Sprintf("%s=%s/%s%s%s", name, t.Provider, t.Model, tierSuffix, fallbackSuffix))
 		} else {
-			profileParts = append(profileParts, fmt.Sprintf("%s=%s%s", name, t.Model, tierSuffix))
+			profileParts = append(profileParts, fmt.Sprintf("%s=%s%s%s", name, t.Model, tierSuffix, fallbackSuffix))
 		}
 	}
 

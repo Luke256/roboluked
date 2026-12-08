@@ -2357,3 +2357,352 @@ func TestAgentPurgesExpiredMemoriesOnRead(t *testing.T) {
 		t.Fatalf("remaining memories = %+v, want only active memory", allMems)
 	}
 }
+
+type outcomeLLM struct {
+	mu       sync.Mutex
+	outcomes []struct {
+		resp llm.GenerateResponse
+		err  error
+	}
+	requests []llm.GenerateRequest
+}
+
+func (m *outcomeLLM) Generate(_ context.Context, req llm.GenerateRequest) (llm.GenerateResponse, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.requests = append(m.requests, req)
+	if len(m.outcomes) == 0 {
+		return llm.GenerateResponse{Text: "ok"}, nil
+	}
+	out := m.outcomes[0]
+	m.outcomes = m.outcomes[1:]
+	return out.resp, out.err
+}
+
+func (m *outcomeLLM) Requests() []llm.GenerateRequest {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]llm.GenerateRequest, len(m.requests))
+	copy(out, m.requests)
+	return out
+}
+
+func TestAgentFallbackChainOnTransientErrors(t *testing.T) {
+	ctx := context.Background()
+	cfg := setupTestEnv(t)
+	cfg.LLM.Models = map[string]config.LLMModelConfig{
+		"fast":        {Provider: "gemini", Model: "fast-model"},
+		"strong":      {Provider: "gemini", Model: "strong-model", Fallback: "fast"},
+		"strong_flex": {Provider: "gemini", Model: "strong-model", ServiceTier: "flex", Fallback: "strong"},
+	}
+	cfg.LLM.Routes.AutoJob = "strong_flex"
+	cfg.LLM.Routes.LLMWrap = "strong_flex"
+	cfg.LLM.Routes.Search = "strong_flex"
+	cfg.LLM.Routes.Escalate = "strong"
+	eng, _ := newTestEngine(t, cfg)
+
+	highDemandErr := &llm.TransientError{
+		StatusCode: http.StatusServiceUnavailable,
+		Err:        errors.New("gemini API error (status 503, UNAVAILABLE): This model is currently experiencing high demand."),
+	}
+
+	t.Run("chains strong_flex -> strong -> fast on 503", func(t *testing.T) {
+		flexMock := &outcomeLLM{outcomes: []struct {
+			resp llm.GenerateResponse
+			err  error
+		}{{err: highDemandErr}}}
+		strongMock := &outcomeLLM{outcomes: []struct {
+			resp llm.GenerateResponse
+			err  error
+		}{{err: highDemandErr}}}
+		fastMock := &outcomeLLM{outcomes: []struct {
+			resp llm.GenerateResponse
+			err  error
+		}{{resp: llm.GenerateResponse{Text: "フォールバックで完了したよ"}}}}
+
+		router, err := llm.NewRouter(
+			map[string]llm.ModelTarget{
+				"fast":        {Provider: "gemini", Model: "fast-model", Client: fastMock},
+				"strong":      {Provider: "gemini", Model: "strong-model", Fallback: "fast", Client: strongMock},
+				"strong_flex": {Provider: "gemini", Model: "strong-model", ServiceTier: "flex", Fallback: "strong", Client: flexMock},
+			},
+			map[string]string{"auto_job": "strong_flex", "llm_wrap": "strong_flex", "search": "strong_flex"},
+			"strong",
+		)
+		if err != nil {
+			t.Fatalf("NewRouter: %v", err)
+		}
+		ag, err := NewAgentWithRouter(eng, router)
+		if err != nil {
+			t.Fatalf("NewAgentWithRouter: %v", err)
+		}
+
+		reply, err := ag.RunAutoJob(ctx, JobMeta{ID: "heartbeat", Name: "巡回", ModelProfile: "strong_flex"}, &ScriptOutput{Mode: "agent", Notify: true, Message: "check"})
+		if err != nil {
+			t.Fatalf("RunAutoJob: %v", err)
+		}
+		if reply.Action != ReplyActionReply || reply.Text != "フォールバックで完了したよ" {
+			t.Fatalf("unexpected reply: %+v", reply)
+		}
+		if len(flexMock.Requests()) != 1 || len(strongMock.Requests()) != 1 || len(fastMock.Requests()) != 1 {
+			t.Fatalf("call counts flex=%d strong=%d fast=%d, want 1/1/1", len(flexMock.Requests()), len(strongMock.Requests()), len(fastMock.Requests()))
+		}
+	})
+
+	t.Run("mid-turn cross-model fallback hands off executed tool history cleanly", func(t *testing.T) {
+		strongMock := &outcomeLLM{outcomes: []struct {
+			resp llm.GenerateResponse
+			err  error
+		}{
+			{resp: llm.GenerateResponse{
+				ToolCalls:     []llm.ToolCall{{ID: "c1", Name: "list_jobs", Args: map[string]any{}}},
+				ProviderParts: []json.RawMessage{json.RawMessage(`{"functionCall":{"name":"list_jobs","args":{}},"thoughtSignature":"sig_strong_1"}`)},
+			}},
+			{err: highDemandErr},
+		}}
+		fastMock := &outcomeLLM{outcomes: []struct {
+			resp llm.GenerateResponse
+			err  error
+		}{{resp: llm.GenerateResponse{Text: "ツール結果を引き継いでまとめたよ"}}}}
+
+		router, err := llm.NewRouter(
+			map[string]llm.ModelTarget{
+				"fast":   {Provider: "gemini", Model: "fast-model", Client: fastMock},
+				"strong": {Provider: "gemini", Model: "strong-model", Fallback: "fast", Client: strongMock},
+			},
+			map[string]string{"auto_job": "strong"},
+			"",
+		)
+		if err != nil {
+			t.Fatalf("NewRouter: %v", err)
+		}
+		ag, err := NewAgentWithRouter(eng, router)
+		if err != nil {
+			t.Fatalf("NewAgentWithRouter: %v", err)
+		}
+
+		reply, err := ag.RunAutoJob(ctx, JobMeta{ID: "heartbeat", Name: "巡回"}, &ScriptOutput{Mode: "agent", Notify: true, Message: "check"})
+		if err != nil {
+			t.Fatalf("RunAutoJob mid-turn fallback: %v", err)
+		}
+		if reply.Text != "ツール結果を引き継いでまとめたよ" {
+			t.Fatalf("unexpected reply: %+v", reply)
+		}
+		fastReqs := fastMock.Requests()
+		if len(fastReqs) != 1 || len(fastReqs[0].Messages) != 1 || fastReqs[0].Messages[0].Role != llm.RoleUser {
+			t.Fatalf("expected clean single user handoff message to different fallback model, got %+v", fastReqs)
+		}
+		if !strings.Contains(fastReqs[0].Messages[0].Text, "list_jobs") {
+			t.Errorf("handoff message missing prior tool record: %s", fastReqs[0].Messages[0].Text)
+		}
+	})
+
+	t.Run("does not fallback on permanent 400 error", func(t *testing.T) {
+		permErr := errors.New("gemini API error (status 400, INVALID_ARGUMENT): bad request")
+		strongMock := &outcomeLLM{outcomes: []struct {
+			resp llm.GenerateResponse
+			err  error
+		}{{err: permErr}}}
+		fastMock := &outcomeLLM{}
+
+		router, err := llm.NewRouter(
+			map[string]llm.ModelTarget{
+				"fast":   {Provider: "gemini", Model: "fast-model", Client: fastMock},
+				"strong": {Provider: "gemini", Model: "strong-model", Fallback: "fast", Client: strongMock},
+			},
+			map[string]string{"auto_job": "strong"},
+			"",
+		)
+		if err != nil {
+			t.Fatalf("NewRouter: %v", err)
+		}
+		ag, err := NewAgentWithRouter(eng, router)
+		if err != nil {
+			t.Fatalf("NewAgentWithRouter: %v", err)
+		}
+
+		if _, err := ag.RunAutoJob(ctx, JobMeta{ID: "j1"}, &ScriptOutput{Mode: "agent"}); err == nil {
+			t.Fatalf("expected error on permanent 400")
+		}
+		if len(fastMock.Requests()) != 0 {
+			t.Fatalf("permanent error must not trigger fallback, got %d fast calls", len(fastMock.Requests()))
+		}
+	})
+
+	t.Run("WrapJobData and SearchWeb fallback on transient error", func(t *testing.T) {
+		flexMock := &outcomeLLM{outcomes: []struct {
+			resp llm.GenerateResponse
+			err  error
+		}{
+			{err: highDemandErr},
+			{err: highDemandErr},
+		}}
+		fastMock := &outcomeLLM{outcomes: []struct {
+			resp llm.GenerateResponse
+			err  error
+		}{
+			{resp: llm.GenerateResponse{Text: "整形完了だよ"}},
+			{resp: llm.GenerateResponse{Text: "検索結果の要約"}},
+		}}
+
+		router, err := llm.NewRouter(
+			map[string]llm.ModelTarget{
+				"fast":        {Provider: "gemini", Model: "fast-model", Client: fastMock},
+				"strong_flex": {Provider: "gemini", Model: "strong-model", ServiceTier: "flex", Fallback: "fast", Client: flexMock},
+			},
+			map[string]string{"llm_wrap": "strong_flex", "search": "strong_flex"},
+			"",
+		)
+		if err != nil {
+			t.Fatalf("NewRouter: %v", err)
+		}
+		ag, err := NewAgentWithRouter(eng, router)
+		if err != nil {
+			t.Fatalf("NewAgentWithRouter: %v", err)
+		}
+
+		wrapped, err := ag.WrapJobData(ctx, JobMeta{ID: "w1", Name: "Wrap"}, &ScriptOutput{Message: "raw"})
+		if err != nil || wrapped != "整形完了だよ" {
+			t.Fatalf("WrapJobData = (%q, %v)", wrapped, err)
+		}
+		res, err := ag.SearchWeb(ctx, "東京の天気")
+		if err != nil || res.Answer != "検索結果の要約" || res.Profile != "fast" {
+			t.Fatalf("SearchWeb = (%+v, %v)", res, err)
+		}
+	})
+}
+
+func TestEngineAutoJobDelayedRetryOnTransientError(t *testing.T) {
+	ctx := context.Background()
+	cfg := setupTestEnv(t)
+	cfg.Dispatcher.QuietHours.Enabled = false
+
+	highDemandErr := &llm.TransientError{
+		StatusCode: http.StatusServiceUnavailable,
+		Err:        errors.New("gemini API error (status 503, UNAVAILABLE): This model is currently experiencing high demand."),
+	}
+
+	stubRunner := func(_ context.Context, _ *config.Config, _ JobMeta, _ RunScriptInput) (RunScriptResult, error) {
+		return RunScriptResult{
+			ExitCode: 0,
+			Output: &ScriptOutput{
+				Notify:   true,
+				Mode:     "agent",
+				Priority: PriorityUrgent,
+				Message:  "定期巡回",
+			},
+		}, nil
+	}
+
+	t.Run("scheduled auto_job retries transient LLM error and delivers notification", func(t *testing.T) {
+		eng, sink := newTestEngine(t, cfg,
+			WithScriptRunner(stubRunner),
+			WithAutoJobRetryDelays([]time.Duration{5 * time.Millisecond, 5 * time.Millisecond}),
+		)
+
+		mock := &outcomeLLM{outcomes: []struct {
+			resp llm.GenerateResponse
+			err  error
+		}{
+			{err: highDemandErr},
+			{resp: llm.GenerateResponse{Text: "リトライで巡回成功！"}},
+		}}
+		ag, err := NewAgent(eng, mock)
+		if err != nil {
+			t.Fatalf("NewAgent: %v", err)
+		}
+		eng.SetAgent(ag)
+
+		if _, err := eng.Jobs().SaveJob(JobMeta{
+			ID:     "hb",
+			Name:   "巡回",
+			Status: JobStatusActive,
+		}); err != nil {
+			t.Fatalf("SaveJob: %v", err)
+		}
+
+		if _, err := eng.ExecuteJob(ctx, "hb", RunScriptInput{Trigger: "schedule"}); err != nil {
+			t.Fatalf("ExecuteJob: %v", err)
+		}
+		if len(mock.Requests()) != 2 {
+			t.Fatalf("LLM calls = %d, want 2 (1 failed + 1 delayed retry)", len(mock.Requests()))
+		}
+		notes := sink.Notifications()
+		if len(notes) != 1 || notes[0].Message != "リトライで巡回成功！" {
+			t.Fatalf("notifications = %+v, want 1 delivered retry reply", notes)
+		}
+	})
+
+	t.Run("manual trigger does not wait for delayed retry", func(t *testing.T) {
+		eng, _ := newTestEngine(t, cfg,
+			WithScriptRunner(stubRunner),
+			WithAutoJobRetryDelays([]time.Duration{1 * time.Hour}),
+		)
+		mock := &outcomeLLM{outcomes: []struct {
+			resp llm.GenerateResponse
+			err  error
+		}{{err: highDemandErr}}}
+		ag, err := NewAgent(eng, mock)
+		if err != nil {
+			t.Fatalf("NewAgent: %v", err)
+		}
+		eng.SetAgent(ag)
+
+		if _, err := eng.Jobs().SaveJob(JobMeta{
+			ID:     "hb_manual",
+			Name:   "手動巡回",
+			Status: JobStatusActive,
+		}); err != nil {
+			t.Fatalf("SaveJob: %v", err)
+		}
+
+		if _, err := eng.RunJobNow(ctx, "hb_manual"); err != nil {
+			t.Fatalf("RunJobNow: %v", err)
+		}
+		if len(mock.Requests()) != 1 {
+			t.Fatalf("manual LLM calls = %d, want 1 (no delayed retry)", len(mock.Requests()))
+		}
+		runs, err := eng.DB().ListJobRuns(ctx, "hb_manual", 5)
+		if err != nil || len(runs) != 1 || runs[0].ErrorSummary == nil || !strings.Contains(*runs[0].ErrorSummary, "high demand") {
+			t.Fatalf("expected agent error_summary recorded in job_runs, got %+v (err=%v)", runs, err)
+		}
+	})
+
+	t.Run("once-only job is preserved if autonomous agent exhausts all retries", func(t *testing.T) {
+		eng, _ := newTestEngine(t, cfg,
+			WithScriptRunner(stubRunner),
+			WithAutoJobRetryDelays([]time.Duration{5 * time.Millisecond}),
+		)
+		mock := &outcomeLLM{outcomes: []struct {
+			resp llm.GenerateResponse
+			err  error
+		}{
+			{err: highDemandErr},
+			{err: highDemandErr},
+		}}
+		ag, err := NewAgent(eng, mock)
+		if err != nil {
+			t.Fatalf("NewAgent: %v", err)
+		}
+		eng.SetAgent(ag)
+
+		if _, err := eng.Jobs().SaveJob(JobMeta{
+			ID:       "once_auto",
+			Name:     "単発調査",
+			Status:   JobStatusActive,
+			Triggers: []Trigger{{Type: "once", At: time.Now().UTC().Format(time.RFC3339)}},
+		}); err != nil {
+			t.Fatalf("SaveJob: %v", err)
+		}
+
+		if _, err := eng.ExecuteJob(ctx, "once_auto", RunScriptInput{Trigger: "once"}); err != nil {
+			t.Fatalf("ExecuteJob: %v", err)
+		}
+		if len(mock.Requests()) != 2 {
+			t.Fatalf("LLM calls = %d, want 2", len(mock.Requests()))
+		}
+		if _, err := eng.Jobs().GetJob("once_auto"); err != nil {
+			t.Fatalf("once-only job directory should be preserved after agent failure, got err=%v", err)
+		}
+	})
+}

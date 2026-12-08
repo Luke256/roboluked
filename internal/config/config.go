@@ -85,6 +85,7 @@ type LLMModelConfig struct {
 	Provider    string `yaml:"provider"`
 	Model       string `yaml:"model"`
 	ServiceTier string `yaml:"service_tier,omitempty"`
+	Fallback    string `yaml:"fallback,omitempty"`
 }
 
 type LLMRoutesConfig struct {
@@ -469,6 +470,20 @@ func (c *Config) Validate() error {
 		case "", "standard", "flex", "priority":
 		default:
 			return fmt.Errorf("llm.models.%s.service_tier must be one of standard, flex, priority (got %q)", name, mc.ServiceTier)
+		}
+		if fb := strings.TrimSpace(mc.Fallback); fb != "" {
+			if _, ok := c.LLM.Models[fb]; !ok {
+				return fmt.Errorf("llm.models.%s.fallback references unknown model profile %q", name, fb)
+			}
+			visited := map[string]bool{name: true}
+			cur := fb
+			for cur != "" {
+				if visited[cur] {
+					return fmt.Errorf("llm.models.%s.fallback contains cycle at %q", name, cur)
+				}
+				visited[cur] = true
+				cur = strings.TrimSpace(c.LLM.Models[cur].Fallback)
+			}
 		}
 	}
 	for _, route := range []string{"chat", "ambient_chat", "auto_job", "llm_wrap", "search"} {

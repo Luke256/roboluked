@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"strings"
 	"time"
 
@@ -14,7 +15,17 @@ type toolLoopResult struct {
 	reply        Reply
 	messages     []llm.Message
 	escalated    bool
+	fellBack     bool
 	hitMaxRounds bool
+}
+
+func hasModelHistory(messages []llm.Message) bool {
+	for _, m := range messages {
+		if m.Role == llm.RoleModel {
+			return true
+		}
+	}
+	return false
 }
 
 func responseActionToolsForMode(mode string) []llm.ToolDef {
@@ -206,6 +217,11 @@ func (a *Agent) runToolLoop(
 	actionToolDefs := responseActionToolsForMode(mode)
 	activeTarget := initialTarget
 	escalated := false
+	fellBack := false
+	failedProfiles := make(map[string]bool)
+	trackHistory := escalateTarget != nil ||
+		a.hasFallbackFor(initialTarget.Profile) ||
+		(escalateTarget != nil && a.hasFallbackFor(escalateTarget.Profile))
 	toolDefs := buildToolDefs(baseToolDefs, actionToolDefs, escalateTarget != nil, snap.hasAttachments)
 	messages := make([]llm.Message, 0, len(priorMessages)+1)
 	messages = append(messages, priorMessages...)
@@ -245,6 +261,40 @@ func (a *Agent) runToolLoop(
 	var pendingSysPrompt string
 	var pendingUserMsg string
 
+	applyFallback := func(nextTarget llm.ModelTarget, cause error) {
+		prevTarget := activeTarget
+		log.Printf("agent: transient llm error on profile %q (%s), falling back to %q (%s): %v",
+			prevTarget.Profile, prevTarget.Model, nextTarget.Profile, nextTarget.Model, cause)
+		sameModel := isSameUnderlyingModel(prevTarget, nextTarget)
+		activeTarget = nextTarget
+		fellBack = true
+		if !escalated && escalateTarget != nil &&
+			(failedProfiles[escalateTarget.Profile] || isSameUnderlyingModel(activeTarget, *escalateTarget)) {
+			escalateTarget = nil
+			prevSysPrompt := sysPrompt
+			sysPrompt = a.formatSystemPrompt(mode, snap, false)
+			toolDefs = buildToolDefs(baseToolDefs, actionToolDefs, false, snap.hasAttachments)
+			toolsRecorded = false
+			if sysPrompt != prevSysPrompt {
+				pendingSysPrompt = sysPrompt
+			}
+		}
+		if !sameModel && hasModelHistory(messages) {
+			var nextUserText string
+			if len(executedHistory) > 0 {
+				reason := fmt.Sprintf("前段モデル(%s)の一時エラーによるフォールバック", prevTarget.Model)
+				nextUserText = buildHandoffUserMessage(resolveEscalationBaseText(), reason, executedHistory, sentInterimNotices)
+			} else {
+				nextUserText = appendSentInterimNotices(resolveEscalationBaseText(), sentInterimNotices)
+			}
+			messages = []llm.Message{{
+				Role: llm.RoleUser,
+				Text: nextUserText,
+			}}
+			pendingUserMsg = nextUserText
+		}
+	}
+
 	for toolRounds < maxToolRounds {
 		stepNum++
 		stepStart := time.Now()
@@ -277,7 +327,14 @@ func (a *Agent) runToolLoop(
 		if err != nil {
 			step.Error = err.Error()
 			rec.recordStep(step)
-			return toolLoopResult{escalated: escalated}, err
+			if ctx.Err() == nil && llm.IsTransientError(err) {
+				failedProfiles[activeTarget.Profile] = true
+				if nextTarget, ok := a.fallbackTarget(activeTarget.Profile, failedProfiles); ok {
+					applyFallback(nextTarget, err)
+					continue
+				}
+			}
+			return toolLoopResult{escalated: escalated, fellBack: fellBack}, err
 		}
 
 		if len(resp.ToolCalls) == 0 {
@@ -292,6 +349,7 @@ func (a *Agent) runToolLoop(
 				reply:     reply,
 				messages:  messages,
 				escalated: escalated,
+				fellBack:  fellBack,
 			}, nil
 		}
 
@@ -587,7 +645,7 @@ func (a *Agent) runToolLoop(
 				regularToolErr = true
 				traceRes.Error = execErr.Error()
 				out = map[string]any{"error": execErr.Error()}
-				if !escalated && escalateTarget != nil {
+				if trackHistory {
 					executedHistory = append(executedHistory, handoffToolRecord{
 						Name:  tc.Name,
 						Args:  tc.Args,
@@ -596,7 +654,7 @@ func (a *Agent) runToolLoop(
 				}
 			} else {
 				traceRes.Result = truncateTraceValue(out, rec.maxFieldChars)
-				if !escalated && escalateTarget != nil {
+				if trackHistory {
 					executedHistory = append(executedHistory, handoffToolRecord{
 						Name:   tc.Name,
 						Args:   tc.Args,
@@ -630,7 +688,7 @@ func (a *Agent) runToolLoop(
 					}
 				}
 				rec.recordStep(step)
-				return toolLoopResult{reply: *terminalReply, escalated: escalated}, nil
+				return toolLoopResult{reply: *terminalReply, escalated: escalated, fellBack: fellBack}, nil
 			}
 			for _, pt := range terminals {
 				resMap := map[string]any{
@@ -656,54 +714,71 @@ func (a *Agent) runToolLoop(
 
 	// Maximum tool rounds exhausted: make one final call keeping the exact same Tools prefix
 	// so Gemini Implicit Context Caching remains warm, while instructing the model not to call tools.
-	stepNum++
 	finalUserText := "ツール呼び出しの上限に達しました。追加のツールは呼ばず、これまでの情報だけでユーザーへの最終返信メッセージを通常のテキストで返してください。"
-	finalMsgs := append(messages, llm.Message{
-		Role: llm.RoleUser,
-		Text: finalUserText,
-	})
-	finalStart := time.Now()
-	finalResp, err := activeTarget.Client.Generate(ctx, llm.GenerateRequest{
-		SystemPrompt: sysPrompt,
-		Messages:     finalMsgs,
-		Tools:        toolDefs,
-	})
-	finalStep := TraceStep{
-		Step:        stepNum,
-		Profile:     activeTarget.Profile,
-		Model:       activeTarget.Model,
-		FinalSynth:  true,
-		DurationMS:  time.Since(finalStart).Milliseconds(),
-		Usage:       finalResp.Usage,
-		UserMessage: finalUserText,
-		Thoughts:    truncateTraceText(finalResp.Thoughts, rec.maxFieldChars),
-		ModelText:   truncateTraceText(finalResp.Text, rec.maxFieldChars),
-	}
-	if !toolsRecorded {
-		finalStep.Tools = toolDefNames(toolDefs)
-	}
-	if pendingSysPrompt != "" {
-		finalStep.SystemPrompt = pendingSysPrompt
-	}
-	if pendingUserMsg != "" {
-		finalStep.UserMessage = pendingUserMsg + "\n\n---\n\n" + finalUserText
-	}
-	if err != nil {
-		finalStep.Error = err.Error()
-		rec.recordStep(finalStep)
-		return toolLoopResult{escalated: escalated, hitMaxRounds: true}, err
-	}
-	for _, tc := range finalResp.ToolCalls {
-		finalStep.ToolCalls = append(finalStep.ToolCalls, TraceToolCall{
-			Name: tc.Name,
-			Args: truncateTraceValue(tc.Args, rec.maxFieldChars),
+	for {
+		stepNum++
+		finalMsgs := append([]llm.Message(nil), messages...)
+		if n := len(finalMsgs); n > 0 && finalMsgs[n-1].Role == llm.RoleUser && len(finalMsgs[n-1].ToolResults) == 0 {
+			finalMsgs[n-1].Text = finalMsgs[n-1].Text + "\n\n" + finalUserText
+		} else {
+			finalMsgs = append(finalMsgs, llm.Message{
+				Role: llm.RoleUser,
+				Text: finalUserText,
+			})
+		}
+		finalStart := time.Now()
+		finalResp, err := activeTarget.Client.Generate(ctx, llm.GenerateRequest{
+			SystemPrompt: sysPrompt,
+			Messages:     finalMsgs,
+			Tools:        toolDefs,
 		})
+		finalStep := TraceStep{
+			Step:        stepNum,
+			Profile:     activeTarget.Profile,
+			Model:       activeTarget.Model,
+			FinalSynth:  true,
+			DurationMS:  time.Since(finalStart).Milliseconds(),
+			Usage:       finalResp.Usage,
+			UserMessage: finalUserText,
+			Thoughts:    truncateTraceText(finalResp.Thoughts, rec.maxFieldChars),
+			ModelText:   truncateTraceText(finalResp.Text, rec.maxFieldChars),
+		}
+		if !toolsRecorded {
+			finalStep.Tools = toolDefNames(toolDefs)
+			toolsRecorded = true
+		}
+		if pendingSysPrompt != "" {
+			finalStep.SystemPrompt = pendingSysPrompt
+			pendingSysPrompt = ""
+		}
+		if pendingUserMsg != "" {
+			finalStep.UserMessage = pendingUserMsg + "\n\n---\n\n" + finalUserText
+			pendingUserMsg = ""
+		}
+		if err != nil {
+			finalStep.Error = err.Error()
+			rec.recordStep(finalStep)
+			if ctx.Err() == nil && llm.IsTransientError(err) {
+				failedProfiles[activeTarget.Profile] = true
+				if nextTarget, ok := a.fallbackTarget(activeTarget.Profile, failedProfiles); ok {
+					applyFallback(nextTarget, err)
+					continue
+				}
+			}
+			return toolLoopResult{escalated: escalated, fellBack: fellBack, hitMaxRounds: true}, err
+		}
+		for _, tc := range finalResp.ToolCalls {
+			finalStep.ToolCalls = append(finalStep.ToolCalls, TraceToolCall{
+				Name: tc.Name,
+				Args: truncateTraceValue(tc.Args, rec.maxFieldChars),
+			})
+		}
+		rec.recordStep(finalStep)
+		if len(finalResp.ToolCalls) > 0 || strings.TrimSpace(finalResp.Text) == "" {
+			return toolLoopResult{escalated: escalated, fellBack: fellBack, hitMaxRounds: true}, fmt.Errorf("%w (max %d tool rounds)", ErrAgentMaxStepsExceeded, maxToolRounds)
+		}
+		return toolLoopResult{reply: parseReply(finalResp.Text), escalated: escalated, fellBack: fellBack, hitMaxRounds: true}, nil
 	}
-	rec.recordStep(finalStep)
-	if len(finalResp.ToolCalls) > 0 || strings.TrimSpace(finalResp.Text) == "" {
-		return toolLoopResult{escalated: escalated, hitMaxRounds: true}, fmt.Errorf("%w (max %d tool rounds)", ErrAgentMaxStepsExceeded, maxToolRounds)
-	}
-	return toolLoopResult{reply: parseReply(finalResp.Text), escalated: escalated, hitMaxRounds: true}, nil
 }
 
 func parseReply(raw string) Reply {

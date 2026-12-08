@@ -21,7 +21,7 @@ Raspberry Pi 4 上で常駐し、日常の定点観測・情報収集・気配�
   * Discord（`github.com/bwmarrin/discordgo`）
   * traQ（`github.com/traPtitech/traq-ws-bot` + `github.com/traPtitech/go-traq`、旧 `traQRoboLuke` 互換マルコフ連鎖用に `github.com/ikawaha/kagome/v2` + IPA 辞書を統合）
 * **管理用ダッシュボード:** SolidJS + Vite+（`web/`）でビルドした静的 SPA を Go の `dashboard` HTTP サーバーから同一ポートで配信
-* **LLM クライアント:** `internal/llm`（現在は Gemini generateContent REST API を実装。`serviceTier`・Google Search Grounding・`thoughtSignature` 保持・指数バックオフリトライ対応）
+* **LLM クライアント:** `internal/llm`（現在は Gemini generateContent REST API を実装。`serviceTier`・Google Search Grounding・`thoughtSignature` 保持・ジッター付き指数バックオフリトライ［Flex は 6 回 / 最大 30 秒間隔に自動延長］・プロファイル単位の `fallback` チェーン対応）
 * **アーキテクチャ方針:** モジュラーモノリス / ヘキサゴナル構成（Core とフロントエンドを `FrontendSink` 等のポートで分離）。スクリプト実行は Core 内の共通処理 `RunScript` / `RunToolScript`（内部共通関数 `runPythonSandbox`）に集約する
 * **テスト:** `go test ./...` が全パッケージでパスする状態を維持する
 
@@ -129,10 +129,12 @@ llm:
     strong:
       provider: "gemini"
       model: "gemini-4-hydrogen"
+      fallback: "fast"              # 任意: 503/429 等の一時エラー時の代替プロファイル（連鎖解決・循環検証あり）
     strong_flex:                    # 任意: 応答速度を問わない自律ジョブ向け
       provider: "gemini"
       model: "gemini-4-hydrogen"
-      service_tier: "flex"          # "standard" (既定) | "flex" (タイムアウト 5 分に自動延長) | "priority"
+      service_tier: "flex"          # "standard" (既定) | "flex" (タイムアウト 5 分・リトライ 6 回に自動延長) | "priority"
+      fallback: "strong"
   routes:                           # 用途別割り当て（省略時は "fast"、escalate は省略時無効）
     chat: "fast"
     ambient_chat: "fast"
@@ -421,7 +423,7 @@ Agent が対話・自律処理中に直接呼び出せる再利用可能な Pyth
   * `mode`:
     * `"direct"`（既定）: `message`（未指定なら `data` の JSON）をそのまま送信（LLM 不使用）。送信成功時に `messages` へ `role='job_notification'` として記録。
     * `"llm_wrap"`: `data` / `message` を LLM に渡して相棒口調に整形して送信（失敗時は生メッセージへフォールバック）。
-    * `"agent"`: 統一 `Agent` を自律起動（`agent_max_steps_auto` 制限あり、不要なら `stay_silent` で無通知終了可）。
+    * `"agent"`: 統一 `Agent` を自律起動（`agent_max_steps_auto` 制限あり、不要なら `stay_silent` で無通知終了可）。非同期トリガー（`schedule`/`once`/`event`/`next_run`）で一時的 LLM エラー（503/429 等）により全リトライ・フォールバックが失敗した場合は、1 分後・3 分後に最大 2 回遅延再試行する。
   * `channel` / `channels`: 単一または複数の論理チャンネルを指定可能（`allowed_channels` で制限）。
   * `next_run`: `after` / `at` を絶対時刻へ変換して `meta.json` の `state.next_run_at` に永続化し、スケジューラへ予約（`min_next_run_seconds` 未満は切り上げ）。
 * **ジョブ異常終了（`exit != 0`）:** `stderr` を `last_run.log` と `job_runs` に記録し、`consecutive_failures` を加算。上限到達で `broken` にして `urgent` 通知。自己スケジュール型ジョブが `broken` 未満で落ちた場合は `fallback_retry_minutes` 後に再予約。
@@ -454,7 +456,7 @@ type Reply struct {
 ```
 * 通常返信（`reply`）はプレーンテキストで返し、リアクションのみ（`react`）と沈黙終了（`silent`）は終端ツール `react_message` / `stay_silent` で表現する（`auto_job` は `stay_silent` のみ）。
 * **ターン内フィードバック（`OnWorking` / `OnInterimMessage`、`notify_progress`）:** 実作業（通常ツール実行・`escalate_model`・`/run`）に入ったタイミングで `OnWorking` を発火（Discord は完了まで `ChannelTyping` を継続）。時間がかかる処理では非終端ツール `notify_progress`（対話モード限定・他ツールと並列可・1 ステップ最大 1 通）で途中経過を送信できる（途中発話は `messages` に保存しない）。
-* **マルチモデル・動的ハンドオフ（`escalate_model`）:** `llm.routes.escalate` が初期ルートと異なるモデルを指す場合、初期モデルへ `escalate_model` を付与する（同時にジョブ／カスタムツール作成系ツールは初期モデルから隠し、必要時に上位モデルへ移譲させる）。1 ターン 1 回限り上位モデルへ引き継ぐ。
+* **マルチモデル・動的ハンドオフ（`escalate_model`）と自動フォールバック（`fallback`）:** `llm.routes.escalate` が初期ルートと異なるモデルを指す場合、初期モデルへ `escalate_model` を付与する（同時にジョブ／カスタムツール作成系ツールは初期モデルから隠し、必要時に上位モデルへ移譲させる）。1 ターン 1 回限り上位モデルへ引き継ぐ。また、プロファイルに `fallback` が設定されている場合、HTTP 503/429 などの一時的 LLM エラーでリトライ上限に達すると自動的に代替プロファイルへ切り替えて続行する（異モデル切替時は既実行ツール結果をクリーンな引き継ぎメッセージへ変換して安全に継続）。
 * **Implicit Context Caching 最適化 & 継続チャットセッション（`chatCacheSession`）:**
   * `systemInstruction` は完全固定ルール → 半固定情報（登録済みジョブ・記憶）の順で構成し、`chat` と `ambient_chat` で共通化する。変動する現在時刻・タイムライン・チャンネル直近ログは `contents` 側に配置し、上限到達時の最終まとめステップでも直前と同じ `Tools` 定義を維持する。
   * さらに `bot.chat_session_ttl_minutes` / `bot.chat_session_max_turns` の範囲内で、同一システムプロンプト・同一モデルの対話履歴をメモリに保持し、連続ターンでは差分タイムライン／差分チャンネルコンテキストのみを追記することで Prefix キャッシュヒット率を高める（エスカレーション発生時や上限到達時・非 `reply` 終了時はセッションを破棄）。

@@ -30,6 +30,7 @@ llm:
     strong:
       provider: "gemini"
       model: "gemini-3.8-flash"
+      fallback: "fast"
   routes:
     auto_job: "strong"
     escalate: "strong"
@@ -98,7 +99,7 @@ runner:
 	if cfg.LLM.Models["fast"].Provider != "gemini" || cfg.LLM.Models["fast"].Model != "gemini-3.5-flash-lite" {
 		t.Errorf("LLM.Models[fast] = %+v", cfg.LLM.Models["fast"])
 	}
-	if cfg.LLM.Models["strong"].Model != "gemini-3.8-flash" {
+	if cfg.LLM.Models["strong"].Model != "gemini-3.8-flash" || cfg.LLM.Models["strong"].Fallback != "fast" {
 		t.Errorf("LLM.Models[strong] = %+v", cfg.LLM.Models["strong"])
 	}
 	if cfg.LLM.RouteProfile("chat") != "fast" || cfg.LLM.RouteProfile("ambient_chat") != "fast" || cfg.LLM.RouteProfile("llm_wrap") != "fast" || cfg.LLM.RouteProfile("search") != "fast" {
@@ -171,6 +172,9 @@ func TestLoadConfigValidationErrors(t *testing.T) {
 		{name: "unknown search profile", yaml: "llm:\n  models:\n    fast:\n      provider: \"gemini\"\n      model: \"gemini-3.5-flash-lite\"\n  routes:\n    search: \"missing\"\n"},
 		{name: "empty model name", yaml: "llm:\n  models:\n    fast:\n      provider: \"gemini\"\n      model: \"\"\n"},
 		{name: "invalid service_tier", yaml: "llm:\n  models:\n    fast:\n      provider: \"gemini\"\n      model: \"gemini-3.5-flash-lite\"\n      service_tier: \"batch\"\n"},
+		{name: "unknown fallback profile", yaml: "llm:\n  models:\n    fast:\n      provider: \"gemini\"\n      model: \"gemini-3.5-flash-lite\"\n      fallback: \"missing\"\n"},
+		{name: "self fallback cycle", yaml: "llm:\n  models:\n    fast:\n      provider: \"gemini\"\n      model: \"gemini-3.5-flash-lite\"\n      fallback: \"fast\"\n"},
+		{name: "mutual fallback cycle", yaml: "llm:\n  models:\n    fast:\n      provider: \"gemini\"\n      model: \"m1\"\n      fallback: \"strong\"\n    strong:\n      provider: \"gemini\"\n      model: \"m2\"\n      fallback: \"fast\"\n"},
 		{name: "non-positive chat max steps", yaml: "llm:\n  agent_max_steps_chat: 0\n"},
 	}
 	for _, tc := range cases {

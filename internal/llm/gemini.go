@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -21,21 +22,27 @@ const (
 	defaultGeminiTimeout  = 60 * time.Second
 	flexGeminiTimeout     = 5 * time.Minute
 	maxGeminiRespBytes    = 4 << 20 // 4 MiB
-	defaultMaxRetries     = 3
+	defaultMaxRetries     = 4
 	defaultRetryBaseDelay = 1 * time.Second
-	maxRetryDelay         = 15 * time.Second
+	defaultMaxRetryDelay  = 15 * time.Second
+	flexMaxRetries        = 6
+	flexRetryBaseDelay    = 2 * time.Second
+	flexMaxRetryDelay     = 30 * time.Second
 )
 
 // GeminiClient is a lightweight HTTP client for the Gemini generateContent REST API.
 type GeminiClient struct {
-	apiKey           string
-	model            string
-	baseURL          string
-	serviceTier      string
-	httpClient       *http.Client
-	customHTTPClient bool
-	maxRetries       int
-	retryBaseDelay   time.Duration
+	apiKey              string
+	model               string
+	baseURL             string
+	serviceTier         string
+	httpClient          *http.Client
+	customHTTPClient    bool
+	maxRetries          int
+	retryBaseDelay      time.Duration
+	maxRetryDelay       time.Duration
+	customRetryPolicy   bool
+	customMaxRetryDelay bool
 }
 
 // GeminiOption customizes GeminiClient construction.
@@ -81,9 +88,21 @@ func WithRetryPolicy(maxRetries int, baseDelay time.Duration) GeminiOption {
 	return func(c *GeminiClient) {
 		if maxRetries >= 0 {
 			c.maxRetries = maxRetries
+			c.customRetryPolicy = true
 		}
 		if baseDelay >= 0 {
 			c.retryBaseDelay = baseDelay
+			c.customRetryPolicy = true
+		}
+	}
+}
+
+// WithMaxRetryDelay overrides the upper cap on a single backoff sleep between retry attempts.
+func WithMaxRetryDelay(maxDelay time.Duration) GeminiOption {
+	return func(c *GeminiClient) {
+		if maxDelay >= 0 {
+			c.maxRetryDelay = maxDelay
+			c.customMaxRetryDelay = true
 		}
 	}
 }
@@ -108,12 +127,22 @@ func NewGeminiClient(apiKey, model string, opts ...GeminiOption) (*GeminiClient,
 		},
 		maxRetries:     defaultMaxRetries,
 		retryBaseDelay: defaultRetryBaseDelay,
+		maxRetryDelay:  defaultMaxRetryDelay,
 	}
 	for _, opt := range opts {
 		opt(c)
 	}
-	if c.serviceTier == "flex" && !c.customHTTPClient {
-		c.httpClient.Timeout = flexGeminiTimeout
+	if c.serviceTier == "flex" {
+		if !c.customHTTPClient {
+			c.httpClient.Timeout = flexGeminiTimeout
+		}
+		if !c.customRetryPolicy {
+			c.maxRetries = flexMaxRetries
+			c.retryBaseDelay = flexRetryBaseDelay
+		}
+		if !c.customMaxRetryDelay {
+			c.maxRetryDelay = flexMaxRetryDelay
+		}
 	}
 	return c, nil
 }
@@ -238,11 +267,14 @@ func (c *GeminiClient) Generate(ctx context.Context, req GenerateRequest) (Gener
 		)
 		statusCode, respBytes, retryAfter, reqErr = c.doGenerateOnce(ctx, endpoint, bodyBytes)
 		if reqErr != nil {
-			if ctx.Err() != nil || attempt == totalAttempts-1 {
+			if ctx.Err() != nil {
 				return GenerateResponse{}, reqErr
 			}
+			if attempt == totalAttempts-1 {
+				return GenerateResponse{}, &TransientError{Err: reqErr}
+			}
 			wait := c.backoffDelay(attempt, 0)
-			log.Printf("llm: gemini request error (attempt %d/%d), retrying in %s: %v", attempt+1, totalAttempts, wait, reqErr)
+			log.Printf("llm: gemini request error model=%s (attempt %d/%d), retrying in %s: %v", c.model, attempt+1, totalAttempts, wait, reqErr)
 			if err := sleepWithContext(ctx, wait); err != nil {
 				return GenerateResponse{}, err
 			}
@@ -254,13 +286,16 @@ func (c *GeminiClient) Generate(ctx context.Context, req GenerateRequest) (Gener
 		if unmarshalErr != nil {
 			if statusCode >= 400 {
 				apiErr := fmt.Errorf("gemini API error (status %d): %s", statusCode, truncateErrBody(respBytes))
-				if isRetryableGeminiStatus(statusCode) && attempt < totalAttempts-1 {
-					wait := c.backoffDelay(attempt, retryAfter)
-					log.Printf("llm: gemini transient error (attempt %d/%d), retrying in %s: %v", attempt+1, totalAttempts, wait, apiErr)
-					if err := sleepWithContext(ctx, wait); err != nil {
-						return GenerateResponse{}, err
+				if isRetryableGeminiStatus(statusCode) {
+					if attempt < totalAttempts-1 {
+						wait := c.backoffDelay(attempt, retryAfter)
+						log.Printf("llm: gemini transient error model=%s (attempt %d/%d), retrying in %s: %v", c.model, attempt+1, totalAttempts, wait, apiErr)
+						if err := sleepWithContext(ctx, wait); err != nil {
+							return GenerateResponse{}, err
+						}
+						continue
 					}
-					continue
+					return GenerateResponse{}, &TransientError{StatusCode: statusCode, Err: apiErr}
 				}
 				return GenerateResponse{}, apiErr
 			}
@@ -278,13 +313,16 @@ func (c *GeminiClient) Generate(ctx context.Context, req GenerateRequest) (Gener
 			} else {
 				apiErr = fmt.Errorf("gemini API error (status %d): %s", statusCode, truncateErrBody(respBytes))
 			}
-			if isRetryableGeminiStatus(effectiveCode) && attempt < totalAttempts-1 {
-				wait := c.backoffDelay(attempt, retryAfter)
-				log.Printf("llm: gemini transient error (attempt %d/%d), retrying in %s: %v", attempt+1, totalAttempts, wait, apiErr)
-				if err := sleepWithContext(ctx, wait); err != nil {
-					return GenerateResponse{}, err
+			if isRetryableGeminiStatus(effectiveCode) {
+				if attempt < totalAttempts-1 {
+					wait := c.backoffDelay(attempt, retryAfter)
+					log.Printf("llm: gemini transient error model=%s (attempt %d/%d), retrying in %s: %v", c.model, attempt+1, totalAttempts, wait, apiErr)
+					if err := sleepWithContext(ctx, wait); err != nil {
+						return GenerateResponse{}, err
+					}
+					continue
 				}
-				continue
+				return GenerateResponse{}, &TransientError{StatusCode: effectiveCode, Err: apiErr}
 			}
 			return GenerateResponse{}, apiErr
 		}
@@ -505,9 +543,13 @@ func isRetryableGeminiStatus(code int) bool {
 }
 
 func (c *GeminiClient) backoffDelay(attempt int, retryAfter time.Duration) time.Duration {
+	maxDelay := c.maxRetryDelay
+	if maxDelay <= 0 {
+		maxDelay = defaultMaxRetryDelay
+	}
 	if retryAfter > 0 {
-		if retryAfter > maxRetryDelay {
-			return maxRetryDelay
+		if retryAfter > maxDelay {
+			return maxDelay
 		}
 		return retryAfter
 	}
@@ -515,9 +557,24 @@ func (c *GeminiClient) backoffDelay(attempt int, retryAfter time.Duration) time.
 	if base <= 0 {
 		return 0
 	}
-	d := base << attempt
-	if d > maxRetryDelay {
-		return maxRetryDelay
+	d := base
+	for i := 0; i < attempt; i++ {
+		if d >= maxDelay/2 {
+			d = maxDelay
+			break
+		}
+		d *= 2
+	}
+	if d > maxDelay {
+		d = maxDelay
+	}
+	// Apply +/-25% jitter to spread concurrent retries during demand spikes.
+	jitterSpan := d / 2
+	if jitterSpan > 0 {
+		d = d - d/4 + time.Duration(rand.Int64N(int64(jitterSpan)+1))
+	}
+	if d > maxDelay {
+		return maxDelay
 	}
 	return d
 }

@@ -311,10 +311,14 @@ func TestGeminiClientRetriesTransientErrors(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewGeminiClient: %v", err)
 		}
-		if _, err := client.Generate(context.Background(), GenerateRequest{
+		_, err = client.Generate(context.Background(), GenerateRequest{
 			Messages: []Message{{Role: RoleUser, Text: "hi"}},
-		}); err == nil {
-			t.Fatalf("expected 400 error")
+		})
+		if err == nil || !strings.Contains(err.Error(), "400") {
+			t.Fatalf("expected 400 error, got %v", err)
+		}
+		if IsTransientError(err) {
+			t.Fatalf("400 error must not be classified as transient: %v", err)
 		}
 		if attempts.Load() != 1 {
 			t.Fatalf("attempts = %d, want 1 (400 must not be retried)", attempts.Load())
@@ -343,6 +347,9 @@ func TestGeminiClientRetriesTransientErrors(t *testing.T) {
 		})
 		if err == nil || !strings.Contains(err.Error(), "503") {
 			t.Fatalf("expected 503 error, got %v", err)
+		}
+		if !IsTransientError(err) {
+			t.Fatalf("exhausted 503 error must be classified as transient: %v", err)
 		}
 		if attempts.Load() != 3 {
 			t.Fatalf("attempts = %d, want 3 (1 initial + 2 retries)", attempts.Load())
@@ -484,13 +491,25 @@ func TestGeminiClientServiceTier(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	// Flex tier: sends serviceTier="FLEX" and extends default timeout.
+	// Flex tier: sends serviceTier="flex", extends default timeout and retry policy.
 	flexClient, err := NewGeminiClient("test-key", "gemini-4-hydrogen", WithBaseURL(srv.URL), WithServiceTier("flex"))
 	if err != nil {
 		t.Fatalf("NewGeminiClient flex: %v", err)
 	}
 	if flexClient.httpClient.Timeout != flexGeminiTimeout {
 		t.Fatalf("flex default timeout = %s, want %s", flexClient.httpClient.Timeout, flexGeminiTimeout)
+	}
+	if flexClient.maxRetries != flexMaxRetries || flexClient.retryBaseDelay != flexRetryBaseDelay || flexClient.maxRetryDelay != flexMaxRetryDelay {
+		t.Fatalf("flex default retry policy = (%d, %s, %s), want (%d, %s, %s)",
+			flexClient.maxRetries, flexClient.retryBaseDelay, flexClient.maxRetryDelay,
+			flexMaxRetries, flexRetryBaseDelay, flexMaxRetryDelay)
+	}
+	customFlex, err := NewGeminiClient("test-key", "gemini-4-hydrogen", WithBaseURL(srv.URL), WithServiceTier("flex"), WithRetryPolicy(2, 10*time.Millisecond), WithMaxRetryDelay(50*time.Millisecond))
+	if err != nil {
+		t.Fatalf("NewGeminiClient custom flex: %v", err)
+	}
+	if customFlex.maxRetries != 2 || customFlex.retryBaseDelay != 10*time.Millisecond || customFlex.maxRetryDelay != 50*time.Millisecond {
+		t.Fatalf("custom flex retry policy should not be overridden: (%d, %s, %s)", customFlex.maxRetries, customFlex.retryBaseDelay, customFlex.maxRetryDelay)
 	}
 	if _, err := flexClient.Generate(context.Background(), GenerateRequest{
 		Messages: []Message{{Role: RoleUser, Text: "ping"}},
@@ -544,5 +563,63 @@ func TestRouterSkipsEscalationForSameModelDifferentTier(t *testing.T) {
 	}
 	if s := router.Summary(); !strings.Contains(s, "strong_flex=gemini/gemini-4-hydrogen[flex]") {
 		t.Errorf("Summary() = %q, want strong_flex tier annotation", s)
+	}
+}
+
+func TestRouterFallbackChainAndValidation(t *testing.T) {
+	router, err := NewRouter(
+		map[string]ModelTarget{
+			"fast":        {Provider: "gemini", Model: "gemini-3.5-flash-lite", Client: &stubClient{}},
+			"strong":      {Provider: "gemini", Model: "gemini-4-hydrogen", Fallback: "fast", Client: &stubClient{}},
+			"strong_flex": {Provider: "gemini", Model: "gemini-4-hydrogen", ServiceTier: "flex", Fallback: "strong", Client: &stubClient{}},
+		},
+		map[string]string{"chat": "fast", "auto_job": "strong_flex"},
+		"strong",
+	)
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+
+	chain := router.FallbackChain("strong_flex")
+	if len(chain) != 2 || chain[0].Profile != "strong" || chain[1].Profile != "fast" {
+		t.Fatalf("FallbackChain(strong_flex) = %+v, want [strong, fast]", chain)
+	}
+	if chain := router.FallbackChain("fast"); len(chain) != 0 {
+		t.Fatalf("FallbackChain(fast) = %+v, want empty", chain)
+	}
+	if s := router.Summary(); !strings.Contains(s, "strong_flex=gemini/gemini-4-hydrogen[flex](fallback->strong)") {
+		t.Errorf("Summary() = %q, want fallback annotation", s)
+	}
+
+	// Unknown fallback target rejected.
+	if _, err := NewRouter(
+		map[string]ModelTarget{
+			"fast": {Provider: "gemini", Model: "m1", Fallback: "missing", Client: &stubClient{}},
+		},
+		map[string]string{"chat": "fast"},
+		"",
+	); err == nil {
+		t.Fatalf("expected error for unknown fallback target")
+	}
+
+	// Self-loop and multi-node cycle rejected.
+	if _, err := NewRouter(
+		map[string]ModelTarget{
+			"fast": {Provider: "gemini", Model: "m1", Fallback: "fast", Client: &stubClient{}},
+		},
+		map[string]string{"chat": "fast"},
+		"",
+	); err == nil {
+		t.Fatalf("expected error for self-referencing fallback")
+	}
+	if _, err := NewRouter(
+		map[string]ModelTarget{
+			"fast":   {Provider: "gemini", Model: "m1", Fallback: "strong", Client: &stubClient{}},
+			"strong": {Provider: "gemini", Model: "m2", Fallback: "fast", Client: &stubClient{}},
+		},
+		map[string]string{"chat": "fast"},
+		"",
+	); err == nil {
+		t.Fatalf("expected error for cyclic fallback chain")
 	}
 }

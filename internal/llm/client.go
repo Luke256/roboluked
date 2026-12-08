@@ -11,6 +11,38 @@ import (
 // ErrUnsupportedProvider is returned when config llm.provider is not supported.
 var ErrUnsupportedProvider = errors.New("unsupported llm provider")
 
+// TransientError wraps a temporary/retryable LLM failure (such as HTTP 503 UNAVAILABLE
+// during high demand, HTTP 429 rate limits, 5xx responses, or transient transport errors)
+// so callers (Agent fallback, Engine job retry) can distinguish it from permanent errors.
+type TransientError struct {
+	StatusCode int
+	Err        error
+}
+
+func (e *TransientError) Error() string {
+	if e == nil || e.Err == nil {
+		return "transient llm error"
+	}
+	return e.Err.Error()
+}
+
+func (e *TransientError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// IsTransientError reports whether err (or any wrapped error in its chain) represents
+// a temporary/retryable LLM failure rather than a permanent client or configuration error.
+func IsTransientError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var te *TransientError
+	return errors.As(err, &te)
+}
+
 // Role identifies the speaker of a message in an LLM conversation.
 type Role string
 
