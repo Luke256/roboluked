@@ -16,13 +16,10 @@ import (
 
 	"roboluked/internal/config"
 	"roboluked/internal/core"
-	"roboluked/internal/db"
 )
 
 const (
-	approvalApprovePrefix = "approval:approve:"
-	approvalRejectPrefix  = "approval:reject:"
-	discordMaxMsgRunes    = 2000
+	discordMaxMsgRunes = 2000
 
 	defaultTypingInterval = 8 * time.Second
 )
@@ -41,8 +38,6 @@ type discordSession interface {
 	ChannelMessageSendComplex(channelID string, data *discordgo.MessageSend, options ...discordgo.RequestOption) (*discordgo.Message, error)
 	ChannelTyping(channelID string, options ...discordgo.RequestOption) error
 	MessageReactionAdd(channelID, messageID, emojiID string, options ...discordgo.RequestOption) error
-	InteractionRespond(interaction *discordgo.Interaction, resp *discordgo.InteractionResponse, options ...discordgo.RequestOption) error
-	InteractionResponseEdit(interaction *discordgo.Interaction, newresp *discordgo.WebhookEdit, options ...discordgo.RequestOption) (*discordgo.Message, error)
 	Open() error
 	Close() error
 }
@@ -109,12 +104,6 @@ func NewAdapter(cfg *config.Config, eng *core.Engine, token string) (*Adapter, e
 			a.setBotUserID(s.State.User.ID)
 		}
 		a.handleMessageCreate(m.Message)
-	})
-	dg.AddHandler(func(s *discordgo.Session, i *discordgo.InteractionCreate) {
-		if i == nil || i.Interaction == nil {
-			return
-		}
-		a.handleInteractionCreate(i.Interaction)
 	})
 	return a, nil
 }
@@ -422,8 +411,8 @@ func (a *Adapter) SendNotification(_ context.Context, n core.Notification) error
 	return nil
 }
 
-// SendApprovalRequest implements core.FrontendSink, posting an interactive message
-// with Approve and Reject buttons, change summary, and script preview.
+// SendApprovalRequest implements core.FrontendSink, posting a read-only notification
+// with change summary and script preview. Approval/rejection itself is performed only in Web UI.
 func (a *Adapter) SendApprovalRequest(_ context.Context, req core.ApprovalPrompt) error {
 	chID := strings.TrimSpace(req.TargetChannelID)
 	if chID == "" {
@@ -439,26 +428,7 @@ func (a *Adapter) SendApprovalRequest(_ context.Context, req core.ApprovalPrompt
 	}
 	content := formatApprovalMessage(req)
 
-	msg := &discordgo.MessageSend{
-		Content: content,
-		Components: []discordgo.MessageComponent{
-			discordgo.ActionsRow{
-				Components: []discordgo.MessageComponent{
-					discordgo.Button{
-						Label:    "承認 (Approve)",
-						Style:    discordgo.SuccessButton,
-						CustomID: approvalApprovePrefix + req.RequestID,
-					},
-					discordgo.Button{
-						Label:    "却下 (Reject)",
-						Style:    discordgo.DangerButton,
-						CustomID: approvalRejectPrefix + req.RequestID,
-					},
-				},
-			},
-		},
-	}
-	sent, err := a.session.ChannelMessageSendComplex(chID, msg)
+	sent, err := a.session.ChannelMessageSend(chID, content)
 	if err == nil && sent != nil {
 		a.recordLatestChannelMessage(chID, sent.ID)
 		a.recordChannelContext(chID, channelContextEntry{
@@ -653,105 +623,6 @@ func (a *Adapter) handleMessageCreate(m *discordgo.Message) {
 	}
 }
 
-func (a *Adapter) handleInteractionCreate(i *discordgo.Interaction) {
-	if i == nil || i.Type != discordgo.InteractionMessageComponent {
-		return
-	}
-	userID := interactionUserID(i)
-	if !a.isAllowedUser(userID) || (i.ChannelID != "" && !a.isAllowedApprovalChannel(i.ChannelID)) {
-		return
-	}
-
-	data := i.MessageComponentData()
-	customID := data.CustomID
-	isApprove := strings.HasPrefix(customID, approvalApprovePrefix)
-	isReject := strings.HasPrefix(customID, approvalRejectPrefix)
-	if !isApprove && !isReject {
-		return
-	}
-
-	// Acknowledge Discord immediately (within the 3s callback window) before running DB/file I/O.
-	if err := a.session.InteractionRespond(i, &discordgo.InteractionResponse{
-		Type: discordgo.InteractionResponseDeferredMessageUpdate,
-	}); err != nil {
-		log.Printf("discord: deferred interaction ack failed: %v", err)
-		return
-	}
-
-	actor := interactionActor(i)
-	ctx := a.baseContext()
-
-	var (
-		msg          string
-		clearButtons bool
-	)
-	if isApprove {
-		reqID := strings.TrimPrefix(customID, approvalApprovePrefix)
-		res, err := a.engine.ApproveRequest(ctx, reqID, actor)
-		if err != nil {
-			switch {
-			case errors.Is(err, db.ErrApprovalNotPending):
-				msg = fmt.Sprintf("承認リクエスト `%s` はすでに処理済みです。", reqID)
-				clearButtons = true
-			case errors.Is(err, core.ErrDraftChanged):
-				msg = fmt.Sprintf("承認リクエスト `%s` はドラフトが後から変更されたため昇格できませんでした。再度承認を依頼してください。", reqID)
-				clearButtons = false
-			default:
-				msg = fmt.Sprintf("承認リクエスト `%s` の昇格に失敗しました（再試行できます）: %v", reqID, err)
-				clearButtons = false
-			}
-		} else {
-			kindLabel := "ジョブ"
-			if res.Kind == "tool" {
-				kindLabel = "ツール"
-			}
-			if strings.TrimSpace(res.Name) != "" {
-				msg = fmt.Sprintf("承認完了 (`%s`): %s `%s` (%s) を本番へ昇格しました。", reqID, kindLabel, res.ID, res.Name)
-			} else {
-				msg = fmt.Sprintf("承認完了 (`%s`): %s `%s` を本番へ昇格しました。", reqID, kindLabel, res.ID)
-			}
-			clearButtons = true
-		}
-	} else {
-		reqID := strings.TrimPrefix(customID, approvalRejectPrefix)
-		approval, err := a.engine.Reject(ctx, reqID, actor)
-		if err != nil {
-			if errors.Is(err, db.ErrApprovalNotPending) {
-				msg = fmt.Sprintf("承認リクエスト `%s` はすでに処理済みです。", reqID)
-				clearButtons = true
-			} else {
-				msg = fmt.Sprintf("承認リクエスト `%s` の却下に失敗しました（再試行できます）: %v", reqID, err)
-				clearButtons = false
-			}
-		} else {
-			kindLabel := "ジョブ"
-			targetID := approval.JobID
-			if toolID, isTool := core.ParseToolApprovalTarget(approval.JobID); isTool {
-				kindLabel = "ツール"
-				targetID = toolID
-			}
-			msg = fmt.Sprintf("却下完了 (`%s`): %s `%s` の変更案を却下しました。", reqID, kindLabel, targetID)
-			clearButtons = true
-		}
-	}
-
-	a.editApprovalResponse(i, msg, clearButtons)
-}
-
-func (a *Adapter) editApprovalResponse(i *discordgo.Interaction, content string, clearButtons bool) {
-	clamped := clampDiscordText(content)
-	edit := &discordgo.WebhookEdit{
-		Content: &clamped,
-	}
-	if clearButtons {
-		empty := []discordgo.MessageComponent{}
-		edit.Components = &empty
-	}
-	if _, err := a.session.InteractionResponseEdit(i, edit); err != nil {
-		log.Printf("discord: interaction response edit failed: %v", err)
-	}
-}
-
 func (a *Adapter) isAllowedUser(userID string) bool {
 	if len(a.cfg.Discord.AllowedUserIDs) == 0 {
 		return true
@@ -780,35 +651,11 @@ func (a *Adapter) isAllowedChannel(channelID string) bool {
 	return true
 }
 
-func (a *Adapter) isAllowedApprovalChannel(channelID string) bool {
-	return a.isAllowedChannel(channelID) || a.isNotificationChannel(channelID)
-}
-
-func (a *Adapter) isNotificationChannel(channelID string) bool {
-	if channelID == "" {
-		return false
-	}
-	return a.cfg.IsFrontendTargetChannel("discord", channelID)
-}
-
 func (a *Adapter) isAlwaysRespondChannel(channelID string) bool {
 	if channelID == "" {
 		return false
 	}
 	return a.cfg.IsFrontendAlwaysRespondChannel("discord", channelID)
-}
-
-func interactionUserID(i *discordgo.Interaction) string {
-	if i == nil {
-		return ""
-	}
-	if i.Member != nil && i.Member.User != nil {
-		return i.Member.User.ID
-	}
-	if i.User != nil {
-		return i.User.ID
-	}
-	return ""
 }
 
 func isBotMentioned(m *discordgo.Message, botID string) bool {
@@ -898,16 +745,6 @@ func stripBotMention(content, botID string) string {
 	return strings.TrimSpace(s)
 }
 
-func interactionActor(i *discordgo.Interaction) string {
-	if i.Member != nil && i.Member.User != nil {
-		return "discord:" + i.Member.User.ID
-	}
-	if i.User != nil {
-		return "discord:" + i.User.ID
-	}
-	return "discord"
-}
-
 func clampDiscordText(s string) string {
 	r := []rune(s)
 	if len(r) <= discordMaxMsgRunes {
@@ -939,6 +776,7 @@ func formatApprovalMessage(req core.ApprovalPrompt) string {
 			fmt.Fprintf(&b, "\n- %s", ch)
 		}
 	}
+	b.WriteString("\n承認・却下: ダッシュボードから操作してください")
 
 	header := clampDiscordText(b.String())
 	if cs == nil || strings.TrimSpace(cs.ScriptPreview) == "" {

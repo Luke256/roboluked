@@ -118,7 +118,7 @@ func registerCustomToolManagementTools(reg *ToolRegistry, eng *Engine) {
 	// request_tool_approval
 	reg.Register(llm.ToolDef{
 		Name:        "request_tool_approval",
-		Description: "Create an approval request for a custom tool's saved draft and send Approve/Reject buttons with code preview to the user.",
+		Description: "Create an approval request for a custom tool's saved draft so the user can review and approve it.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{

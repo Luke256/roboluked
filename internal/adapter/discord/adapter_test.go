@@ -37,12 +37,10 @@ type sentReaction struct {
 }
 
 type fakeDiscordSession struct {
-	mu               sync.Mutex
-	sent             []sentMessage
-	typing           []string
-	reactions        []sentReaction
-	interactions     []*discordgo.InteractionResponse
-	interactionEdits []*discordgo.WebhookEdit
+	mu        sync.Mutex
+	sent      []sentMessage
+	typing    []string
+	reactions []sentReaction
 }
 
 func (f *fakeDiscordSession) ChannelMessageSend(channelID, content string, _ ...discordgo.RequestOption) (*discordgo.Message, error) {
@@ -83,20 +81,6 @@ func (f *fakeDiscordSession) MessageReactionAdd(channelID, messageID, emojiID st
 	defer f.mu.Unlock()
 	f.reactions = append(f.reactions, sentReaction{channelID: channelID, messageID: messageID, emoji: emojiID})
 	return nil
-}
-
-func (f *fakeDiscordSession) InteractionRespond(_ *discordgo.Interaction, resp *discordgo.InteractionResponse, _ ...discordgo.RequestOption) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.interactions = append(f.interactions, resp)
-	return nil
-}
-
-func (f *fakeDiscordSession) InteractionResponseEdit(_ *discordgo.Interaction, edit *discordgo.WebhookEdit, _ ...discordgo.RequestOption) (*discordgo.Message, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.interactionEdits = append(f.interactionEdits, edit)
-	return &discordgo.Message{ID: "msg-edited"}, nil
 }
 
 func (f *fakeDiscordSession) Open() error  { return nil }
@@ -191,7 +175,7 @@ func TestNewAdapterRejectsEmptyToken(t *testing.T) {
 	}
 }
 
-func TestDiscordSinkChannelRoutingAndApprovalButtons(t *testing.T) {
+func TestDiscordSinkChannelRoutingAndApprovalNotification(t *testing.T) {
 	adapter, sess, _ := setupDiscordTest(t, nil)
 	ctx := context.Background()
 
@@ -226,17 +210,13 @@ func TestDiscordSinkChannelRoutingAndApprovalButtons(t *testing.T) {
 	if sess.sent[1].channelID != "ch-urgent-222" || sess.sent[1].content != "urgent alert" {
 		t.Errorf("sent[1] = %+v", sess.sent[1])
 	}
-	if sess.sent[2].complex == nil || len(sess.sent[2].complex.Components) != 1 {
-		t.Fatalf("expected approval button row, got %+v", sess.sent[2])
+	if sess.sent[2].complex != nil {
+		t.Fatalf("approval notification must not include interactive components/buttons, got %+v", sess.sent[2])
 	}
-	row, ok := sess.sent[2].complex.Components[0].(discordgo.ActionsRow)
-	if !ok || len(row.Components) != 2 {
-		t.Fatalf("expected 2 buttons in ActionsRow, got %+v", sess.sent[2].complex.Components)
-	}
-	btnApprove := row.Components[0].(discordgo.Button)
-	btnReject := row.Components[1].(discordgo.Button)
-	if btnApprove.CustomID != "approval:approve:apr_test1" || btnReject.CustomID != "approval:reject:apr_test1" {
-		t.Errorf("unexpected button CustomIDs: %q, %q", btnApprove.CustomID, btnReject.CustomID)
+	for _, want := range []string{"apr_test1", "weather_alert", "朝の傘アラート追加", "Web UI"} {
+		if !strings.Contains(sess.sent[2].content, want) {
+			t.Errorf("approval notification missing %q:\n%s", want, sess.sent[2].content)
+		}
 	}
 }
 
@@ -356,126 +336,6 @@ func TestDiscordMessageRoutingAndFixedCommands(t *testing.T) {
 	}
 }
 
-func TestDiscordApprovalButtonInteractions(t *testing.T) {
-	adapter, sess, eng := setupDiscordTest(t, nil)
-	ctx := context.Background()
-
-	// Create draft + approval request #1 (to approve).
-	s1 := "print('{\"notify\": false}')\n"
-	if err := eng.Jobs().SaveDraft("job_approve", &core.JobMeta{
-		ID:     "job_approve",
-		Name:   "承認テストジョブ",
-		Status: core.JobStatusDraft,
-	}, &s1); err != nil {
-		t.Fatalf("SaveDraft 1: %v", err)
-	}
-	req1, err := eng.RequestApproval(ctx, "job_approve", "新規作成", "{}")
-	if err != nil {
-		t.Fatalf("RequestApproval 1: %v", err)
-	}
-
-	approveInteraction := &discordgo.Interaction{
-		Type: discordgo.InteractionMessageComponent,
-		Member: &discordgo.Member{
-			User: &discordgo.User{ID: "u-owner"},
-		},
-		Data: discordgo.MessageComponentInteractionData{
-			CustomID: approvalApprovePrefix + req1.RequestID,
-		},
-	}
-
-	// Click Approve button -> deferred ACK first, then edit message & clear buttons.
-	adapter.handleInteractionCreate(approveInteraction)
-	if len(sess.interactions) != 1 || sess.interactions[0].Type != discordgo.InteractionResponseDeferredMessageUpdate {
-		t.Fatalf("expected deferred ack first, got %+v", sess.interactions)
-	}
-	if len(sess.interactionEdits) != 1 || sess.interactionEdits[0].Content == nil || !strings.Contains(*sess.interactionEdits[0].Content, "承認完了") {
-		t.Fatalf("approve edit = %+v", sess.interactionEdits)
-	}
-	if sess.interactionEdits[0].Components == nil || len(*sess.interactionEdits[0].Components) != 0 {
-		t.Errorf("expected buttons cleared on finalized approve, got %+v", sess.interactionEdits[0].Components)
-	}
-	meta, err := eng.Jobs().GetJob("job_approve")
-	if err != nil || meta.Status != core.JobStatusActive {
-		t.Fatalf("promoted job = %+v (err=%v), want active", meta, err)
-	}
-
-	// Click Approve button a second time -> idempotent "すでに処理済み" and buttons cleared.
-	adapter.handleInteractionCreate(approveInteraction)
-	if len(sess.interactionEdits) != 2 || !strings.Contains(*sess.interactionEdits[1].Content, "すでに処理済み") {
-		t.Fatalf("second approve edit = %+v", sess.interactionEdits)
-	}
-	if sess.interactionEdits[1].Components == nil || len(*sess.interactionEdits[1].Components) != 0 {
-		t.Errorf("expected buttons cleared on already-resolved approve")
-	}
-
-	// Temporary failure during promotion leaves approval pending -> buttons MUST be preserved (Components == nil).
-	s2 := "print('{\"notify\": false, \"message\": \"v2\"}')\n"
-	if err := eng.Jobs().SaveDraft("job_approve", &core.JobMeta{
-		ID:     "job_approve",
-		Name:   "承認失敗リトライ",
-		Status: core.JobStatusDraft,
-	}, &s2); err != nil {
-		t.Fatalf("SaveDraft retry: %v", err)
-	}
-	reqFail, err := eng.RequestApproval(ctx, "job_approve", "一時エラー検証", "{}")
-	if err != nil {
-		t.Fatalf("RequestApproval retry: %v", err)
-	}
-	jobDir, _ := eng.Jobs().JobDir("job_approve")
-	blocker := filepath.Join(jobDir, "meta.json.prev")
-	if err := os.MkdirAll(blocker, 0o755); err != nil {
-		t.Fatalf("mkdir blocker: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(blocker, "hold"), []byte("x"), 0o600); err != nil {
-		t.Fatalf("write blocker: %v", err)
-	}
-	adapter.handleInteractionCreate(&discordgo.Interaction{
-		Type: discordgo.InteractionMessageComponent,
-		User: &discordgo.User{ID: "u-owner"},
-		Data: discordgo.MessageComponentInteractionData{
-			CustomID: approvalApprovePrefix + reqFail.RequestID,
-		},
-	})
-	if len(sess.interactionEdits) != 3 || !strings.Contains(*sess.interactionEdits[2].Content, "失敗") {
-		t.Fatalf("failure edit = %+v", sess.interactionEdits)
-	}
-	if sess.interactionEdits[2].Components != nil {
-		t.Errorf("buttons must be preserved (Components == nil) on temporary pending failure, got %+v", sess.interactionEdits[2].Components)
-	}
-	_ = os.RemoveAll(blocker)
-
-	// Create draft + approval request #2 (to reject).
-	if err := eng.Jobs().SaveDraft("job_reject", &core.JobMeta{
-		ID:     "job_reject",
-		Name:   "却下テストジョブ",
-		Status: core.JobStatusDraft,
-	}, &s1); err != nil {
-		t.Fatalf("SaveDraft 2: %v", err)
-	}
-	req2, err := eng.RequestApproval(ctx, "job_reject", "却下予定", "{}")
-	if err != nil {
-		t.Fatalf("RequestApproval 2: %v", err)
-	}
-	adapter.handleInteractionCreate(&discordgo.Interaction{
-		Type: discordgo.InteractionMessageComponent,
-		User: &discordgo.User{ID: "u-owner"},
-		Data: discordgo.MessageComponentInteractionData{
-			CustomID: approvalRejectPrefix + req2.RequestID,
-		},
-	})
-	if len(sess.interactionEdits) != 4 || !strings.Contains(*sess.interactionEdits[3].Content, "却下完了") {
-		t.Fatalf("reject edit = %+v", sess.interactionEdits)
-	}
-	if sess.interactionEdits[3].Components == nil || len(*sess.interactionEdits[3].Components) != 0 {
-		t.Errorf("expected buttons cleared on reject")
-	}
-	got2, err := eng.DB().GetApproval(ctx, req2.RequestID)
-	if err != nil || got2.Status != db.ApprovalStatusRejected {
-		t.Fatalf("rejected approval = %+v (err=%v)", got2, err)
-	}
-}
-
 func TestDiscordAllowedUserAndChannelRestrictions(t *testing.T) {
 	mock := &mockLLM{
 		responses: []llm.GenerateResponse{
@@ -489,17 +349,7 @@ func TestDiscordAllowedUserAndChannelRestrictions(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	s1 := "print('{\"notify\": false}')\n"
-	if err := eng.Jobs().SaveDraft("acl_job", &core.JobMeta{ID: "acl_job", Name: "ACL", Status: core.JobStatusDraft}, &s1); err != nil {
-		t.Fatalf("SaveDraft: %v", err)
-	}
-	req, err := eng.RequestApproval(ctx, "acl_job", "ACL test", "{}")
-	if err != nil {
-		t.Fatalf("RequestApproval: %v", err)
-	}
-	sess.sent = nil // clear approval prompt message
-
-	// 1. Unauthorized user in allowed channel -> ignored for chat, command, and approval button.
+	// 1. Unauthorized user in allowed channel -> ignored for chat and command.
 	adapter.handleMessageCreate(&discordgo.Message{
 		ID:        "m-unauth-chat",
 		ChannelID: "ch-default-111",
@@ -511,14 +361,6 @@ func TestDiscordAllowedUserAndChannelRestrictions(t *testing.T) {
 		ChannelID: "ch-default-111",
 		Author:    &discordgo.User{ID: "stranger-2"},
 		Content:   "/jobs",
-	})
-	adapter.handleInteractionCreate(&discordgo.Interaction{
-		Type:      discordgo.InteractionMessageComponent,
-		ChannelID: "ch-default-111",
-		User:      &discordgo.User{ID: "stranger-2"},
-		Data: discordgo.MessageComponentInteractionData{
-			CustomID: approvalApprovePrefix + req.RequestID,
-		},
 	})
 
 	// 2. Authorized user in disallowed channel -> ignored completely.
@@ -532,16 +374,12 @@ func TestDiscordAllowedUserAndChannelRestrictions(t *testing.T) {
 	if mock.calls.Load() != 0 {
 		t.Fatalf("LLM called %d times for disallowed user/channel, want 0", mock.calls.Load())
 	}
-	if len(sess.sent) != 0 || len(sess.interactions) != 0 {
-		t.Fatalf("unexpected discord activity for disallowed traffic: sent=%d interactions=%d", len(sess.sent), len(sess.interactions))
+	if len(sess.sent) != 0 {
+		t.Fatalf("unexpected discord activity for disallowed traffic: sent=%d", len(sess.sent))
 	}
 	msgs, _ := eng.DB().ListRecentMessages(ctx, db.DefaultSessionID, 20, nil)
 	if len(msgs) != 0 {
 		t.Fatalf("disallowed messages must not be recorded in DB, got %+v", msgs)
-	}
-	ap, _ := eng.DB().GetApproval(ctx, req.RequestID)
-	if ap.Status != db.ApprovalStatusPending {
-		t.Fatalf("unauthorized user mutated approval status to %q", ap.Status)
 	}
 
 	// 3. Authorized user in allowed channel -> processed normally.
@@ -1001,6 +839,9 @@ func TestApprovalMessageIncludesScriptPreviewWithinDiscordLimit(t *testing.T) {
 	if !strings.Contains(msg, "```python\n") || !strings.HasSuffix(msg, "\n```") {
 		t.Fatalf("expected properly fenced python code block, got:\n%s", msg)
 	}
+	if !strings.Contains(msg, "Web UI") {
+		t.Fatalf("expected Web UI guidance in approval notification, got:\n%s", msg)
+	}
 	if strings.Contains(msg, "```tricky") {
 		t.Fatalf("triple backticks inside script were not escaped:\n%s", msg)
 	}
@@ -1057,35 +898,15 @@ func TestDiscordApprovalInNotificationOnlyChannel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RequestApproval: %v", err)
 	}
-	if len(sess.sent) != 1 || sess.sent[0].channelID != "ch-notify-C" {
-		t.Fatalf("expected approval prompt in ch-notify-C, got %+v", sess.sent)
+	if len(sess.sent) != 1 || sess.sent[0].channelID != "ch-notify-C" || sess.sent[0].complex != nil {
+		t.Fatalf("expected plain approval notification in ch-notify-C without buttons, got %+v", sess.sent)
+	}
+	if !strings.Contains(sess.sent[0].content, req.RequestID) || !strings.Contains(sess.sent[0].content, "Web UI") {
+		t.Fatalf("unexpected approval notification content: %s", sess.sent[0].content)
 	}
 	sess.sent = nil
 
-	// 1. Unauthorized user in notification channel is still rejected.
-	adapter.handleInteractionCreate(&discordgo.Interaction{
-		Type:      discordgo.InteractionMessageComponent,
-		ChannelID: "ch-notify-C",
-		User:      &discordgo.User{ID: "stranger-2"},
-		Data: discordgo.MessageComponentInteractionData{
-			CustomID: approvalApprovePrefix + req.RequestID,
-		},
-	})
-	// 2. Authorized user in an unrelated channel (not allowed/always_respond/notification) is rejected.
-	adapter.handleInteractionCreate(&discordgo.Interaction{
-		Type:      discordgo.InteractionMessageComponent,
-		ChannelID: "ch-other-999",
-		User:      &discordgo.User{ID: "owner-1"},
-		Data: discordgo.MessageComponentInteractionData{
-			CustomID: approvalApprovePrefix + req.RequestID,
-		},
-	})
-	if len(sess.interactions) != 0 || len(sess.interactionEdits) != 0 {
-		t.Fatalf("expected no interaction responses for unauthorized user/unrelated channel, got acks=%d edits=%d",
-			len(sess.interactions), len(sess.interactionEdits))
-	}
-
-	// 3. Regular messages and commands in notification-only channel remain ignored (not monitored for chat).
+	// Regular messages and commands in notification-only channel remain ignored (not monitored for chat).
 	adapter.handleMessageCreate(&discordgo.Message{
 		ID:        "m-notify-chat",
 		ChannelID: "ch-notify-C",
@@ -1109,34 +930,12 @@ func TestDiscordApprovalInNotificationOnlyChannel(t *testing.T) {
 	if len(msgs) != 0 {
 		t.Fatalf("notification-only channel messages must not be recorded in DB, got %+v", msgs)
 	}
-
-	// 4. Authorized user clicking Approve in notification-only channel succeeds.
-	adapter.handleInteractionCreate(&discordgo.Interaction{
-		Type:      discordgo.InteractionMessageComponent,
-		ChannelID: "ch-notify-C",
-		Member: &discordgo.Member{
-			User: &discordgo.User{ID: "owner-1"},
-		},
-		Data: discordgo.MessageComponentInteractionData{
-			CustomID: approvalApprovePrefix + req.RequestID,
-		},
-	})
-	if len(sess.interactions) != 1 || sess.interactions[0].Type != discordgo.InteractionResponseDeferredMessageUpdate {
-		t.Fatalf("expected deferred ack in ch-notify-C, got %+v", sess.interactions)
-	}
-	if len(sess.interactionEdits) != 1 || sess.interactionEdits[0].Content == nil || !strings.Contains(*sess.interactionEdits[0].Content, "承認完了") {
-		t.Fatalf("expected approval completion edit, got %+v", sess.interactionEdits)
-	}
-	meta, err := eng.Jobs().GetJob("notify_ch_job")
-	if err != nil || meta.Status != core.JobStatusActive {
-		t.Fatalf("promoted job = (%+v, %v), want active", meta, err)
-	}
 }
 
-func TestCustomToolApprovalCardAndInteraction(t *testing.T) {
+func TestCustomToolApprovalNotification(t *testing.T) {
 	ctx := context.Background()
 	mock := &mockLLM{}
-	adapter, sess, eng := setupDiscordTest(t, mock)
+	_, sess, eng := setupDiscordTest(t, mock)
 
 	script := "# /// script\n# dependencies = []\n# ///\nimport json\nprint(json.dumps({'ok': True}))\n"
 	if _, _, err := eng.CustomTools().SaveDraftPatch("sqlite_query", map[string]any{
@@ -1152,33 +951,16 @@ func TestCustomToolApprovalCardAndInteraction(t *testing.T) {
 	}
 
 	if len(sess.sent) != 1 {
-		t.Fatalf("sent approval cards = %d, want 1", len(sess.sent))
+		t.Fatalf("sent approval notifications = %d, want 1", len(sess.sent))
+	}
+	if sess.sent[0].complex != nil {
+		t.Fatalf("tool approval notification must not include buttons, got %+v", sess.sent[0])
 	}
 	card := sess.sent[0].content
-	for _, want := range []string{"ツール: `sqlite_query`", "accepts_attachments: true", "```python"} {
+	for _, want := range []string{ap.RequestID, "ツール: `sqlite_query`", "accepts_attachments: true", "Web UI", "```python"} {
 		if !strings.Contains(card, want) {
-			t.Errorf("approval card missing %q:\n%s", want, card)
+			t.Errorf("approval notification missing %q:\n%s", want, card)
 		}
-	}
-
-	// Simulate owner clicking Approve button on the Discord card.
-	inter := &discordgo.Interaction{
-		Type: discordgo.InteractionMessageComponent,
-		Member: &discordgo.Member{
-			User: &discordgo.User{ID: "owner-1"},
-		},
-		Data: discordgo.MessageComponentInteractionData{
-			CustomID: approvalApprovePrefix + ap.RequestID,
-		},
-	}
-	adapter.handleInteractionCreate(inter)
-
-	if len(sess.interactionEdits) != 1 || sess.interactionEdits[0].Content == nil || !strings.Contains(*sess.interactionEdits[0].Content, "ツール `sqlite_query` (SQLite読み取り) を本番へ昇格しました") {
-		t.Fatalf("unexpected approval interaction edit: %+v", sess.interactionEdits)
-	}
-	promoted, err := eng.CustomTools().GetTool("sqlite_query")
-	if err != nil || promoted.Status != core.ToolStatusActive {
-		t.Fatalf("promoted tool = (%+v, %v), want active", promoted, err)
 	}
 }
 
@@ -1735,10 +1517,15 @@ func TestDiscordTopLevelChannelsListenAndAlwaysRespond(t *testing.T) {
 	if mock.calls.Load() != 2 || len(sess.sent) != 2 {
 		t.Fatalf("listen:false and unlisted channels must be ignored: calls=%d sent=%+v", mock.calls.Load(), sess.sent)
 	}
-	if !adapter.isAllowedApprovalChannel("ch-approval") {
-		t.Errorf("expected approval channel to accept approval interactions")
+	if err := adapter.SendApprovalRequest(context.Background(), core.ApprovalPrompt{
+		RequestID: "apr_notify_only",
+		JobID:     "demo_job",
+		Channel:   "approval",
+		Summary:   "通知専用チャンネル確認",
+	}); err != nil {
+		t.Fatalf("SendApprovalRequest: %v", err)
 	}
-	if adapter.isAllowedApprovalChannel("ch-unlisted") {
-		t.Errorf("expected unlisted channel to reject approval interactions")
+	if len(sess.sent) != 3 || sess.sent[2].channelID != "ch-approval" || sess.sent[2].complex != nil {
+		t.Fatalf("expected plain notification in ch-approval, got %+v", sess.sent)
 	}
 }

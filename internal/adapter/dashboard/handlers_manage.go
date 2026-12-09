@@ -1,8 +1,11 @@
 package dashboard
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"sort"
@@ -477,6 +480,20 @@ func (s *Server) handleApprove(w http.ResponseWriter, r *http.Request) {
 		writeError(w, status, err.Error())
 		return
 	}
+	kindLabel := "ジョブ"
+	jobRef := res.ID
+	if res.Kind == "tool" {
+		kindLabel = "ツール"
+		jobRef = core.ToolApprovalTarget(res.ID)
+	}
+	var msg string
+	if strings.TrimSpace(res.Name) != "" {
+		msg = fmt.Sprintf("**承認完了** (`%s`): %s `%s` (%s) を本番へ昇格しました。", reqID, kindLabel, res.ID, res.Name)
+	} else {
+		msg = fmt.Sprintf("**承認完了** (`%s`): %s `%s` を本番へ昇格しました。", reqID, kindLabel, res.ID)
+	}
+	s.notifyApprovalResolution(r.Context(), reqID, jobRef, msg)
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status": "approved",
 		"result": res,
@@ -500,10 +517,35 @@ func (s *Server) handleReject(w http.ResponseWriter, r *http.Request) {
 		writeError(w, status, err.Error())
 		return
 	}
+	kindLabel := "ジョブ"
+	targetID := app.JobID
+	if toolID, isTool := core.ParseToolApprovalTarget(app.JobID); isTool {
+		kindLabel = "ツール"
+		targetID = toolID
+	}
+	msg := fmt.Sprintf("**却下完了** (`%s`): %s `%s` の変更案を却下しました。", app.RequestID, kindLabel, targetID)
+	s.notifyApprovalResolution(r.Context(), app.RequestID, app.JobID, msg)
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":     "rejected",
 		"request_id": app.RequestID,
 	})
+}
+
+func (s *Server) notifyApprovalResolution(ctx context.Context, requestID, jobID, message string) {
+	if s.engine == nil || s.engine.Dispatcher() == nil || s.engine.Config() == nil {
+		return
+	}
+	notifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if _, err := s.engine.Dispatcher().DispatchNotification(notifyCtx, core.Notification{
+		JobID:    jobID,
+		Channel:  s.engine.Config().ApprovalNotificationChannel(),
+		Priority: core.PriorityUrgent,
+		Message:  s.engine.RedactString(message),
+	}); err != nil {
+		log.Printf("dashboard: failed to dispatch approval resolution log for %q: %v", requestID, err)
+	}
 }
 
 // --- Memories ---

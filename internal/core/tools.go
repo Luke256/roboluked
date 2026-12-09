@@ -189,7 +189,7 @@ func NewStandardToolRegistry(eng *Engine, httpClient *http.Client, fetchMaxChars
 	// 6. request_approval
 	reg.Register(llm.ToolDef{
 		Name:        "request_approval",
-		Description: "Create an approval request for a job's saved draft and send Approve/Reject buttons to the user.",
+		Description: "Create an approval request for a job's saved draft so the user can review and approve it.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{

@@ -164,7 +164,7 @@ channels:                           # 論理チャンネル定義（単一ター
     frontend: traq
     channel_id: "00000000-0000-0000-0000-000000000000"
   approval:
-    description: "承認リクエスト専用"
+    description: "承認リクエスト通知・結果ログ専用"
     frontend: discord
     channel_id: "123456789012345678"
     listen: false
@@ -188,13 +188,13 @@ dispatcher:
   casual_cooldown_minutes: 120      # casual 通知間の最小間隔（分）
   casual_daily_limit: 5             # casual 通知の 1 日上限
   default_channel: "discord_main"   # 未指定時の既定論理チャンネル
-  approval_channel: "approval"      # 承認リクエストの固定送信先
+  approval_channel: "approval"      # 承認リクエスト通知・結果ログの固定送信先
   system_log_channel: "ops_log"     # broken・期限切れ once・不正チャンネル遮断等のシステム通知先
   urgent_channel: "ops_log"         # urgent 通知の既定先
 
 discord:
   enabled: true
-  allowed_user_ids: []              # 操作・会話・承認を許可する Discord ユーザー ID
+  allowed_user_ids: []              # 操作・会話を許可する Discord ユーザー ID
 
 traq:
   enabled: false
@@ -441,7 +441,7 @@ Agent が対話・自律処理中に直接呼び出せる再利用可能な Pyth
    * `/tools`, `/tool <disable|enable|rollback|delete> <id>`
    * `/stores`, `/store delete <name>`
    * `/reminders`, `/reminder cancel <id>`
-   * 承認ボタン操作（Approve / Reject）
+   * 承認操作（Approve / Reject）は管理用 Web UI（ダッシュボード）のみで行う（Discord へはリクエスト通知および結果ログのみ配信）
 2. **Agent 起動条件:**
    * **Discord:** `allowed_user_ids` に含まれるユーザーからのメンションまたは `bot.names` を含む発言（`chat` モード）。`channels.<name>.always_respond: true` のチャンネルではメンション無し発言も `ambient_chat` モードで評価する。
    * **traQ:** `allowed_user_ids` の本人による `traq.llm_trigger_words` 一致発言（または DM 許可時）。
@@ -475,7 +475,7 @@ type Reply struct {
 * **短期キャッシュ:** Discord / traQ の添付ファイルは受信時に即時ダウンロードして `data/attachments/` に保存し、履歴やプロンプトにはメタ情報（ID・ファイル名・サイズ・種別）のみ記録する。
 * **テキスト系:** `read_attachment` で必要な文字数だけ安全に読み取る。
 * **バイナリ・大型ファイル解析:** Agent が `attachment_ids` と `triggers: [{"type":"once","on_approve":true}]` を指定した一度限りの解析ジョブ（または `accepts_attachments: true` のカスタムツール）を作成し、`request_approval` で人間の承認を求める。
-* **承認カード（Discord）:** 変更概要・参照する添付ファイルに加え、実行されるスクリプト本文（2000 文字制限内でコードブロック表示）を提示し、承認後にのみ実ファイル一時コピーを渡して実行する。
+* **承認通知（Discord）と Web UI 承認:** Discord の承認チャンネルには変更概要・参照する添付ファイル・実行されるスクリプト本文（2000 文字制限内でコードブロック表示）をボタンなしの通知ログとして送信する。実際の承認・却下および差分確認は管理用 Web UI（ダッシュボード）のみで行い、完了結果も承認チャンネルへログ通知する。承認後にのみ実ファイル一時コピーを渡して実行する。
 
 ### 通知制御（`Dispatcher`）
 * `priority: "urgent"` は常時即座に送信する。
@@ -487,7 +487,7 @@ type Reply struct {
 
 ### Discord アダプタ（`internal/adapter/discord`）
 * `channels:` の `listen` / `always_respond` に従って受信制御。
-* 2000 文字超のメッセージ自動分割、承認カード＋ボタン UI（`approval:approve:<id>` / `approval:reject:<id>`）、作業中 `ChannelTyping` 維持、添付ダウンロード（許可ホスト検証・サイズ上限あり）。
+* 2000 文字超のメッセージ自動分割、承認リクエスト／承認結果のログ通知（ボタンなし・承認操作は Web UI のみ）、作業中 `ChannelTyping` 維持、添付ダウンロード（許可ホスト検証・サイズ上限あり）。
 
 ### traQ アダプタ + 旧 `traQRoboLuke` 統合（`internal/adapter/traq`）
 * `traq-ws-bot` による WebSocket 受信および `go-traq` によるメッセージ投稿・スタンプ付与・ファイル取得。
@@ -506,7 +506,7 @@ type Reply struct {
   * **ジョブ管理:** `GET /api/jobs`, `GET /api/jobs/{id}`, `POST /api/jobs/{id}/{run|pause|resume|archive|rollback|discard-draft}`, `DELETE /api/jobs/{id}`
   * **カスタムツール管理:** `GET /api/tools`, `GET /api/tools/{id}`, `POST /api/tools/{id}/{enable|disable|rollback|discard-draft}`, `DELETE /api/tools/{id}`
   * **データストア管理:** `GET /api/stores`, `GET /api/stores/{name}`, `GET /api/stores/{name}/tables/{table}`, `PUT /api/stores/{name}`, `DELETE /api/stores/{name}`
-  * **承認・記憶・リマインダー:** `GET /api/approvals`, `POST /api/approvals/{request_id}/{approve|reject}`, `GET/POST /api/memories`, `PUT/DELETE /api/memories/{id}`, `GET/POST /api/reminders`, `POST /api/reminders/{id}/cancel`
+  * **承認・記憶・リマインダー:** `GET /api/approvals`, `POST /api/approvals/{request_id}/{approve|reject}`（承認・却下の唯一の操作口。完了時に `approval_channel` へ結果ログを通知）, `GET/POST /api/memories`, `PUT/DELETE /api/memories/{id}`, `GET/POST /api/reminders`, `POST /api/reminders/{id}/cancel`
 
 ---
 

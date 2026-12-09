@@ -100,7 +100,7 @@ docker compose logs -f roboluked
 ### Discord での基本操作
 
 - 定型コマンド（LLM 不使用）: `/jobs`, `/pause <id>`, `/resume <id>`, `/archive <id>`, `/delete <id>`, `/rollback <id>`, `/run <id>`, `/tools`, `/tool <disable|enable|rollback|delete> <id>`, `/stores`, `/store delete <name>`, `/reminders`, `/reminder cancel <id>`（常時反応チャンネルでも `/` コマンドは Agent に流されません）
-- 会話・ジョブ作成: Bot へのメンション、または `bot.names`（既定: `ろぼるーく`, `るーく`）を含む発言で `Agent` が起動し、下書き作成 → ドライラン → 承認ボタン送信までを対話的に行えます。`channels.<name>.always_respond: true` を設定した Discord チャンネルでは、メンション無しでも Agent が返信・リアクション・無反応を自動で判断します。
+- 会話・ジョブ作成: Bot へのメンション、または `bot.names`（既定: `ろぼるーく`, `るーく`）を含む発言で `Agent` が起動し、下書き作成 → ドライラン → 承認リクエスト作成（Discord へは通知・ログのみ送信し、承認・却下は管理用 Web UI から実施）までを対話的に行えます。`channels.<name>.always_respond: true` を設定した Discord チャンネルでは、メンション無しでも Agent が返信・リアクション・無反応を自動で判断します。
 
 ### マルチフロントエンド（traQ + 旧 traQRoboLuke 統合）
 
@@ -116,7 +116,7 @@ docker compose logs -f roboluked
   - **概要**: 本日の LLM 利用量（呼び出し回数・トークン消費・キャッシュ率）、時系列アクティビティ、Dispatcher（おやすみ時間・casual クールダウン）状態、直近エラー
   - **Agent トレース**: `agent_traces` の検索・絞り込み、ステップごとの思考プロセス・ツール入出力 JSON・サブ LLM 呼び出し・System Prompt スナップショットの詳細確認
   - **タイムライン**: Discord / traQ / ジョブ通知 / リマインダーの横断検索、前後コンテキスト表示、起点メッセージから該当 Agent トレースへの直接ジャンプ
-  - **管理操作**: ジョブの手動実行・一時停止・再開・ロールバック・アーカイブ・削除、スクリプト・下書き・`last_run.log` 閲覧、カスタムツール管理、名前付きデータストア（`stores`）のスキーマ／テーブル内容閲覧・説明編集・削除、承認リクエストの承認/却下、長期記憶（`memories`）およびリマインダーの作成・編集・削除
+  - **管理操作**: ジョブの手動実行・一時停止・再開・ロールバック・アーカイブ・削除、スクリプト・下書き・`last_run.log` 閲覧、カスタムツール管理、名前付きデータストア（`stores`）のスキーマ／テーブル内容閲覧・説明編集・削除、承認リクエストの承認/却下（Web UI 専用・完了時に承認チャンネルへ結果ログを通知）、長期記憶（`memories`）およびリマインダーの作成・編集・削除
 - ローカルでフロント開発（HMR）を行う場合:
 
 ```bash

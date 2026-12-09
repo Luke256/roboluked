@@ -856,3 +856,102 @@ func TestDashboardDraftOnlyJobsToolsAndApprovalDiffs(t *testing.T) {
 		t.Fatalf("missing expected approvals: create=%t update=%t legacy=%t", foundCreate, foundUpdate, foundLegacy)
 	}
 }
+
+type recordingSink struct {
+	name          string
+	notifications []core.Notification
+	approvals     []core.ApprovalPrompt
+}
+
+func (s *recordingSink) Name() string { return s.name }
+func (s *recordingSink) SendNotification(_ context.Context, n core.Notification) error {
+	s.notifications = append(s.notifications, n)
+	return nil
+}
+func (s *recordingSink) SendApprovalRequest(_ context.Context, req core.ApprovalPrompt) error {
+	s.approvals = append(s.approvals, req)
+	return nil
+}
+
+func TestDashboardApprovalResolutionDispatchesLogNotifications(t *testing.T) {
+	srv, eng, _, _ := setupTestDashboard(t)
+	h := srv.Handler()
+	ctx := context.Background()
+
+	eng.Config().Channels = map[string]config.ChannelConfig{
+		"default":  {Frontend: "discord", ChannelID: "ch-default", Listen: true},
+		"approval": {Frontend: "discord", ChannelID: "ch-approval", Listen: false},
+	}
+	eng.Config().Dispatcher.DefaultChannel = "default"
+	eng.Config().Dispatcher.ApprovalChannel = "approval"
+
+	sink := &recordingSink{name: "discord"}
+	eng.RegisterSink(sink)
+
+	// 1. Job approval -> dispatches approval log to approval channel.
+	jobScript := "import json\nprint(json.dumps({'notify': False}))\n"
+	if _, _, err := eng.Jobs().SaveDraftPatch("log_job", map[string]any{
+		"name":        "ログ通知ジョブ",
+		"description": "テスト",
+	}, &jobScript, false); err != nil {
+		t.Fatalf("SaveDraftPatch job: %v", err)
+	}
+	reqJob, err := eng.RequestApproval(ctx, "log_job", "ジョブ作成", "{}")
+	if err != nil {
+		t.Fatalf("RequestApproval job: %v", err)
+	}
+	if rr := doJSONReq(t, h, http.MethodPost, "/api/approvals/"+reqJob.RequestID+"/approve", nil); rr.Code != http.StatusOK {
+		t.Fatalf("approve job status = %d: %s", rr.Code, rr.Body.String())
+	}
+
+	// 2. Tool approval -> dispatches tool approval log to approval channel.
+	toolScript := "import json\nprint(json.dumps({'ok': True}))\n"
+	if _, _, err := eng.CustomTools().SaveDraftPatch("log_tool", map[string]any{
+		"name":        "ログ通知ツール",
+		"description": "テスト",
+	}, &toolScript, false); err != nil {
+		t.Fatalf("SaveDraftPatch tool: %v", err)
+	}
+	reqTool, err := eng.RequestToolApproval(ctx, "log_tool", "ツール作成", "{}")
+	if err != nil {
+		t.Fatalf("RequestToolApproval tool: %v", err)
+	}
+	if rr := doJSONReq(t, h, http.MethodPost, "/api/approvals/"+reqTool.RequestID+"/approve", nil); rr.Code != http.StatusOK {
+		t.Fatalf("approve tool status = %d: %s", rr.Code, rr.Body.String())
+	}
+
+	// 3. Tool rejection -> dispatches rejection log to approval channel.
+	if _, _, err := eng.CustomTools().SaveDraftPatch("log_tool", map[string]any{
+		"description": "却下予定の更新",
+	}, nil, false); err != nil {
+		t.Fatalf("SaveDraftPatch tool reject: %v", err)
+	}
+	reqReject, err := eng.RequestToolApproval(ctx, "log_tool", "却下テスト", "{}")
+	if err != nil {
+		t.Fatalf("RequestToolApproval reject: %v", err)
+	}
+	if rr := doJSONReq(t, h, http.MethodPost, "/api/approvals/"+reqReject.RequestID+"/reject", nil); rr.Code != http.StatusOK {
+		t.Fatalf("reject tool status = %d: %s", rr.Code, rr.Body.String())
+	}
+
+	if len(sink.approvals) != 3 {
+		t.Fatalf("approval request notifications = %d, want 3", len(sink.approvals))
+	}
+	if len(sink.notifications) != 3 {
+		t.Fatalf("resolution log notifications = %d, want 3 (%+v)", len(sink.notifications), sink.notifications)
+	}
+	for i, n := range sink.notifications {
+		if n.Channel != "approval" || n.TargetChannelID != "ch-approval" || n.Priority != core.PriorityUrgent {
+			t.Errorf("notifications[%d] routing = %+v, want approval/ch-approval/urgent", i, n)
+		}
+	}
+	if !strings.Contains(sink.notifications[0].Message, "承認完了") || !strings.Contains(sink.notifications[0].Message, "ジョブ `log_job` (ログ通知ジョブ)") {
+		t.Errorf("unexpected job approve log: %q", sink.notifications[0].Message)
+	}
+	if !strings.Contains(sink.notifications[1].Message, "承認完了") || !strings.Contains(sink.notifications[1].Message, "ツール `log_tool` (ログ通知ツール)") {
+		t.Errorf("unexpected tool approve log: %q", sink.notifications[1].Message)
+	}
+	if !strings.Contains(sink.notifications[2].Message, "却下完了") || !strings.Contains(sink.notifications[2].Message, "ツール `log_tool`") {
+		t.Errorf("unexpected tool reject log: %q", sink.notifications[2].Message)
+	}
+}

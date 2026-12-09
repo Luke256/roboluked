@@ -1016,7 +1016,8 @@ func formatApprovalMessage(req core.ApprovalPrompt) string {
 		targetID = toolID
 	}
 	fmt.Fprintf(&b, "**承認リクエスト** (`%s`)\n%s: `%s`\n概要: %s", req.RequestID, kindLabel, targetID, req.Summary)
-	if cs := core.ExtractDraftChangeSummary(req.Payload); cs != nil {
+	cs := core.ExtractDraftChangeSummary(req.Payload)
+	if cs != nil {
 		actionLabel := "新規作成"
 		if cs.Action == "update" {
 			actionLabel = "既存更新"
@@ -1028,10 +1029,11 @@ func formatApprovalMessage(req core.ApprovalPrompt) string {
 		for _, ch := range cs.Changes {
 			fmt.Fprintf(&b, "\n- %s", ch)
 		}
-		if strings.TrimSpace(cs.ScriptPreview) != "" {
-			safeCode := strings.ReplaceAll(cs.ScriptPreview, "```", "`\u200b``")
-			fmt.Fprintf(&b, "\n```python\n%s\n```", strings.TrimRight(safeCode, "\r\n"))
-		}
+	}
+	b.WriteString("\n承認・却下: Web UI（ダッシュボード）から操作してください")
+	if cs != nil && strings.TrimSpace(cs.ScriptPreview) != "" {
+		safeCode := strings.ReplaceAll(cs.ScriptPreview, "```", "`\u200b``")
+		fmt.Fprintf(&b, "\n```python\n%s\n```", strings.TrimRight(safeCode, "\r\n"))
 	}
 	return b.String()
 }

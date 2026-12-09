@@ -60,10 +60,10 @@ channels:
     frontend: traq
     channel_id: "00000000-0000-0000-0000-000000000000"
   approval:
-    description: "承認リクエスト専用チャンネル"
+    description: "承認リクエスト通知・結果ログ専用チャンネル"
     frontend: discord
     channel_id: "123456789012345678"
-    listen: false             # 承認ボタン専用（会話は受け付けない）
+    listen: false             # 通知・ログ専用（会話は受け付けない。承認・却下操作は Web UI で実施）
   ops_log:
     description: "定期ログ・システム異常通知チャンネル"
     frontend: discord
@@ -78,13 +78,13 @@ dispatcher:
   casual_cooldown_minutes: 120  # casual 通知間の最小間隔（分）
   casual_daily_limit: 5         # casual 通知の1日上限
   default_channel: "discord_main"    # 未指定時の既定論理チャンネル
-  approval_channel: "approval"       # 承認リクエストの固定送信先
+  approval_channel: "approval"       # 承認リクエスト通知・結果ログの固定送信先
   system_log_channel: "ops_log"      # broken・期限切れ once 等のシステム通知先
   urgent_channel: "ops_log"          # urgent 通知の既定先
 
 discord:
   enabled: true
-  allowed_user_ids:             # 操作・会話・承認を許可する Discord ユーザー ID
+  allowed_user_ids:             # 操作・会話を許可する Discord ユーザー ID
     - "123456789012345678"
 
 traq:
