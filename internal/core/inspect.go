@@ -2,6 +2,8 @@ package core
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -91,7 +93,10 @@ func (e *Engine) JobFileFlags(jobID string) JobFileFlags {
 }
 
 // JobFilesSnapshot holds redacted metadata, scripts, draft files, and last_run.log for a job.
+// When HasMeta is false, the job is an unpromoted draft-only job whose Meta is synthesized from
+// meta.draft.json (or a minimal draft placeholder when only script.draft.py exists).
 type JobFilesSnapshot struct {
+	HasMeta        bool     `json:"has_meta"`
 	Meta           JobMeta  `json:"meta"`
 	HasDraftMeta   bool     `json:"has_draft_meta"`
 	DraftMeta      *JobMeta `json:"draft_meta,omitempty"`
@@ -108,25 +113,107 @@ type JobFilesSnapshot struct {
 
 const maxInspectFileBytes = 256 << 10 // 256 KiB cap for dashboard code/log viewer
 
-// InspectJobFiles loads a job's metadata, scripts, draft versions, and last_run.log with secrets redacted.
-func (e *Engine) InspectJobFiles(jobID string) (JobFilesSnapshot, error) {
-	meta, err := e.jobs.GetJob(jobID)
-	if err != nil {
-		return JobFilesSnapshot{}, err
+// DraftOnlyJobs returns metadata for jobs under jobs_dir that have draft files
+// (meta.draft.json and/or script.draft.py) but no production meta.json yet, sorted by ID.
+func (e *Engine) DraftOnlyJobs() ([]JobMeta, error) {
+	if e == nil || e.jobs == nil || e.cfg == nil {
+		return []JobMeta{}, nil
 	}
+	entries, err := os.ReadDir(e.cfg.Paths.JobsDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return []JobMeta{}, nil
+		}
+		return nil, fmt.Errorf("read jobs dir: %w", err)
+	}
+	var out []JobMeta
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		jobID := entry.Name()
+		if err := ValidateJobID(jobID); err != nil {
+			continue
+		}
+		dir := filepath.Join(e.cfg.Paths.JobsDir, jobID)
+		if fileExists(filepath.Join(dir, "meta.json")) {
+			continue
+		}
+		metaDraftPath := filepath.Join(dir, "meta.draft.json")
+		scriptDraftPath := filepath.Join(dir, "script.draft.py")
+		hasMetaDraft := fileExists(metaDraftPath)
+		hasScriptDraft := fileExists(scriptDraftPath)
+		if !hasMetaDraft && !hasScriptDraft {
+			continue
+		}
+		var meta JobMeta
+		if hasMetaDraft {
+			loaded, err := LoadJobMeta(metaDraftPath)
+			if err == nil {
+				meta = loaded
+			}
+		}
+		meta.ID = jobID
+		if meta.Status == "" {
+			meta.Status = JobStatusDraft
+		}
+		if meta.UpdatedAt.IsZero() {
+			if info, err := os.Stat(scriptDraftPath); err == nil {
+				meta.UpdatedAt = info.ModTime()
+				if meta.CreatedAt.IsZero() {
+					meta.CreatedAt = info.ModTime()
+				}
+			}
+		}
+		out = append(out, meta)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
+// InspectJobFiles loads a job's metadata, scripts, draft versions, and last_run.log with secrets redacted.
+// It also succeeds for newly created draft-only jobs that have meta.draft.json and/or script.draft.py
+// without a production meta.json yet.
+func (e *Engine) InspectJobFiles(jobID string) (JobFilesSnapshot, error) {
 	dir, err := e.jobs.JobDir(jobID)
 	if err != nil {
 		return JobFilesSnapshot{}, err
 	}
 
 	snap := JobFilesSnapshot{
-		Meta:      meta,
 		IsRunning: e.IsJobRunning(jobID),
+	}
+
+	meta, err := e.jobs.GetJob(jobID)
+	switch {
+	case err == nil:
+		snap.HasMeta = true
+		snap.Meta = meta
+	case errors.Is(err, ErrJobNotFound) || errors.Is(err, os.ErrNotExist):
+		hasMetaDraft := fileExists(filepath.Join(dir, "meta.draft.json"))
+		hasScriptDraft := fileExists(filepath.Join(dir, "script.draft.py"))
+		if !hasMetaDraft && !hasScriptDraft {
+			return JobFilesSnapshot{}, fmt.Errorf("%w: %s", ErrJobNotFound, jobID)
+		}
+		snap.HasMeta = false
+		snap.Meta = JobMeta{
+			ID:     jobID,
+			Status: JobStatusDraft,
+		}
+	default:
+		return JobFilesSnapshot{}, err
 	}
 
 	if dm, err := LoadJobMeta(filepath.Join(dir, "meta.draft.json")); err == nil {
 		snap.HasDraftMeta = true
 		snap.DraftMeta = &dm
+		if !snap.HasMeta {
+			snap.Meta = dm
+			snap.Meta.ID = jobID
+			if snap.Meta.Status == "" {
+				snap.Meta.Status = JobStatusDraft
+			}
+		}
 	}
 	if txt, ok := e.readRedactedFile(filepath.Join(dir, "script.py"), maxInspectFileBytes); ok {
 		snap.HasScript = true
@@ -175,7 +262,10 @@ func (e *Engine) ToolFileFlags(toolID string) ToolFileFlags {
 }
 
 // ToolFilesSnapshot holds redacted metadata, scripts, draft files, and last_run.log for a custom tool.
+// When HasMeta is false, the tool is an unpromoted draft-only tool whose Meta is synthesized from
+// meta.draft.json (or a minimal draft placeholder when only script.draft.py exists).
 type ToolFilesSnapshot struct {
+	HasMeta        bool      `json:"has_meta"`
 	Meta           ToolMeta  `json:"meta"`
 	HasDraftMeta   bool      `json:"has_draft_meta"`
 	DraftMeta      *ToolMeta `json:"draft_meta,omitempty"`
@@ -189,23 +279,105 @@ type ToolFilesSnapshot struct {
 	LastRunLog     string    `json:"last_run_log,omitempty"`
 }
 
-// InspectToolFiles loads a custom tool's metadata, scripts, draft versions, and last_run.log with secrets redacted.
-func (e *Engine) InspectToolFiles(toolID string) (ToolFilesSnapshot, error) {
-	meta, err := e.customTools.GetTool(toolID)
-	if err != nil {
-		return ToolFilesSnapshot{}, err
+// DraftOnlyTools returns metadata for custom tools under tools_dir that have draft files
+// (meta.draft.json and/or script.draft.py) but no production meta.json yet, sorted by ID.
+func (e *Engine) DraftOnlyTools() ([]ToolMeta, error) {
+	if e == nil || e.customTools == nil || e.cfg == nil {
+		return []ToolMeta{}, nil
 	}
+	toolsDir := e.cfg.ToolsDir()
+	entries, err := os.ReadDir(toolsDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return []ToolMeta{}, nil
+		}
+		return nil, fmt.Errorf("read tools dir: %w", err)
+	}
+	var out []ToolMeta
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		toolID := entry.Name()
+		if err := ValidateToolID(toolID); err != nil {
+			continue
+		}
+		dir := filepath.Join(toolsDir, toolID)
+		if fileExists(filepath.Join(dir, "meta.json")) {
+			continue
+		}
+		metaDraftPath := filepath.Join(dir, "meta.draft.json")
+		scriptDraftPath := filepath.Join(dir, "script.draft.py")
+		hasMetaDraft := fileExists(metaDraftPath)
+		hasScriptDraft := fileExists(scriptDraftPath)
+		if !hasMetaDraft && !hasScriptDraft {
+			continue
+		}
+		var meta ToolMeta
+		if hasMetaDraft {
+			loaded, err := LoadToolMeta(metaDraftPath)
+			if err == nil {
+				meta = loaded
+			}
+		}
+		meta.ID = toolID
+		if meta.Status == "" {
+			meta.Status = ToolStatusDraft
+		}
+		if meta.UpdatedAt.IsZero() {
+			if info, err := os.Stat(scriptDraftPath); err == nil {
+				meta.UpdatedAt = info.ModTime()
+				if meta.CreatedAt.IsZero() {
+					meta.CreatedAt = info.ModTime()
+				}
+			}
+		}
+		out = append(out, meta)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
+// InspectToolFiles loads a custom tool's metadata, scripts, draft versions, and last_run.log with secrets redacted.
+// It also succeeds for newly created draft-only tools that have meta.draft.json and/or script.draft.py
+// without a production meta.json yet.
+func (e *Engine) InspectToolFiles(toolID string) (ToolFilesSnapshot, error) {
 	dir, err := e.customTools.ToolDir(toolID)
 	if err != nil {
 		return ToolFilesSnapshot{}, err
 	}
 
-	snap := ToolFilesSnapshot{
-		Meta: meta,
+	var snap ToolFilesSnapshot
+	meta, err := e.customTools.GetTool(toolID)
+	switch {
+	case err == nil:
+		snap.HasMeta = true
+		snap.Meta = meta
+	case errors.Is(err, ErrToolNotFound) || errors.Is(err, os.ErrNotExist):
+		hasMetaDraft := fileExists(filepath.Join(dir, "meta.draft.json"))
+		hasScriptDraft := fileExists(filepath.Join(dir, "script.draft.py"))
+		if !hasMetaDraft && !hasScriptDraft {
+			return ToolFilesSnapshot{}, fmt.Errorf("%w: %s", ErrToolNotFound, toolID)
+		}
+		snap.HasMeta = false
+		snap.Meta = ToolMeta{
+			ID:     toolID,
+			Status: ToolStatusDraft,
+		}
+	default:
+		return ToolFilesSnapshot{}, err
 	}
+
 	if dm, err := LoadToolMeta(filepath.Join(dir, "meta.draft.json")); err == nil {
 		snap.HasDraftMeta = true
 		snap.DraftMeta = &dm
+		if !snap.HasMeta {
+			snap.Meta = dm
+			snap.Meta.ID = toolID
+			if snap.Meta.Status == "" {
+				snap.Meta.Status = ToolStatusDraft
+			}
+		}
 	}
 	if txt, ok := e.readRedactedFile(filepath.Join(dir, "script.py"), maxInspectFileBytes); ok {
 		snap.HasScript = true
@@ -226,6 +398,39 @@ func (e *Engine) InspectToolFiles(toolID string) (ToolFilesSnapshot, error) {
 		snap.LastRunLog = txt
 	}
 	return snap, nil
+}
+
+// BuildLiveApprovalFileDiffs computes redacted file diffs directly from disk for a job or tool's
+// current draft files (used as a fallback for pending approvals created before file_diffs snapshots).
+func (e *Engine) BuildLiveApprovalFileDiffs(kind, targetID string) []ApprovalFileDiff {
+	if e == nil {
+		return nil
+	}
+	var (
+		dir string
+		err error
+	)
+	switch kind {
+	case "tool":
+		if e.customTools == nil {
+			return nil
+		}
+		dir, err = e.customTools.ToolDir(targetID)
+	default:
+		if e.jobs == nil {
+			return nil
+		}
+		dir, err = e.jobs.JobDir(targetID)
+	}
+	if err != nil {
+		return nil
+	}
+	hasMetaDraft := fileExists(filepath.Join(dir, "meta.draft.json"))
+	hasScriptDraft := fileExists(filepath.Join(dir, "script.draft.py"))
+	if !hasMetaDraft && !hasScriptDraft {
+		return nil
+	}
+	return buildDraftFileDiffs(e.cfg, e.coreSecretValues, dir, hasMetaDraft, hasScriptDraft)
 }
 
 func (e *Engine) readRedactedFile(path string, maxBytes int) (string, bool) {

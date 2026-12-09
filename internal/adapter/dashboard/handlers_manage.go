@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -25,19 +26,24 @@ func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	draftJobs, err := s.engine.DraftOnlyJobs()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	var latestRuns map[string]db.JobRun
 	if s.engine.DB() != nil {
 		latestRuns, _ = s.engine.DB().LatestJobRunsByJob(r.Context())
 	}
 
-	items := make([]map[string]any, 0, len(jobs))
-	for _, j := range jobs {
+	buildEntry := func(j core.JobMeta, hasMeta bool) map[string]any {
 		flags := s.engine.JobFileFlags(j.ID)
 		entry := map[string]any{
 			"id":                       j.ID,
 			"name":                     j.Name,
 			"description":              j.Description,
 			"status":                   j.Status,
+			"has_meta":                 hasMeta,
 			"triggers":                 j.Triggers,
 			"triggers_summary":         core.FormatTriggersSummary(j.Triggers),
 			"stores":                   j.Stores,
@@ -61,8 +67,19 @@ func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request) {
 		if lr, ok := latestRuns[j.ID]; ok {
 			entry["latest_run"] = s.formatJobRun(lr)
 		}
-		items = append(items, entry)
+		return entry
 	}
+
+	items := make([]map[string]any, 0, len(jobs)+len(draftJobs))
+	for _, j := range jobs {
+		items = append(items, buildEntry(j, true))
+	}
+	for _, j := range draftJobs {
+		items = append(items, buildEntry(j, false))
+	}
+	sort.Slice(items, func(i, j int) bool {
+		return items[i]["id"].(string) < items[j]["id"].(string)
+	})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"jobs":  items,
 		"count": len(items),
@@ -77,7 +94,7 @@ func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request) {
 	}
 	snap, err := s.engine.InspectJobFiles(jobID)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, core.ErrJobNotFound) || errors.Is(err, os.ErrNotExist) {
 			writeError(w, http.StatusNotFound, "job not found")
 			return
 		}
@@ -234,15 +251,20 @@ func (s *Server) handleListTools(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	items := make([]map[string]any, 0, len(tools))
-	for _, t := range tools {
+	draftTools, err := s.engine.DraftOnlyTools()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	buildEntry := func(t core.ToolMeta, hasMeta bool) map[string]any {
 		flags := s.engine.ToolFileFlags(t.ID)
-		items = append(items, map[string]any{
+		return map[string]any{
 			"id":                  t.ID,
 			"function_name":       core.CustomToolFunctionName(t.ID),
 			"name":                t.Name,
 			"description":         t.Description,
 			"status":              t.Status,
+			"has_meta":            hasMeta,
 			"accepts_attachments": t.AcceptsAttachments,
 			"stores":              t.Stores,
 			"env_keys":            t.EnvKeys,
@@ -255,8 +277,18 @@ func (s *Server) handleListTools(w http.ResponseWriter, _ *http.Request) {
 			"has_draft_script":    flags.HasDraftScript,
 			"has_prev":            flags.HasPrev,
 			"has_last_run_log":    flags.HasLastRunLog,
-		})
+		}
 	}
+	items := make([]map[string]any, 0, len(tools)+len(draftTools))
+	for _, t := range tools {
+		items = append(items, buildEntry(t, true))
+	}
+	for _, t := range draftTools {
+		items = append(items, buildEntry(t, false))
+	}
+	sort.Slice(items, func(i, j int) bool {
+		return items[i]["id"].(string) < items[j]["id"].(string)
+	})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"tools": items,
 		"count": len(items),
@@ -387,12 +419,24 @@ func (s *Server) handleListApprovals(w http.ResponseWriter, r *http.Request) {
 		var payload any
 		if raw := strings.TrimSpace(a.PayloadJSON); raw != "" {
 			if err := json.Unmarshal([]byte(raw), &payload); err == nil {
+				if m, ok := payload.(map[string]any); ok {
+					delete(m, "file_diffs")
+				}
 				payload = s.engine.RedactAny(payload)
 			} else {
 				payload = s.engine.RedactString(raw)
 			}
 		}
-		items = append(items, map[string]any{
+		diffs := core.ExtractApprovalFileDiffs(a.PayloadJSON)
+		if len(diffs) > 0 {
+			for i := range diffs {
+				diffs[i].OldText = s.engine.RedactString(diffs[i].OldText)
+				diffs[i].NewText = s.engine.RedactString(diffs[i].NewText)
+			}
+		} else if a.Status == db.ApprovalStatusPending {
+			diffs = s.engine.BuildLiveApprovalFileDiffs(kind, targetID)
+		}
+		entry := map[string]any{
 			"request_id":  a.RequestID,
 			"kind":        kind,
 			"target_id":   targetID,
@@ -403,7 +447,11 @@ func (s *Server) handleListApprovals(w http.ResponseWriter, r *http.Request) {
 			"resolved_by": a.ResolvedBy,
 			"created_at":  s.formatTime(a.CreatedAt),
 			"resolved_at": s.formatTimePtr(a.ResolvedAt),
-		})
+		}
+		if len(diffs) > 0 {
+			entry["diffs"] = diffs
+		}
+		items = append(items, entry)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"approvals":     items,

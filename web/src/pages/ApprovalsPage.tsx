@@ -1,11 +1,47 @@
 import { For, Show, createEffect, createSignal, onSettled, useContext } from "solid-js";
 import { apiFetch } from "../api/client.ts";
-import type { ApprovalItem } from "../api/types.ts";
+import type { ApprovalFileDiff, ApprovalItem } from "../api/types.ts";
 import { StatusBadge } from "../components/Badges.tsx";
+import { CodeBlock } from "../components/CodeBlock.tsx";
+import { DiffFileList } from "../components/DiffView.tsx";
 import { AppContext } from "../lib/appState.tsx";
+import { computeUnifiedDiff } from "../lib/diff.ts";
 import { fmtJSON, fmtShortTime, fmtTime } from "../lib/format.ts";
 
 const STATUS_TABS = ["all", "pending", "approved", "rejected", "revised"] as const;
+
+interface ParsedChangeSummary {
+  action?: string;
+  changed_files?: string[];
+  changes?: string[];
+  script_preview?: string;
+  script_truncated?: boolean;
+}
+
+function getChangeSummary(payload: unknown): ParsedChangeSummary | null {
+  if (!payload || typeof payload !== "object") return null;
+  const obj = payload as Record<string, unknown>;
+  const cs = obj.change_summary;
+  if (!cs || typeof cs !== "object") return null;
+  return cs as ParsedChangeSummary;
+}
+
+function summarizeDiffs(diffs: ApprovalFileDiff[]): {
+  files: string[];
+  additions: number;
+  deletions: number;
+} {
+  let additions = 0;
+  let deletions = 0;
+  const files: string[] = [];
+  for (const d of diffs) {
+    files.push(d.path);
+    const res = computeUnifiedDiff(d.old_text ?? "", d.new_text ?? "", 0);
+    additions += res.additions;
+    deletions += res.deletions;
+  }
+  return { files, additions, deletions };
+}
 
 export function ApprovalsPage() {
   const app = useContext(AppContext);
@@ -113,6 +149,10 @@ export function ApprovalsPage() {
                   : a.status === "approved"
                     ? "var(--ok)"
                     : "var(--border-strong)";
+              const cs = getChangeSummary(a.payload);
+              const diffs = a.diffs && a.diffs.length > 0 ? a.diffs : null;
+              const diffStats = diffs ? summarizeDiffs(diffs) : null;
+
               return (
                 <div class="card" style={{ "border-left": `3px solid ${borderColor}` }}>
                   <div class="card-header">
@@ -126,6 +166,12 @@ export function ApprovalsPage() {
                     >
                       <StatusBadge value={a.status} />
                       <span class="badge badge-violet">{a.kind}</span>
+                      <Show when={cs?.action === "create"}>
+                        <span class="badge badge-ok">新規作成</span>
+                      </Show>
+                      <Show when={cs?.action === "update"}>
+                        <span class="badge badge-accent">更新</span>
+                      </Show>
                       <a
                         href={`#/${a.kind === "tool" ? "tools" : "jobs"}/${encodeURIComponent(a.target_id)}`}
                         class="mono"
@@ -164,12 +210,79 @@ export function ApprovalsPage() {
                       </Show>
                     </div>
                   </div>
+
                   <div style={{ "margin-bottom": "8px", "white-space": "pre-wrap" }}>
                     {a.summary}
                   </div>
-                  <div class="dim mono" style={{ "font-size": "11px", "margin-bottom": "8px" }}>
+
+                  <Show when={(cs?.changes?.length ?? 0) > 0}>
+                    <div class="approval-changes-list">
+                      <For each={cs!.changes!}>
+                        {(item) => <span class="badge">{item}</span>}
+                      </For>
+                    </div>
+                  </Show>
+
+                  <div class="dim mono" style={{ "font-size": "11px", "margin-bottom": "10px" }}>
                     作成: {fmtTime(a.created_at)}
                   </div>
+
+                  <Show when={diffs}>
+                    {(dList) => (
+                      <Show
+                        when={a.status === "pending"}
+                        fallback={
+                          <details style={{ "margin-bottom": "10px" }}>
+                            <summary
+                              style={{
+                                cursor: "pointer",
+                                "font-size": "12px",
+                                color: "var(--text-muted)",
+                                display: "flex",
+                                "align-items": "center",
+                                gap: "8px",
+                              }}
+                            >
+                              <span>差分を表示 ({diffStats!.files.join(", ")})</span>
+                              <span class="mono diff-stat">
+                                <Show when={diffStats!.additions > 0}>
+                                  <span class="diff-stat-add">+{diffStats!.additions}</span>
+                                </Show>
+                                <Show when={diffStats!.deletions > 0}>
+                                  <span class="diff-stat-del">-{diffStats!.deletions}</span>
+                                </Show>
+                              </span>
+                            </summary>
+                            <div style={{ "margin-top": "10px" }}>
+                              <DiffFileList diffs={dList()} />
+                            </div>
+                          </details>
+                        }
+                      >
+                        <div style={{ "margin-bottom": "10px" }}>
+                          <DiffFileList diffs={dList()} />
+                        </div>
+                      </Show>
+                    )}
+                  </Show>
+
+                  <Show when={!diffs && cs?.script_preview}>
+                    <details open={a.status === "pending"} style={{ "margin-bottom": "10px" }}>
+                      <summary
+                        style={{
+                          cursor: "pointer",
+                          "font-size": "12px",
+                          color: "var(--text-muted)",
+                        }}
+                      >
+                        script.py プレビュー{cs?.script_truncated ? " (一部省略)" : ""}
+                      </summary>
+                      <div style={{ "margin-top": "8px" }}>
+                        <CodeBlock code={cs!.script_preview!} language="python" />
+                      </div>
+                    </details>
+                  </Show>
+
                   <Show when={a.payload !== undefined && a.payload !== null}>
                     <details>
                       <summary
@@ -179,11 +292,11 @@ export function ApprovalsPage() {
                           color: "var(--text-muted)",
                         }}
                       >
-                        ペイロード / 変更詳細を表示
+                        ペイロード JSON を表示
                       </summary>
-                      <pre class="code-block" style={{ "margin-top": "8px" }}>
-                        {fmtJSON(a.payload)}
-                      </pre>
+                      <div style={{ "margin-top": "8px" }}>
+                        <CodeBlock code={fmtJSON(a.payload)} language="json" lineNumbers={false} />
+                      </div>
                     </details>
                   </Show>
                 </div>

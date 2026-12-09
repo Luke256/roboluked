@@ -19,6 +19,22 @@
   --danger-bg: rgba(251, 113, 133, 0.15);
   --violet: #a78bfa;
   --violet-bg: rgba(167, 139, 250, 0.14);
+  --syn-comment: #6e8199;
+  --syn-string: #86efac;
+  --syn-number: #fdba74;
+  --syn-keyword: #c084fc;
+  --syn-builtin: #38bdf8;
+  --syn-constant: #fb923c;
+  --syn-function: #60a5fa;
+  --syn-decorator: #f472b6;
+  --syn-property: #7dd3fc;
+  --syn-operator: #f472b6;
+  --syn-punctuation: #94a3b8;
+  --diff-add-bg: rgba(52, 211, 153, 0.13);
+  --diff-add-gutter: rgba(52, 211, 153, 0.22);
+  --diff-del-bg: rgba(251, 113, 133, 0.14);
+  --diff-del-gutter: rgba(251, 113, 133, 0.24);
+  --diff-hunk-bg: rgba(56, 189, 248, 0.09);
   --shadow: 0 8px 28px rgba(0, 0, 0, 0.35);
   --radius: 10px;
   --radius-sm: 6px;
@@ -49,6 +65,22 @@
   --danger-bg: rgba(225, 29, 72, 0.1);
   --violet: #7c3aed;
   --violet-bg: rgba(124, 58, 237, 0.1);
+  --syn-comment: #6b7d93;
+  --syn-string: #047857;
+  --syn-number: #c2410c;
+  --syn-keyword: #7c3aed;
+  --syn-builtin: #0284c7;
+  --syn-constant: #b45309;
+  --syn-function: #1d4ed8;
+  --syn-decorator: #be185d;
+  --syn-property: #0369a1;
+  --syn-operator: #be185d;
+  --syn-punctuation: #64748b;
+  --diff-add-bg: rgba(5, 150, 105, 0.11);
+  --diff-add-gutter: rgba(5, 150, 105, 0.2);
+  --diff-del-bg: rgba(225, 29, 72, 0.1);
+  --diff-del-gutter: rgba(225, 29, 72, 0.19);
+  --diff-hunk-bg: rgba(2, 132, 199, 0.09);
   --shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
 }
 
@@ -674,6 +706,271 @@ tr.clickable:hover td {
 
 .code-block.tall {
   max-height: 680px;
+}
+
+/* Syntax-highlighted Code Viewer */
+.code-viewer {
+  background: var(--bg-code);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  overflow: auto;
+  max-height: 520px;
+}
+
+.code-viewer.tall {
+  max-height: 680px;
+}
+
+.code-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.code-table td {
+  border-bottom: none;
+  padding: 0;
+  vertical-align: top;
+}
+
+.code-table tr:first-child td {
+  padding-top: 10px;
+}
+
+.code-table tr:last-child td {
+  padding-bottom: 10px;
+}
+
+.code-ln {
+  width: 1%;
+  min-width: 42px;
+  padding: 0 12px 0 10px !important;
+  text-align: right;
+  color: var(--text-dim);
+  user-select: none;
+  border-right: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.code-line {
+  padding: 0 14px !important;
+  white-space: pre;
+  color: var(--text);
+}
+
+.tok-comment {
+  color: var(--syn-comment);
+  font-style: italic;
+}
+.tok-string {
+  color: var(--syn-string);
+}
+.tok-number {
+  color: var(--syn-number);
+}
+.tok-keyword {
+  color: var(--syn-keyword);
+  font-weight: 600;
+}
+.tok-builtin {
+  color: var(--syn-builtin);
+}
+.tok-constant {
+  color: var(--syn-constant);
+  font-weight: 600;
+}
+.tok-function {
+  color: var(--syn-function);
+}
+.tok-decorator {
+  color: var(--syn-decorator);
+}
+.tok-property {
+  color: var(--syn-property);
+}
+.tok-operator {
+  color: var(--syn-operator);
+}
+.tok-punctuation {
+  color: var(--syn-punctuation);
+}
+
+/* Git Diff Viewer */
+.diff-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.diff-card {
+  background: var(--bg-code);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+}
+
+.diff-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--bg-elev);
+  border-bottom: 1px solid var(--border);
+}
+
+.diff-header-left,
+.diff-header-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.diff-filename {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.diff-stat {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 700;
+}
+
+.diff-stat-add {
+  color: var(--ok);
+}
+
+.diff-stat-del {
+  color: var(--danger);
+}
+
+.diff-body {
+  overflow: auto;
+  max-height: 540px;
+}
+
+.diff-empty {
+  padding: 14px 16px;
+  font-size: 12px;
+}
+
+.diff-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.diff-table td {
+  border-bottom: none;
+  padding: 0;
+  vertical-align: top;
+}
+
+.diff-ln {
+  width: 1%;
+  min-width: 40px;
+  padding: 0 8px !important;
+  text-align: right;
+  color: var(--text-dim);
+  user-select: none;
+  white-space: nowrap;
+}
+
+.diff-ln-new {
+  border-right: 1px solid var(--border);
+}
+
+.diff-sign {
+  width: 1%;
+  min-width: 22px;
+  padding: 0 4px 0 8px !important;
+  text-align: center;
+  user-select: none;
+  font-weight: 700;
+  color: var(--text-dim);
+}
+
+.diff-code {
+  padding: 0 14px 0 4px !important;
+  white-space: pre;
+  color: var(--text);
+}
+
+.diff-row-add .diff-ln {
+  background: var(--diff-add-gutter);
+  color: var(--ok);
+}
+
+.diff-row-add .diff-sign {
+  background: var(--diff-add-bg);
+  color: var(--ok);
+}
+
+.diff-row-add .diff-code {
+  background: var(--diff-add-bg);
+}
+
+.diff-row-del .diff-ln {
+  background: var(--diff-del-gutter);
+  color: var(--danger);
+}
+
+.diff-row-del .diff-sign {
+  background: var(--diff-del-bg);
+  color: var(--danger);
+}
+
+.diff-row-del .diff-code {
+  background: var(--diff-del-bg);
+}
+
+.diff-hunk-row td {
+  background: var(--diff-hunk-bg);
+  color: var(--text-muted);
+  padding-top: 3px !important;
+  padding-bottom: 3px !important;
+  font-size: 11.5px;
+}
+
+.diff-hunk-header {
+  padding: 3px 14px 3px 4px !important;
+  white-space: pre;
+  color: var(--accent);
+}
+
+.info-banner {
+  background: var(--warn-bg);
+  border: 1px solid rgba(251, 191, 36, 0.4);
+  color: var(--text);
+  border-radius: var(--radius-sm);
+  padding: 10px 14px;
+  margin-bottom: 14px;
+  font-size: 13px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.approval-changes-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0 0 10px;
 }
 
 /* Trace Inspector */

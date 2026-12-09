@@ -572,8 +572,11 @@ func (jm *JobManager) CreateApprovalRequest(ctx context.Context, jobID, summary,
 	if err != nil {
 		return db.Approval{}, err
 	}
-	changeSummary := jm.buildDraftChangeSummary(ctx, dir, hashes.MetaSHA256 != "", hashes.ScriptSHA256 != "")
-	return createDraftApproval(ctx, jm.db, jobID, summary, payloadJSON, hashes, changeSummary, jm.now().UTC())
+	hasMetaDraft := hashes.MetaSHA256 != ""
+	hasScriptDraft := hashes.ScriptSHA256 != ""
+	changeSummary := jm.buildDraftChangeSummary(ctx, dir, hasMetaDraft, hasScriptDraft)
+	fileDiffs := buildDraftFileDiffs(jm.cfg, jm.extraRedactionSecret, dir, hasMetaDraft, hasScriptDraft)
+	return createDraftApproval(ctx, jm.db, jobID, summary, payloadJSON, hashes, changeSummary, fileDiffs, jm.now().UTC())
 }
 
 // RejectApproval atomically marks a pending approval as rejected.

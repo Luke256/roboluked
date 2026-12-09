@@ -23,6 +23,19 @@ type draftHashes struct {
 	MetaSHA256   string `json:"meta_sha256"`
 }
 
+// ApprovalFileDiff captures redacted before/after content of a single file changed
+// by a draft approval request (for git-diff style review in the dashboard).
+type ApprovalFileDiff struct {
+	Path      string `json:"path"`               // e.g. "meta.json" or "script.py"
+	Language  string `json:"language"`           // "json" or "python"
+	Status    string `json:"status"`             // "added" or "modified"
+	OldText   string `json:"old_text,omitempty"` // empty when Status == "added"
+	NewText   string `json:"new_text,omitempty"`
+	Truncated bool   `json:"truncated,omitempty"`
+}
+
+const maxApprovalDiffFileBytes = 64 << 10 // 64 KiB cap per file side in approval payload
+
 // DraftChangeSummary captures non-sensitive metadata describing what a draft approval
 // will create or modify when promoted to production.
 type DraftChangeSummary struct {
@@ -58,17 +71,18 @@ func discardDraftFiles(ctx context.Context, coreDB *db.DB, dir, approvalTarget, 
 	return removed, nil
 }
 
-// createDraftApproval persists a new pending approval request with embedded draft hashes
-// and change summary, superseding any earlier pending requests for the same target.
+// createDraftApproval persists a new pending approval request with embedded draft hashes,
+// change summary, and redacted file diffs, superseding any earlier pending requests for the same target.
 func createDraftApproval(
 	ctx context.Context,
 	coreDB *db.DB,
 	approvalTarget, summary, payloadJSON string,
 	hashes draftHashes,
 	changeSummary DraftChangeSummary,
+	fileDiffs []ApprovalFileDiff,
 	createdAt time.Time,
 ) (db.Approval, error) {
-	enrichedPayload, err := embedApprovalMetadata(payloadJSON, hashes, changeSummary)
+	enrichedPayload, err := embedApprovalMetadata(payloadJSON, hashes, changeSummary, fileDiffs)
 	if err != nil {
 		return db.Approval{}, err
 	}
@@ -381,7 +395,7 @@ func sha256File(path string) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
-func embedApprovalMetadata(payloadJSON string, hashes draftHashes, changeSummary DraftChangeSummary) (string, error) {
+func embedApprovalMetadata(payloadJSON string, hashes draftHashes, changeSummary DraftChangeSummary, fileDiffs []ApprovalFileDiff) (string, error) {
 	obj := make(map[string]any)
 	trimmed := strings.TrimSpace(payloadJSON)
 	if trimmed != "" {
@@ -391,11 +405,95 @@ func embedApprovalMetadata(payloadJSON string, hashes draftHashes, changeSummary
 	}
 	obj["draft_hashes"] = hashes
 	obj["change_summary"] = changeSummary
+	if len(fileDiffs) > 0 {
+		obj["file_diffs"] = fileDiffs
+	}
 	encoded, err := json.Marshal(obj)
 	if err != nil {
 		return "", fmt.Errorf("marshal approval payload_json: %w", err)
 	}
 	return string(encoded), nil
+}
+
+// ExtractApprovalFileDiffs extracts the optional file_diffs snapshot stored in an approval payload.
+func ExtractApprovalFileDiffs(payloadJSON string) []ApprovalFileDiff {
+	if strings.TrimSpace(payloadJSON) == "" {
+		return nil
+	}
+	var wrapper struct {
+		FileDiffs []ApprovalFileDiff `json:"file_diffs"`
+	}
+	if err := json.Unmarshal([]byte(payloadJSON), &wrapper); err != nil {
+		return nil
+	}
+	if len(wrapper.FileDiffs) == 0 {
+		return nil
+	}
+	return wrapper.FileDiffs
+}
+
+func buildDraftFileDiffs(cfg *config.Config, extraSecrets []string, dir string, hasMetaDraft, hasScriptDraft bool) []ApprovalFileDiff {
+	var jobSecretsPath string
+	if cfg != nil {
+		jobSecretsPath = cfg.Paths.JobSecretsFile
+	}
+	secrets := collectSecretValuesForRedaction(jobSecretsPath, extraSecrets)
+
+	readCapped := func(path string) (string, bool, bool) {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return "", false, false
+		}
+		truncated := false
+		if len(raw) > maxApprovalDiffFileBytes {
+			raw = raw[:maxApprovalDiffFileBytes]
+			truncated = true
+		}
+		text := redactStringWithSecrets(string(raw), secrets)
+		if truncated {
+			text += "\n... (truncated)"
+		}
+		return text, true, truncated
+	}
+
+	var diffs []ApprovalFileDiff
+	if hasMetaDraft {
+		newText, okNew, truncNew := readCapped(filepath.Join(dir, "meta.draft.json"))
+		if okNew {
+			oldText, okOld, truncOld := readCapped(filepath.Join(dir, "meta.json"))
+			status := "added"
+			if okOld {
+				status = "modified"
+			}
+			diffs = append(diffs, ApprovalFileDiff{
+				Path:      "meta.json",
+				Language:  "json",
+				Status:    status,
+				OldText:   oldText,
+				NewText:   newText,
+				Truncated: truncOld || truncNew,
+			})
+		}
+	}
+	if hasScriptDraft {
+		newText, okNew, truncNew := readCapped(filepath.Join(dir, "script.draft.py"))
+		if okNew {
+			oldText, okOld, truncOld := readCapped(filepath.Join(dir, "script.py"))
+			status := "added"
+			if okOld {
+				status = "modified"
+			}
+			diffs = append(diffs, ApprovalFileDiff{
+				Path:      "script.py",
+				Language:  "python",
+				Status:    status,
+				OldText:   oldText,
+				NewText:   newText,
+				Truncated: truncOld || truncNew,
+			})
+		}
+	}
+	return diffs
 }
 
 // ExtractDraftChangeSummary extracts the optional change_summary stored in an approval payload.

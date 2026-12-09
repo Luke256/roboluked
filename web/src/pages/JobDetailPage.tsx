@@ -1,7 +1,9 @@
 import { For, Match, Show, Switch, createEffect, createSignal, useContext } from "solid-js";
 import { apiFetch } from "../api/client.ts";
-import type { JobDetailResponse } from "../api/types.ts";
+import type { ApprovalFileDiff, JobDetailResponse } from "../api/types.ts";
 import { StatusBadge } from "../components/Badges.tsx";
+import { CodeBlock } from "../components/CodeBlock.tsx";
+import { DiffFileList } from "../components/DiffView.tsx";
 import { AppContext } from "../lib/appState.tsx";
 import { fmtDuration, fmtJSON, fmtNum, fmtShortTime, fmtTime } from "../lib/format.ts";
 import { navigate } from "../lib/router.ts";
@@ -12,6 +14,8 @@ export function JobDetailPage(props: { jobID: string }) {
   const app = useContext(AppContext);
   const [data, setData] = createSignal<JobDetailResponse | null>(null);
   const [activeTab, setActiveTab] = createSignal<JobTab>("runs");
+  const [draftMode, setDraftMode] = createSignal<"diff" | "full">("diff");
+  const [initializedForID, setInitializedForID] = createSignal<string>("");
   const [busy, setBusy] = createSignal(false);
   const [loading, setLoading] = createSignal(true);
   const [error, setError] = createSignal<string | null>(null);
@@ -25,7 +29,13 @@ export function JobDetailPage(props: { jobID: string }) {
       setError(null);
       apiFetch<JobDetailResponse>(`/api/jobs/${encodeURIComponent(id)}`)
         .then((res) => {
-          if (!cancelled) setData(res);
+          if (cancelled) return;
+          setData(res);
+          if (initializedForID() !== id) {
+            setInitializedForID(id);
+            setActiveTab(res.snapshot.has_meta ? "runs" : "draft");
+            setDraftMode(res.snapshot.has_meta ? "diff" : "full");
+          }
         })
         .catch((err: unknown) => {
           if (!cancelled) setError(err instanceof Error ? err.message : String(err));
@@ -41,6 +51,7 @@ export function JobDetailPage(props: { jobID: string }) {
 
   const postAction = async (act: string, label: string, needConfirm = false, danger = false) => {
     const id = props.jobID;
+    const isDraftOnly = data()?.snapshot.has_meta === false;
     if (needConfirm) {
       const ok = await app.confirm(
         `${label}の確認`,
@@ -60,7 +71,11 @@ export function JobDetailPage(props: { jobID: string }) {
         `${label} 完了${res.duration_ms !== undefined ? ` (${fmtDuration(res.duration_ms)})` : ""}`,
         "ok",
       );
-      app.triggerRefresh();
+      if (act === "discard-draft" && isDraftOnly) {
+        navigate("/jobs");
+      } else {
+        app.triggerRefresh();
+      }
     } catch (err) {
       app.toast(`${label} 失敗: ${err instanceof Error ? err.message : String(err)}`, "danger");
     } finally {
@@ -101,7 +116,32 @@ export function JobDetailPage(props: { jobID: string }) {
           {(d) => {
             const snap = () => d().snapshot;
             const meta = () => snap().meta;
+            const hasMeta = () => snap().has_meta;
             const hasDraft = () => snap().has_draft_meta || snap().has_draft_script;
+
+            const draftDiffs = (): ApprovalFileDiff[] => {
+              const s = snap();
+              const out: ApprovalFileDiff[] = [];
+              if (s.has_draft_meta && s.draft_meta) {
+                out.push({
+                  path: "meta.json",
+                  language: "json",
+                  status: s.has_meta ? "modified" : "added",
+                  old_text: s.has_meta ? fmtJSON(s.meta) : "",
+                  new_text: fmtJSON(s.draft_meta),
+                });
+              }
+              if (s.has_draft_script) {
+                out.push({
+                  path: "script.py",
+                  language: "python",
+                  status: s.has_script ? "modified" : "added",
+                  old_text: s.has_script ? (s.script ?? "") : "",
+                  new_text: s.draft_script ?? "",
+                });
+              }
+              return out;
+            };
 
             return (
               <>
@@ -110,43 +150,45 @@ export function JobDetailPage(props: { jobID: string }) {
                     ← ジョブ一覧
                   </a>
                   <div class="actions-row" style={{ "margin-left": "auto" }}>
-                    <button
-                      type="button"
-                      class="btn btn-primary btn-sm"
-                      disabled={snap().is_running || busy()}
-                      onClick={() => void postAction("run", "手動実行")}
-                    >
-                      ▶ 今すぐ実行
-                    </button>
-                    <Show when={meta().status === "active"}>
+                    <Show when={hasMeta()}>
                       <button
                         type="button"
-                        class="btn btn-warn btn-sm"
-                        disabled={busy()}
-                        onClick={() => void postAction("pause", "一時停止")}
+                        class="btn btn-primary btn-sm"
+                        disabled={snap().is_running || busy()}
+                        onClick={() => void postAction("run", "手動実行")}
                       >
-                        一時停止
+                        ▶ 今すぐ実行
                       </button>
-                    </Show>
-                    <Show when={meta().status === "paused" || meta().status === "broken"}>
-                      <button
-                        type="button"
-                        class="btn btn-ok btn-sm"
-                        disabled={busy()}
-                        onClick={() => void postAction("resume", "再開")}
-                      >
-                        再開
-                      </button>
-                    </Show>
-                    <Show when={snap().has_prev}>
-                      <button
-                        type="button"
-                        class="btn btn-secondary btn-sm"
-                        disabled={busy()}
-                        onClick={() => void postAction("rollback", "ロールバック", true)}
-                      >
-                        ロールバック
-                      </button>
+                      <Show when={meta().status === "active"}>
+                        <button
+                          type="button"
+                          class="btn btn-warn btn-sm"
+                          disabled={busy()}
+                          onClick={() => void postAction("pause", "一時停止")}
+                        >
+                          一時停止
+                        </button>
+                      </Show>
+                      <Show when={meta().status === "paused" || meta().status === "broken"}>
+                        <button
+                          type="button"
+                          class="btn btn-ok btn-sm"
+                          disabled={busy()}
+                          onClick={() => void postAction("resume", "再開")}
+                        >
+                          再開
+                        </button>
+                      </Show>
+                      <Show when={snap().has_prev}>
+                        <button
+                          type="button"
+                          class="btn btn-secondary btn-sm"
+                          disabled={busy()}
+                          onClick={() => void postAction("rollback", "ロールバック", true)}
+                        >
+                          ロールバック
+                        </button>
+                      </Show>
                     </Show>
                     <Show when={hasDraft()}>
                       <button
@@ -158,7 +200,7 @@ export function JobDetailPage(props: { jobID: string }) {
                         下書き破棄
                       </button>
                     </Show>
-                    <Show when={meta().status !== "archived"}>
+                    <Show when={hasMeta() && meta().status !== "archived"}>
                       <button
                         type="button"
                         class="btn btn-secondary btn-sm"
@@ -179,6 +221,19 @@ export function JobDetailPage(props: { jobID: string }) {
                   </div>
                 </div>
 
+                <Show when={!hasMeta()}>
+                  <div class="info-banner">
+                    <span>
+                      このジョブは<strong>新規作成の下書き（未承認）</strong>です。本番ファイル (
+                      <code>meta.json</code> / <code>script.py</code>)
+                      はまだ作成されていません。
+                    </span>
+                    <a href="#/approvals" class="btn btn-secondary btn-sm">
+                      承認リクエストを確認 →
+                    </a>
+                  </div>
+                </Show>
+
                 <div class="card" style={{ "margin-bottom": "16px" }}>
                   <div class="kv-grid">
                     <div>
@@ -192,8 +247,13 @@ export function JobDetailPage(props: { jobID: string }) {
                         <Show when={snap().is_running}>
                           <span class="badge badge-accent">実行中</span>{" "}
                         </Show>
-                        <Show when={hasDraft()}>
-                          <span class="badge badge-warn">Draft有</span>
+                        <Show
+                          when={hasMeta()}
+                          fallback={<span class="badge badge-warn">新規Draft</span>}
+                        >
+                          <Show when={hasDraft()}>
+                            <span class="badge badge-warn">Draft有</span>
+                          </Show>
                         </Show>
                       </div>
                     </div>
@@ -268,6 +328,15 @@ export function JobDetailPage(props: { jobID: string }) {
                 </div>
 
                 <div class="tabs">
+                  <Show when={hasDraft()}>
+                    <button
+                      type="button"
+                      class={["tab", { active: activeTab() === "draft" }]}
+                      onClick={() => setActiveTab("draft")}
+                    >
+                      下書き (Draft)
+                    </button>
+                  </Show>
                   <button
                     type="button"
                     class={["tab", { active: activeTab() === "runs" }]}
@@ -282,28 +351,19 @@ export function JobDetailPage(props: { jobID: string }) {
                   >
                     script.py
                   </button>
-                  <Show when={hasDraft()}>
-                    <button
-                      type="button"
-                      class={["tab", { active: activeTab() === "draft" }]}
-                      onClick={() => setActiveTab("draft")}
-                    >
-                      下書き (Draft)
-                    </button>
-                  </Show>
-                  <button
-                    type="button"
-                    class={["tab", { active: activeTab() === "log" }]}
-                    onClick={() => setActiveTab("log")}
-                  >
-                    last_run.log
-                  </button>
                   <button
                     type="button"
                     class={["tab", { active: activeTab() === "meta" }]}
                     onClick={() => setActiveTab("meta")}
                   >
                     meta.json
+                  </button>
+                  <button
+                    type="button"
+                    class={["tab", { active: activeTab() === "log" }]}
+                    onClick={() => setActiveTab("log")}
+                  >
+                    last_run.log
                   </button>
                   <button
                     type="button"
@@ -383,52 +443,111 @@ export function JobDetailPage(props: { jobID: string }) {
                     <div class="card">
                       <div class="card-header">
                         <h3 class="card-title">script.py</h3>
-                        <button
-                          type="button"
-                          class="btn btn-secondary btn-sm"
-                          onClick={() => void app.copyText(snap().script || "")}
-                        >
-                          Copy
-                        </button>
+                        <Show when={snap().has_script}>
+                          <button
+                            type="button"
+                            class="btn btn-secondary btn-sm"
+                            onClick={() => void app.copyText(snap().script || "")}
+                          >
+                            Copy
+                          </button>
+                        </Show>
                       </div>
-                      <pre class="code-block tall">
-                        {snap().has_script ? snap().script : "(script.py は存在しません)"}
-                      </pre>
+                      <CodeBlock
+                        code={snap().has_script ? snap().script : ""}
+                        language="python"
+                        tall
+                        emptyText={
+                          hasMeta()
+                            ? "(script.py は存在しません)"
+                            : "(本番の script.py はまだ作成されていません — 下書きタブで script.draft.py を確認できます)"
+                        }
+                      />
                     </div>
                   </Match>
 
                   <Match when={activeTab() === "draft"}>
-                    <div class="grid grid-2">
-                      <div class="card">
-                        <div class="card-header">
-                          <h3 class="card-title">script.draft.py</h3>
-                        </div>
-                        <pre class="code-block tall">
-                          {snap().has_draft_script ? snap().draft_script : "(変更なし)"}
-                        </pre>
-                      </div>
-                      <div class="card">
-                        <div class="card-header">
-                          <h3 class="card-title">meta.draft.json</h3>
-                        </div>
-                        <pre class="code-block tall">
-                          {snap().has_draft_meta ? fmtJSON(snap().draft_meta) : "(変更なし)"}
-                        </pre>
+                    <div class="toolbar">
+                      <div class="segmented">
+                        <button
+                          type="button"
+                          class={{ active: draftMode() === "diff" }}
+                          onClick={() => setDraftMode("diff")}
+                        >
+                          差分 (git diff)
+                        </button>
+                        <button
+                          type="button"
+                          class={{ active: draftMode() === "full" }}
+                          onClick={() => setDraftMode("full")}
+                        >
+                          下書きファイル全文
+                        </button>
                       </div>
                     </div>
+
+                    <Show
+                      when={draftMode() === "full"}
+                      fallback={<DiffFileList diffs={draftDiffs()} />}
+                    >
+                      <div class="grid grid-2">
+                        <div class="card">
+                          <div class="card-header">
+                            <h3 class="card-title">script.draft.py</h3>
+                            <Show when={snap().has_draft_script}>
+                              <button
+                                type="button"
+                                class="btn btn-secondary btn-sm"
+                                onClick={() => void app.copyText(snap().draft_script || "")}
+                              >
+                                Copy
+                              </button>
+                            </Show>
+                          </div>
+                          <CodeBlock
+                            code={snap().has_draft_script ? snap().draft_script : ""}
+                            language="python"
+                            tall
+                            emptyText="(変更なし)"
+                          />
+                        </div>
+                        <div class="card">
+                          <div class="card-header">
+                            <h3 class="card-title">meta.draft.json</h3>
+                            <Show when={snap().has_draft_meta}>
+                              <button
+                                type="button"
+                                class="btn btn-secondary btn-sm"
+                                onClick={() => void app.copyText(fmtJSON(snap().draft_meta))}
+                              >
+                                Copy
+                              </button>
+                            </Show>
+                          </div>
+                          <CodeBlock
+                            code={snap().has_draft_meta ? fmtJSON(snap().draft_meta) : ""}
+                            language="json"
+                            tall
+                            emptyText="(変更なし)"
+                          />
+                        </div>
+                      </div>
+                    </Show>
                   </Match>
 
                   <Match when={activeTab() === "log"}>
                     <div class="card">
                       <div class="card-header">
                         <h3 class="card-title">last_run.log</h3>
-                        <button
-                          type="button"
-                          class="btn btn-secondary btn-sm"
-                          onClick={() => void app.copyText(snap().last_run_log || "")}
-                        >
-                          Copy
-                        </button>
+                        <Show when={snap().has_last_run_log}>
+                          <button
+                            type="button"
+                            class="btn btn-secondary btn-sm"
+                            onClick={() => void app.copyText(snap().last_run_log || "")}
+                          >
+                            Copy
+                          </button>
+                        </Show>
                       </div>
                       <pre class="code-block tall">
                         {snap().has_last_run_log
@@ -440,7 +559,24 @@ export function JobDetailPage(props: { jobID: string }) {
 
                   <Match when={activeTab() === "meta"}>
                     <div class="card">
-                      <pre class="code-block tall">{fmtJSON(meta())}</pre>
+                      <div class="card-header">
+                        <h3 class="card-title">meta.json</h3>
+                        <Show when={hasMeta()}>
+                          <button
+                            type="button"
+                            class="btn btn-secondary btn-sm"
+                            onClick={() => void app.copyText(fmtJSON(meta()))}
+                          >
+                            Copy
+                          </button>
+                        </Show>
+                      </div>
+                      <CodeBlock
+                        code={hasMeta() ? fmtJSON(meta()) : ""}
+                        language="json"
+                        tall
+                        emptyText="(本番の meta.json はまだ作成されていません — 下書きタブで meta.draft.json を確認できます)"
+                      />
                     </div>
                   </Match>
 

@@ -636,3 +636,223 @@ func TestDashboardStoresEndpoints(t *testing.T) {
 		t.Fatalf("DELETE force store status = %d, want 200: %s", rr.Code, rr.Body.String())
 	}
 }
+
+func TestDashboardDraftOnlyJobsToolsAndApprovalDiffs(t *testing.T) {
+	srv, eng, coreDB, _ := setupTestDashboard(t)
+	ctx := context.Background()
+	h := srv.Handler()
+
+	// Non-existent job returns 404 (not 500).
+	if rr := doJSONReq(t, h, http.MethodGet, "/api/jobs/does_not_exist", nil); rr.Code != http.StatusNotFound {
+		t.Fatalf("missing job status = %d, want 404: %s", rr.Code, rr.Body.String())
+	}
+
+	// 1. Newly created draft-only job (no production meta.json yet).
+	jobScript := "import json\n# secret=super_secret_token_999\nprint(json.dumps({'notify': False}))\n"
+	if _, _, err := eng.Jobs().SaveDraftPatch("new_draft_job", map[string]any{
+		"name":        "新規ジョブ",
+		"description": "未承認の下書きジョブ",
+		"triggers":    []map[string]any{{"type": "schedule", "expr": "0 9 * * *"}},
+	}, &jobScript, false); err != nil {
+		t.Fatalf("SaveDraftPatch job: %v", err)
+	}
+
+	// Appears in GET /api/jobs with has_meta=false.
+	rr := doJSONReq(t, h, http.MethodGet, "/api/jobs", nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /api/jobs status = %d: %s", rr.Code, rr.Body.String())
+	}
+	var jobsResp struct {
+		Jobs []struct {
+			ID       string `json:"id"`
+			Status   string `json:"status"`
+			HasMeta  bool   `json:"has_meta"`
+			HasDraft bool   `json:"has_draft"`
+		} `json:"jobs"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &jobsResp); err != nil {
+		t.Fatalf("decode jobs: %v", err)
+	}
+	if len(jobsResp.Jobs) != 1 || jobsResp.Jobs[0].ID != "new_draft_job" || jobsResp.Jobs[0].HasMeta || !jobsResp.Jobs[0].HasDraft || jobsResp.Jobs[0].Status != "draft" {
+		t.Fatalf("unexpected draft-only job list entry: %+v", jobsResp.Jobs)
+	}
+
+	// Viewable via GET /api/jobs/{id} with secrets redacted.
+	rr = doJSONReq(t, h, http.MethodGet, "/api/jobs/new_draft_job", nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /api/jobs/new_draft_job status = %d: %s", rr.Code, rr.Body.String())
+	}
+	if strings.Contains(rr.Body.String(), "super_secret_token_999") {
+		t.Fatalf("draft job detail leaked secret")
+	}
+	var jobDetail struct {
+		Snapshot struct {
+			HasMeta        bool   `json:"has_meta"`
+			HasDraftMeta   bool   `json:"has_draft_meta"`
+			HasDraftScript bool   `json:"has_draft_script"`
+			DraftScript    string `json:"draft_script"`
+			Meta           struct {
+				ID   string `json:"id"`
+				Name string `json:"name"`
+			} `json:"meta"`
+		} `json:"snapshot"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &jobDetail); err != nil {
+		t.Fatalf("decode draft job detail: %v", err)
+	}
+	if jobDetail.Snapshot.HasMeta || !jobDetail.Snapshot.HasDraftMeta || !jobDetail.Snapshot.HasDraftScript || jobDetail.Snapshot.Meta.Name != "新規ジョブ" {
+		t.Fatalf("unexpected draft job snapshot: %+v", jobDetail.Snapshot)
+	}
+
+	// 2. Newly created draft-only custom tool (no production meta.json yet).
+	toolScript := "import json\n# secret=super_secret_token_999\nprint(json.dumps({'ok': True}))\n"
+	if _, _, err := eng.CustomTools().SaveDraftPatch("new_draft_tool", map[string]any{
+		"name":        "新規ツール",
+		"description": "未承認の下書きツール",
+	}, &toolScript, false); err != nil {
+		t.Fatalf("SaveDraftPatch tool: %v", err)
+	}
+
+	rr = doJSONReq(t, h, http.MethodGet, "/api/tools", nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /api/tools status = %d: %s", rr.Code, rr.Body.String())
+	}
+	var toolsResp struct {
+		Tools []struct {
+			ID       string `json:"id"`
+			Status   string `json:"status"`
+			HasMeta  bool   `json:"has_meta"`
+			HasDraft bool   `json:"has_draft"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &toolsResp); err != nil {
+		t.Fatalf("decode tools: %v", err)
+	}
+	if len(toolsResp.Tools) != 1 || toolsResp.Tools[0].ID != "new_draft_tool" || toolsResp.Tools[0].HasMeta || !toolsResp.Tools[0].HasDraft {
+		t.Fatalf("unexpected draft-only tool list entry: %+v", toolsResp.Tools)
+	}
+
+	rr = doJSONReq(t, h, http.MethodGet, "/api/tools/new_draft_tool", nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /api/tools/new_draft_tool status = %d: %s", rr.Code, rr.Body.String())
+	}
+	if strings.Contains(rr.Body.String(), "super_secret_token_999") {
+		t.Fatalf("draft tool detail leaked secret")
+	}
+
+	// 3. Overview counts include draft-only jobs and tools.
+	rr = doJSONReq(t, h, http.MethodGet, "/api/overview?window=24h", nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /api/overview status = %d: %s", rr.Code, rr.Body.String())
+	}
+	var ov struct {
+		Counts struct {
+			Jobs  map[string]int `json:"jobs"`
+			Tools map[string]int `json:"tools"`
+		} `json:"counts"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &ov); err != nil {
+		t.Fatalf("decode overview: %v", err)
+	}
+	if ov.Counts.Jobs["draft"] != 1 || ov.Counts.Tools["draft"] != 1 {
+		t.Fatalf("overview draft counts mismatch: jobs=%+v tools=%+v", ov.Counts.Jobs, ov.Counts.Tools)
+	}
+
+	// 4. Create approval for new_draft_job -> diffs show status="added", redacted, and survive approval!
+	reqCreate, err := eng.Jobs().CreateApprovalRequest(ctx, "new_draft_job", "新規作成リクエスト", "{}")
+	if err != nil {
+		t.Fatalf("CreateApprovalRequest create: %v", err)
+	}
+	rr = doJSONReq(t, h, http.MethodGet, "/api/approvals?status=pending", nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /api/approvals status = %d: %s", rr.Code, rr.Body.String())
+	}
+	if strings.Contains(rr.Body.String(), "super_secret_token_999") {
+		t.Fatalf("approvals endpoint leaked secret in diffs!")
+	}
+	var apResp struct {
+		Approvals []struct {
+			RequestID string                  `json:"request_id"`
+			Status    string                  `json:"status"`
+			Diffs     []core.ApprovalFileDiff `json:"diffs"`
+		} `json:"approvals"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &apResp); err != nil {
+		t.Fatalf("decode approvals: %v", err)
+	}
+	if len(apResp.Approvals) != 1 || len(apResp.Approvals[0].Diffs) != 2 {
+		t.Fatalf("expected 2 file diffs for create approval, got: %+v", apResp.Approvals)
+	}
+	if apResp.Approvals[0].Diffs[0].Path != "meta.json" || apResp.Approvals[0].Diffs[0].Status != "added" {
+		t.Fatalf("unexpected meta diff: %+v", apResp.Approvals[0].Diffs[0])
+	}
+	if apResp.Approvals[0].Diffs[1].Path != "script.py" || apResp.Approvals[0].Diffs[1].Status != "added" || !strings.Contains(apResp.Approvals[0].Diffs[1].NewText, "[REDACTED]") {
+		t.Fatalf("unexpected script diff: %+v", apResp.Approvals[0].Diffs[1])
+	}
+
+	// Approve it, then create an update draft and verify modified diff has both old_text and new_text.
+	if rr := doJSONReq(t, h, http.MethodPost, "/api/approvals/"+reqCreate.RequestID+"/approve", nil); rr.Code != http.StatusOK {
+		t.Fatalf("approve create request status = %d: %s", rr.Code, rr.Body.String())
+	}
+
+	updatedScript := "import json\nprint(json.dumps({'notify': True, 'message': 'v2'}))\n"
+	if _, _, err := eng.Jobs().SaveDraftPatch("new_draft_job", nil, &updatedScript, false); err != nil {
+		t.Fatalf("SaveDraftPatch update: %v", err)
+	}
+	reqUpdate, err := eng.Jobs().CreateApprovalRequest(ctx, "new_draft_job", "v2更新", "{}")
+	if err != nil {
+		t.Fatalf("CreateApprovalRequest update: %v", err)
+	}
+
+	// Also insert a legacy pending approval (without embedded file_diffs) for new_draft_tool to verify live fallback.
+	if err := coreDB.CreateApproval(ctx, db.Approval{
+		RequestID:   "apr_legacy_tool",
+		JobID:       core.ToolApprovalTarget("new_draft_tool"),
+		Status:      db.ApprovalStatusPending,
+		Summary:     "legacy tool approval",
+		PayloadJSON: `{"legacy":true}`,
+	}); err != nil {
+		t.Fatalf("CreateApproval legacy: %v", err)
+	}
+
+	rr = doJSONReq(t, h, http.MethodGet, "/api/approvals?status=all", nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /api/approvals all status = %d: %s", rr.Code, rr.Body.String())
+	}
+	if strings.Contains(rr.Body.String(), "super_secret_token_999") {
+		t.Fatalf("approvals all leaked secret")
+	}
+	var allAp struct {
+		Approvals []struct {
+			RequestID string                  `json:"request_id"`
+			Status    string                  `json:"status"`
+			Diffs     []core.ApprovalFileDiff `json:"diffs"`
+		} `json:"approvals"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &allAp); err != nil {
+		t.Fatalf("decode all approvals: %v", err)
+	}
+	foundCreate, foundUpdate, foundLegacy := false, false, false
+	for _, ap := range allAp.Approvals {
+		switch ap.RequestID {
+		case reqCreate.RequestID:
+			foundCreate = true
+			if ap.Status != "approved" || len(ap.Diffs) != 2 {
+				t.Fatalf("approved create request lost diffs: %+v", ap)
+			}
+		case reqUpdate.RequestID:
+			foundUpdate = true
+			if len(ap.Diffs) != 1 || ap.Diffs[0].Path != "script.py" || ap.Diffs[0].Status != "modified" || ap.Diffs[0].OldText == "" || !strings.Contains(ap.Diffs[0].NewText, "v2") {
+				t.Fatalf("unexpected update diff: %+v", ap.Diffs)
+			}
+		case "apr_legacy_tool":
+			foundLegacy = true
+			if len(ap.Diffs) != 2 || ap.Diffs[1].Path != "script.py" || !strings.Contains(ap.Diffs[1].NewText, "[REDACTED]") {
+				t.Fatalf("unexpected legacy live fallback diff: %+v", ap.Diffs)
+			}
+		}
+	}
+	if !foundCreate || !foundUpdate || !foundLegacy {
+		t.Fatalf("missing expected approvals: create=%t update=%t legacy=%t", foundCreate, foundUpdate, foundLegacy)
+	}
+}

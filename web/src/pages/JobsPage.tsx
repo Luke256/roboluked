@@ -135,8 +135,13 @@ export function JobsPage() {
                         <Show when={j.is_running}>
                           <span class="badge badge-accent">実行中</span>{" "}
                         </Show>
-                        <Show when={j.has_draft}>
-                          <span class="badge badge-warn">draft有</span>
+                        <Show
+                          when={j.has_meta}
+                          fallback={<span class="badge badge-warn">新規Draft</span>}
+                        >
+                          <Show when={j.has_draft}>
+                            <span class="badge badge-warn">draft有</span>
+                          </Show>
                         </Show>
                         <div class="muted" style={{ "font-size": "12px" }}>
                           {j.name || ""}
@@ -184,33 +189,35 @@ export function JobsPage() {
                       </td>
                       <td>
                         <div class="actions-row">
-                          <button
-                            type="button"
-                            class="btn btn-primary btn-sm"
-                            disabled={j.is_running || busyID() === j.id}
-                            onClick={() => void runAction(j.id, "run")}
-                          >
-                            ▶ 実行
-                          </button>
-                          <Show when={j.status === "active"}>
+                          <Show when={j.has_meta}>
                             <button
                               type="button"
-                              class="btn btn-secondary btn-sm"
-                              disabled={busyID() === j.id}
-                              onClick={() => void runAction(j.id, "pause")}
+                              class="btn btn-primary btn-sm"
+                              disabled={j.is_running || busyID() === j.id}
+                              onClick={() => void runAction(j.id, "run")}
                             >
-                              一時停止
+                              ▶ 実行
                             </button>
-                          </Show>
-                          <Show when={j.status === "paused" || j.status === "broken"}>
-                            <button
-                              type="button"
-                              class="btn btn-ok btn-sm"
-                              disabled={busyID() === j.id}
-                              onClick={() => void runAction(j.id, "resume")}
-                            >
-                              再開
-                            </button>
+                            <Show when={j.status === "active"}>
+                              <button
+                                type="button"
+                                class="btn btn-secondary btn-sm"
+                                disabled={busyID() === j.id}
+                                onClick={() => void runAction(j.id, "pause")}
+                              >
+                                一時停止
+                              </button>
+                            </Show>
+                            <Show when={j.status === "paused" || j.status === "broken"}>
+                              <button
+                                type="button"
+                                class="btn btn-ok btn-sm"
+                                disabled={busyID() === j.id}
+                                onClick={() => void runAction(j.id, "resume")}
+                              >
+                                再開
+                              </button>
+                            </Show>
                           </Show>
                           <a
                             href={`#/jobs/${encodeURIComponent(j.id)}`}

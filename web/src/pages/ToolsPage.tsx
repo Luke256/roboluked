@@ -1,12 +1,15 @@
-import { For, Show, createEffect, createSignal, onSettled, useContext } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, onSettled, useContext } from "solid-js";
 import { apiFetch } from "../api/client.ts";
 import type { ToolListItem } from "../api/types.ts";
 import { StatusBadge } from "../components/Badges.tsx";
 import { AppContext } from "../lib/appState.tsx";
 
+const TOOL_STATUS_TABS = ["all", "active", "disabled", "draft"] as const;
+
 export function ToolsPage() {
   const app = useContext(AppContext);
   const [tools, setTools] = createSignal<ToolListItem[]>([]);
+  const [statusFilter, setStatusFilter] = createSignal<string>("all");
   const [busyID, setBusyID] = createSignal<string | null>(null);
   const [loading, setLoading] = createSignal(true);
   const [error, setError] = createSignal<string | null>(null);
@@ -37,6 +40,19 @@ export function ToolsPage() {
     },
   );
 
+  const counts = createMemo(() => {
+    const map: Record<string, number> = { all: tools().length };
+    for (const t of tools()) {
+      map[t.status] = (map[t.status] || 0) + 1;
+    }
+    return map;
+  });
+
+  const filtered = createMemo(() => {
+    const f = statusFilter();
+    return f === "all" ? tools() : tools().filter((t) => t.status === f);
+  });
+
   const toggle = async (id: string, act: "enable" | "disable") => {
     setBusyID(id);
     try {
@@ -52,6 +68,20 @@ export function ToolsPage() {
 
   return (
     <>
+      <div class="tabs">
+        <For each={TOOL_STATUS_TABS}>
+          {(st) => (
+            <button
+              type="button"
+              class={["tab", { active: statusFilter() === st }]}
+              onClick={() => setStatusFilter(st)}
+            >
+              {st === "all" ? "すべて" : st} ({counts()[st] || 0})
+            </button>
+          )}
+        </For>
+      </div>
+
       <Show when={error()}>{(msg) => <div class="error-banner">{msg()}</div>}</Show>
 
       <div class="card">
@@ -78,11 +108,11 @@ export function ToolsPage() {
                 }
               >
                 <For
-                  each={tools()}
+                  each={filtered()}
                   fallback={
                     <tr>
                       <td colspan={5} class="empty-box">
-                        カスタムツールは登録されていません
+                        該当するカスタムツールはありません
                       </td>
                     </tr>
                   }
@@ -93,8 +123,13 @@ export function ToolsPage() {
                         <a href={`#/tools/${encodeURIComponent(t.id)}`} class="mono">
                           <strong>{t.id}</strong>
                         </a>{" "}
-                        <Show when={t.has_draft}>
-                          <span class="badge badge-warn">draft有</span>
+                        <Show
+                          when={t.has_meta}
+                          fallback={<span class="badge badge-warn">新規Draft</span>}
+                        >
+                          <Show when={t.has_draft}>
+                            <span class="badge badge-warn">draft有</span>
+                          </Show>
                         </Show>
                         <div class="mono dim" style={{ "font-size": "11px" }}>
                           {t.function_name}
@@ -133,25 +168,27 @@ export function ToolsPage() {
                       </td>
                       <td>
                         <div class="actions-row">
-                          <Show when={t.status === "active"}>
-                            <button
-                              type="button"
-                              class="btn btn-warn btn-sm"
-                              disabled={busyID() === t.id}
-                              onClick={() => void toggle(t.id, "disable")}
-                            >
-                              無効化
-                            </button>
-                          </Show>
-                          <Show when={t.status === "disabled"}>
-                            <button
-                              type="button"
-                              class="btn btn-ok btn-sm"
-                              disabled={busyID() === t.id}
-                              onClick={() => void toggle(t.id, "enable")}
-                            >
-                              有効化
-                            </button>
+                          <Show when={t.has_meta}>
+                            <Show when={t.status === "active"}>
+                              <button
+                                type="button"
+                                class="btn btn-warn btn-sm"
+                                disabled={busyID() === t.id}
+                                onClick={() => void toggle(t.id, "disable")}
+                              >
+                                無効化
+                              </button>
+                            </Show>
+                            <Show when={t.status === "disabled"}>
+                              <button
+                                type="button"
+                                class="btn btn-ok btn-sm"
+                                disabled={busyID() === t.id}
+                                onClick={() => void toggle(t.id, "enable")}
+                              >
+                                有効化
+                              </button>
+                            </Show>
                           </Show>
                           <a
                             href={`#/tools/${encodeURIComponent(t.id)}`}

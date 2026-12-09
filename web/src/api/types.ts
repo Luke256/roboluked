@@ -329,6 +329,7 @@ export interface JobListItem {
   name: string;
   description: string;
   status: string;
+  has_meta: boolean;
   triggers: JobTrigger[];
   triggers_summary: string;
   stores?: StoreAccess[];
@@ -353,6 +354,7 @@ export interface JobListItem {
 
 export interface JobDetailResponse {
   snapshot: {
+    has_meta: boolean;
     meta: JobMeta;
     has_draft_meta: boolean;
     draft_meta?: JobMeta;
@@ -390,6 +392,7 @@ export interface ToolListItem {
   name: string;
   description: string;
   status: string;
+  has_meta: boolean;
   accepts_attachments: boolean;
   stores?: StoreAccess[];
   env_keys?: string[];
@@ -398,12 +401,15 @@ export interface ToolListItem {
   created_at: string;
   updated_at: string;
   has_draft: boolean;
+  has_draft_meta?: boolean;
+  has_draft_script?: boolean;
   has_prev: boolean;
   has_last_run_log: boolean;
 }
 
 export interface ToolDetailResponse {
   snapshot: {
+    has_meta: boolean;
     meta: ToolMeta;
     has_draft_meta: boolean;
     draft_meta?: ToolMeta;
@@ -418,6 +424,15 @@ export interface ToolDetailResponse {
   };
 }
 
+export interface ApprovalFileDiff {
+  path: string;
+  language: string;
+  status: string;
+  old_text?: string;
+  new_text?: string;
+  truncated?: boolean;
+}
+
 export interface ApprovalItem {
   request_id: string;
   kind: "job" | "tool";
@@ -426,6 +441,7 @@ export interface ApprovalItem {
   status: string;
   summary: string;
   payload?: unknown;
+  diffs?: ApprovalFileDiff[];
   resolved_by?: string | null;
   created_at: string;
   resolved_at?: string | null;

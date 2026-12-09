@@ -382,7 +382,8 @@ func (tm *CustomToolManager) CreateApprovalRequest(ctx context.Context, toolID, 
 		return db.Approval{}, fmt.Errorf("hash tool draft files: %w", err)
 	}
 	changeSummary := tm.buildDraftChangeSummary(dir, hasMetaDraft, hasScriptDraft)
-	return createDraftApproval(ctx, tm.db, ToolApprovalTarget(toolID), summary, payloadJSON, hashes, changeSummary, tm.now().UTC())
+	fileDiffs := buildDraftFileDiffs(tm.cfg, tm.extraRedactionSecret, dir, hasMetaDraft, hasScriptDraft)
+	return createDraftApproval(ctx, tm.db, ToolApprovalTarget(toolID), summary, payloadJSON, hashes, changeSummary, fileDiffs, tm.now().UTC())
 }
 
 // PromoteDraft atomically approves a pending tool approval request, backs up existing files to *.prev,

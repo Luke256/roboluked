@@ -246,8 +246,14 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.engine.Jobs() != nil {
 		if jobs, err := s.engine.Jobs().ListJobs(); err == nil {
-			jobCounts["total"] = len(jobs)
+			jobCounts["total"] += len(jobs)
 			for _, j := range jobs {
+				jobCounts[string(j.Status)]++
+			}
+		}
+		if draftJobs, err := s.engine.DraftOnlyJobs(); err == nil {
+			jobCounts["total"] += len(draftJobs)
+			for _, j := range draftJobs {
 				jobCounts[string(j.Status)]++
 			}
 		}
@@ -261,8 +267,14 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.engine.CustomTools() != nil {
 		if tools, err := s.engine.CustomTools().ListTools(); err == nil {
-			toolCounts["total"] = len(tools)
+			toolCounts["total"] += len(tools)
 			for _, t := range tools {
+				toolCounts[string(t.Status)]++
+			}
+		}
+		if draftTools, err := s.engine.DraftOnlyTools(); err == nil {
+			toolCounts["total"] += len(draftTools)
+			for _, t := range draftTools {
 				toolCounts[string(t.Status)]++
 			}
 		}
