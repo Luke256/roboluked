@@ -187,7 +187,7 @@ export function TimelinePage(props: { initialParams: URLSearchParams }) {
 
       <Show when={aroundID() > 0}>
         <div style={{ "margin-bottom": "10px" }}>
-          <span class="badge badge-accent">
+          <span class="badge badge-accent badge-wrap">
             メッセージ #{aroundID()} の前後コンテキストを表示中（時系列昇順）
           </span>
         </div>

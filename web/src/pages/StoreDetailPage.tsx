@@ -194,11 +194,10 @@ export function StoreDetailPage(props: { storeName: string }) {
                   </div>
                 </div>
 
-                <div style={{ "margin-top": "14px", display: "flex", gap: "8px", "align-items": "center" }}>
+                <div class="inline-form-row">
                   <input
                     type="text"
                     class="input"
-                    style={{ flex: "1" }}
                     placeholder="ストアの説明（Agent プロンプトにも表示されます）"
                     value={descInput()}
                     onInput={(e) => setDescInput(e.currentTarget.value)}

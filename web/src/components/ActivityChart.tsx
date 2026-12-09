@@ -66,70 +66,72 @@ export function ActivityChart(props: { buckets: TimeBucket[]; metric: ChartMetri
 
   return (
     <Show when={props.buckets.length > 0} fallback={<div class="empty-box">データなし</div>}>
-      <svg class="chart-svg" viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none">
-        <For each={computed().grids}>
-          {(g) => (
-            <>
-              <line
-                x1={padL}
-                y1={g.y}
-                x2={width - padR}
-                y2={g.y}
-                stroke="var(--border)"
-                stroke-dasharray="3,3"
-              />
-              <text
-                x={padL - 5}
-                y={g.y + 4}
-                text-anchor="end"
-                font-size="10"
-                fill="var(--text-dim)"
-                font-family="var(--font-mono)"
-              >
-                {g.text}
-              </text>
-            </>
-          )}
-        </For>
-        <For each={computed().bars}>
-          {(bar) => (
-            <g>
-              <title>{bar.title}</title>
-              <rect
-                x={bar.x}
-                y={bar.y}
-                width={bar.barW}
-                height={bar.bh}
-                rx="2"
-                fill={computed().fill}
-                opacity="0.88"
-              />
-              <Show when={bar.eh > 0}>
-                <rect
-                  x={bar.x}
-                  y={bar.ey}
-                  width={bar.barW}
-                  height={bar.eh}
-                  rx="2"
-                  fill="var(--danger)"
+      <div class="chart-wrap">
+        <svg class="chart-svg" viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="xMidYMid meet">
+          <For each={computed().grids}>
+            {(g) => (
+              <>
+                <line
+                  x1={padL}
+                  y1={g.y}
+                  x2={width - padR}
+                  y2={g.y}
+                  stroke="var(--border)"
+                  stroke-dasharray="3,3"
                 />
-              </Show>
-              <Show when={bar.showLabel}>
                 <text
-                  x={bar.centerX}
-                  y={height - 7}
-                  text-anchor="middle"
+                  x={padL - 5}
+                  y={g.y + 4}
+                  text-anchor="end"
                   font-size="10"
                   fill="var(--text-dim)"
                   font-family="var(--font-mono)"
                 >
-                  {bar.label}
+                  {g.text}
                 </text>
-              </Show>
-            </g>
-          )}
-        </For>
-      </svg>
+              </>
+            )}
+          </For>
+          <For each={computed().bars}>
+            {(bar) => (
+              <g>
+                <title>{bar.title}</title>
+                <rect
+                  x={bar.x}
+                  y={bar.y}
+                  width={bar.barW}
+                  height={bar.bh}
+                  rx="2"
+                  fill={computed().fill}
+                  opacity="0.88"
+                />
+                <Show when={bar.eh > 0}>
+                  <rect
+                    x={bar.x}
+                    y={bar.ey}
+                    width={bar.barW}
+                    height={bar.eh}
+                    rx="2"
+                    fill="var(--danger)"
+                  />
+                </Show>
+                <Show when={bar.showLabel}>
+                  <text
+                    x={bar.centerX}
+                    y={height - 7}
+                    text-anchor="middle"
+                    font-size="10"
+                    fill="var(--text-dim)"
+                    font-family="var(--font-mono)"
+                  >
+                    {bar.label}
+                  </text>
+                </Show>
+              </g>
+            )}
+          </For>
+        </svg>
+      </div>
     </Show>
   );
 }

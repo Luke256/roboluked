@@ -175,10 +175,14 @@ export function ApprovalsPage() {
                       <a
                         href={`#/${a.kind === "tool" ? "tools" : "jobs"}/${encodeURIComponent(a.target_id)}`}
                         class="mono"
+                        style={{ "overflow-wrap": "anywhere" }}
                       >
                         <strong>{a.target_id}</strong>
                       </a>
-                      <span class="mono dim" style={{ "font-size": "11px" }}>
+                      <span
+                        class="mono dim"
+                        style={{ "font-size": "11px", "overflow-wrap": "anywhere" }}
+                      >
                         {a.request_id}
                       </span>
                     </div>
@@ -211,7 +215,13 @@ export function ApprovalsPage() {
                     </div>
                   </div>
 
-                  <div style={{ "margin-bottom": "8px", "white-space": "pre-wrap" }}>
+                  <div
+                    style={{
+                      "margin-bottom": "8px",
+                      "white-space": "pre-wrap",
+                      "overflow-wrap": "anywhere",
+                    }}
+                  >
                     {a.summary}
                   </div>
 
@@ -239,8 +249,10 @@ export function ApprovalsPage() {
                                 "font-size": "12px",
                                 color: "var(--text-muted)",
                                 display: "flex",
+                                "flex-wrap": "wrap",
                                 "align-items": "center",
                                 gap: "8px",
+                                "overflow-wrap": "anywhere",
                               }}
                             >
                               <span>差分を表示 ({diffStats!.files.join(", ")})</span>

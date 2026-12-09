@@ -186,8 +186,9 @@ export default function App() {
             </div>
             <div class="topbar-right">
               <label class="refresh-select" title="自動更新間隔">
-                <span class="muted">自動更新</span>
+                <span class="muted refresh-label">自動更新</span>
                 <select
+                  aria-label="自動更新間隔"
                   value={String(autoRefreshMs())}
                   onChange={(e) => setAutoRefreshMs(Number(e.currentTarget.value))}
                 >
@@ -198,13 +199,21 @@ export default function App() {
               </label>
               <button
                 type="button"
-                class="btn btn-secondary btn-sm"
+                class="btn btn-secondary btn-sm refresh-btn"
                 title="再読み込み"
+                aria-label="再読み込み"
                 onClick={() => app.triggerRefresh()}
               >
-                ↻ 更新
+                <span aria-hidden="true">↻</span>
+                <span class="refresh-btn-text">更新</span>
               </button>
-              <button type="button" class="icon-btn" title="テーマ切替" onClick={toggleTheme}>
+              <button
+                type="button"
+                class="icon-btn"
+                title="テーマ切替"
+                aria-label="テーマ切替"
+                onClick={toggleTheme}
+              >
                 ◐
               </button>
             </div>
