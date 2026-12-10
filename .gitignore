@@ -5,6 +5,8 @@
 /data/core.db-wal
 /data/core.db-shm
 /data/core.db.bak
+/data/core.db.bak-wal
+/data/core.db.bak-shm
 /data/traq_messages.db
 /data/traq_messages.db-wal
 /data/traq_messages.db-shm
@@ -15,6 +17,7 @@
 /uv-cache/
 /jobs/
 /tools/
+/stores/
 
 # Build & test artifacts
 roboluked

@@ -3,10 +3,12 @@
 data/
 jobs/
 tools/
+stores/
 uv-cache/
 *.db
 *.db-wal
 *.db-shm
+*.db.bak*
 *.log
 *.test
 roboluked
