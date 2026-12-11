@@ -244,7 +244,7 @@ func bindWebSearchTool(reg *ToolRegistry, eng *Engine, boundAgent *Agent) {
 		if err != nil {
 			return nil, err
 		}
-		sources := make([]map[string]any, 0, len(res.Sources))
+		sources := make([]map[string]any, len(res.Sources))
 		var wg sync.WaitGroup
 		for i, s := range res.Sources {
 			wg.Go(func(){
