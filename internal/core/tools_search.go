@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"roboluked/internal/db"
@@ -186,6 +188,38 @@ func parseRelativePastDuration(raw string) (time.Duration, bool) {
 	return 0, false
 }
 
+var redirectClient = &http.Client{
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
+
+// resolveRedirectURL resolves a URL of vertexaisearch.cloud.google.com to its final destination URL.
+func resolveRedirectURL(ctx context.Context, rawURL string) string {
+	if !strings.Contains(rawURL, "vertexaisearch.cloud.google.com/grounding-api-redirect/") {
+		return rawURL
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return rawURL
+	}
+
+	resp, err := redirectClient.Do(req)
+	if err != nil {
+		return rawURL
+	}
+	defer resp.Body.Close()
+
+	if loc := resp.Header.Get("Location"); loc != "" {
+		if parsed, err := resp.Request.URL.Parse(loc); err == nil {
+			return parsed.String()
+		}
+		return loc
+	}
+	return rawURL
+}
+
 func bindWebSearchTool(reg *ToolRegistry, eng *Engine, boundAgent *Agent) {
 	reg.Register(llm.ToolDef{
 		Name:        "web_search",
@@ -211,12 +245,16 @@ func bindWebSearchTool(reg *ToolRegistry, eng *Engine, boundAgent *Agent) {
 			return nil, err
 		}
 		sources := make([]map[string]any, 0, len(res.Sources))
-		for _, s := range res.Sources {
-			sources = append(sources, map[string]any{
-				"title": s.Title,
-				"url":   s.URL,
+		var wg sync.WaitGroup
+		for i, s := range res.Sources {
+			wg.Go(func(){
+				sources[i] = map[string]any{
+					"title": s.Title,
+					"url":   resolveRedirectURL(ctx, s.URL),
+				}
 			})
 		}
+		wg.Wait()
 		return redactToolOutput(eng, map[string]any{
 			"query":   res.Query,
 			"profile": res.Profile,
