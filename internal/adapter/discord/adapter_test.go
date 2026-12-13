@@ -213,7 +213,7 @@ func TestDiscordSinkChannelRoutingAndApprovalNotification(t *testing.T) {
 	if sess.sent[2].complex != nil {
 		t.Fatalf("approval notification must not include interactive components/buttons, got %+v", sess.sent[2])
 	}
-	for _, want := range []string{"apr_test1", "weather_alert", "朝の傘アラート追加", "Web UI"} {
+	for _, want := range []string{"apr_test1", "weather_alert", "朝の傘アラート追加", "ダッシュボード"} {
 		if !strings.Contains(sess.sent[2].content, want) {
 			t.Errorf("approval notification missing %q:\n%s", want, sess.sent[2].content)
 		}
@@ -820,8 +820,9 @@ func TestDiscordAttachmentIngestionAndEmptyBodyHandling(t *testing.T) {
 	}
 }
 
-func TestApprovalMessageIncludesScriptPreviewWithinDiscordLimit(t *testing.T) {
-	// 1. Short script with triple backticks inside is safely escaped and closed.
+func TestApprovalMessageOmitsScriptPreviewWithinDiscordLimit(t *testing.T) {
+	// 1. Even when payload contains ScriptPreview, Discord approval notification omits source code
+	// because code review is performed on the Web dashboard.
 	shortPayload, _ := json.Marshal(map[string]any{
 		"change_summary": core.DraftChangeSummary{
 			Action:        "create",
@@ -836,17 +837,18 @@ func TestApprovalMessageIncludesScriptPreviewWithinDiscordLimit(t *testing.T) {
 		Summary:   "SQLite確認",
 		Payload:   string(shortPayload),
 	})
-	if !strings.Contains(msg, "```python\n") || !strings.HasSuffix(msg, "\n```") {
-		t.Fatalf("expected properly fenced python code block, got:\n%s", msg)
+	for _, want := range []string{"apr_short", "inspect_db", "SQLite確認", "attachments: att_1234 (sample.db)", "ダッシュボード"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("expected %q in approval notification, got:\n%s", want, msg)
+		}
 	}
-	if !strings.Contains(msg, "Web UI") {
-		t.Fatalf("expected Web UI guidance in approval notification, got:\n%s", msg)
-	}
-	if strings.Contains(msg, "```tricky") {
-		t.Fatalf("triple backticks inside script were not escaped:\n%s", msg)
+	for _, forbidden := range []string{"```python", "print('hello')", "tricky"} {
+		if strings.Contains(msg, forbidden) {
+			t.Fatalf("approval notification must not include source code (%q), got:\n%s", forbidden, msg)
+		}
 	}
 
-	// 2. Long script is cleanly truncated within 2000 runes with intact closing fence.
+	// 2. Very long summary / changes list is still clamped within 2000 runes without including ScriptPreview.
 	longScript := strings.Repeat("print('line of python code for testing')\n", 100)
 	longPayload, _ := json.Marshal(map[string]any{
 		"change_summary": core.DraftChangeSummary{
@@ -859,14 +861,14 @@ func TestApprovalMessageIncludesScriptPreviewWithinDiscordLimit(t *testing.T) {
 	longMsg := formatApprovalMessage(core.ApprovalPrompt{
 		RequestID: "apr_long",
 		JobID:     "inspect_big",
-		Summary:   "長いスクリプトのプレビューテスト",
+		Summary:   strings.Repeat("あ", 2100),
 		Payload:   string(longPayload),
 	})
 	if runeLen := len([]rune(longMsg)); runeLen > discordMaxMsgRunes {
 		t.Fatalf("formatted approval message exceeded %d runes: got %d", discordMaxMsgRunes, runeLen)
 	}
-	if !strings.HasSuffix(longMsg, "\n# ... (省略)\n```") {
-		t.Fatalf("expected clean truncation note and closing fence, got tail: %q", longMsg[len(longMsg)-40:])
+	if strings.Contains(longMsg, "print('line of python code") || strings.Contains(longMsg, "```python") {
+		t.Fatalf("formatted approval message must not include script preview:\n%s", longMsg)
 	}
 }
 
@@ -901,8 +903,11 @@ func TestDiscordApprovalInNotificationOnlyChannel(t *testing.T) {
 	if len(sess.sent) != 1 || sess.sent[0].channelID != "ch-notify-C" || sess.sent[0].complex != nil {
 		t.Fatalf("expected plain approval notification in ch-notify-C without buttons, got %+v", sess.sent)
 	}
-	if !strings.Contains(sess.sent[0].content, req.RequestID) || !strings.Contains(sess.sent[0].content, "Web UI") {
+	if !strings.Contains(sess.sent[0].content, req.RequestID) || !strings.Contains(sess.sent[0].content, "ダッシュボード") {
 		t.Fatalf("unexpected approval notification content: %s", sess.sent[0].content)
+	}
+	if strings.Contains(sess.sent[0].content, "```python") || strings.Contains(sess.sent[0].content, `print('{"notify": false}')`) {
+		t.Fatalf("approval notification must not include script source code: %s", sess.sent[0].content)
 	}
 	sess.sent = nil
 
@@ -957,9 +962,14 @@ func TestCustomToolApprovalNotification(t *testing.T) {
 		t.Fatalf("tool approval notification must not include buttons, got %+v", sess.sent[0])
 	}
 	card := sess.sent[0].content
-	for _, want := range []string{ap.RequestID, "ツール: `sqlite_query`", "accepts_attachments: true", "Web UI", "```python"} {
+	for _, want := range []string{ap.RequestID, "ツール: `sqlite_query`", "accepts_attachments: true", "ダッシュボード"} {
 		if !strings.Contains(card, want) {
 			t.Errorf("approval notification missing %q:\n%s", want, card)
+		}
+	}
+	for _, forbidden := range []string{"```python", "import json", "json.dumps"} {
+		if strings.Contains(card, forbidden) {
+			t.Errorf("tool approval notification must not include source code (%q):\n%s", forbidden, card)
 		}
 	}
 }

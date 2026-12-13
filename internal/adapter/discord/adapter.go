@@ -412,7 +412,7 @@ func (a *Adapter) SendNotification(_ context.Context, n core.Notification) error
 }
 
 // SendApprovalRequest implements core.FrontendSink, posting a read-only notification
-// with change summary and script preview. Approval/rejection itself is performed only in Web UI.
+// with change summary. Source code review and approval/rejection are performed only in Web UI.
 func (a *Adapter) SendApprovalRequest(_ context.Context, req core.ApprovalPrompt) error {
 	chID := strings.TrimSpace(req.TargetChannelID)
 	if chID == "" {
@@ -778,52 +778,7 @@ func formatApprovalMessage(req core.ApprovalPrompt) string {
 	}
 	b.WriteString("\n承認・却下: ダッシュボードから操作してください")
 
-	header := clampDiscordText(b.String())
-	if cs == nil || strings.TrimSpace(cs.ScriptPreview) == "" {
-		return header
-	}
-
-	headerRunes := len([]rune(header))
-	const (
-		codePrefix    = "\n```python\n"
-		codeSuffix    = "\n```"
-		truncNote     = "\n# ... (省略)"
-		minCodeBudget = 40
-	)
-	overhead := len([]rune(codePrefix)) + len([]rune(codeSuffix))
-	remaining := discordMaxMsgRunes - headerRunes - overhead
-	if remaining < minCodeBudget {
-		return header
-	}
-
-	safeCode := strings.ReplaceAll(cs.ScriptPreview, "```", "`\u200b``")
-	codeRunes := []rune(safeCode)
-	truncated := cs.ScriptTruncated
-	truncNoteLen := len([]rune(truncNote))
-	if len(codeRunes) > remaining {
-		truncated = true
-		cut := remaining - truncNoteLen
-		if cut < 1 {
-			cut = 1
-		}
-		codeRunes = codeRunes[:cut]
-	} else if truncated && len(codeRunes)+truncNoteLen > remaining {
-		cut := remaining - truncNoteLen
-		if cut < 1 {
-			cut = 1
-		}
-		codeRunes = codeRunes[:cut]
-	}
-
-	var out strings.Builder
-	out.WriteString(header)
-	out.WriteString(codePrefix)
-	out.WriteString(strings.TrimRight(string(codeRunes), "\r\n"))
-	if truncated {
-		out.WriteString(truncNote)
-	}
-	out.WriteString(codeSuffix)
-	return out.String()
+	return clampDiscordText(b.String())
 }
 
 func (a *Adapter) downloadMessageAttachments(ctx context.Context, atts []*discordgo.MessageAttachment) []core.IncomingAttachment {
