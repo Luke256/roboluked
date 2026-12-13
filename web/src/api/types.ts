@@ -312,6 +312,7 @@ export interface JobMeta {
   env_keys?: string[];
   attachment_ids?: string[];
   allowed_channels?: string[];
+  allowed_tools?: string[];
   model_profile?: string;
   timeout_seconds: number;
   max_consecutive_failures: number;
@@ -335,6 +336,7 @@ export interface JobListItem {
   stores?: StoreAccess[];
   env_keys?: string[];
   allowed_channels?: string[];
+  allowed_tools?: string[];
   model_profile?: string;
   timeout_seconds: number;
   max_consecutive_failures: number;
@@ -386,6 +388,13 @@ export interface ToolMeta {
   updated_at: string;
 }
 
+export interface ToolJobReference {
+  job_id: string;
+  name?: string;
+  status: string;
+  draft?: boolean;
+}
+
 export interface ToolListItem {
   id: string;
   function_name: string;
@@ -405,6 +414,7 @@ export interface ToolListItem {
   has_draft_script?: boolean;
   has_prev: boolean;
   has_last_run_log: boolean;
+  referenced_by_jobs?: ToolJobReference[];
 }
 
 export interface ToolDetailResponse {
@@ -421,6 +431,7 @@ export interface ToolDetailResponse {
     prev_script?: string;
     has_last_run_log: boolean;
     last_run_log?: string;
+    referenced_by_jobs?: ToolJobReference[];
   };
 }
 

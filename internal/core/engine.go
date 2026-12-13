@@ -703,7 +703,22 @@ func (e *Engine) RollbackTool(toolID string) (ToolMeta, error) {
 }
 
 // DeleteTool removes a custom tool directory completely.
+// Deletion is refused when any job (production or draft) still references toolID in allowed_tools.
 func (e *Engine) DeleteTool(ctx context.Context, toolID, resolvedBy string) error {
+	if err := ValidateToolID(toolID); err != nil {
+		return err
+	}
+	if refs := e.ToolJobReferences(toolID); len(refs) > 0 {
+		labels := make([]string, 0, len(refs))
+		for _, ref := range refs {
+			if ref.Draft {
+				labels = append(labels, ref.JobID+"(draft)")
+			} else {
+				labels = append(labels, ref.JobID)
+			}
+		}
+		return fmt.Errorf("%w: %s is referenced by jobs [%s]", ErrToolInUse, toolID, strings.Join(labels, ", "))
+	}
 	if err := e.customTools.DeleteTool(ctx, toolID, resolvedBy); err != nil {
 		return err
 	}
@@ -746,6 +761,14 @@ func (e *Engine) DryRunCustomTool(ctx context.Context, toolID string, input RunT
 // ExecuteCustomTool executes an approved active custom tool synchronously on behalf of the Agent,
 // returning its parsed JSON output directly without dispatching notifications or mutating schedules.
 func (e *Engine) ExecuteCustomTool(ctx context.Context, toolID string, args map[string]any, attachmentIDs []string) (RunToolResult, error) {
+	return e.executeCustomTool(ctx, toolID, args, attachmentIDs, false, nil)
+}
+
+func (e *Engine) executeCustomToolFromJob(ctx context.Context, toolID string, args map[string]any, dryRun bool, heldRWStores map[string]bool) (RunToolResult, error) {
+	return e.executeCustomTool(ctx, toolID, args, nil, dryRun, heldRWStores)
+}
+
+func (e *Engine) executeCustomTool(ctx context.Context, toolID string, args map[string]any, attachmentIDs []string, dryRun bool, heldRWStores map[string]bool) (RunToolResult, error) {
 	tool, err := e.customTools.GetTool(toolID)
 	if err != nil {
 		return RunToolResult{}, err
@@ -762,33 +785,104 @@ func (e *Engine) ExecuteCustomTool(ctx context.Context, toolID string, args map[
 		if err != nil {
 			return RunToolResult{}, err
 		}
-		resolved, err := e.resolveJobAttachments(ctx, validatedIDs, true)
+		resolved, err := e.resolveJobAttachments(ctx, validatedIDs, !dryRun)
 		if err != nil {
 			return RunToolResult{}, err
 		}
 		atts = resolved
 	}
-	if e.stores != nil {
+	if !dryRun && e.stores != nil {
 		if rwNames := RWStoreNames(tool.Stores); len(rwNames) > 0 {
-			unlock, err := e.stores.AcquireRWLocks(ctx, rwNames)
-			if err != nil {
-				return RunToolResult{}, err
+			var missing []string
+			for _, name := range rwNames {
+				if !heldRWStores[name] {
+					missing = append(missing, name)
+				}
 			}
-			defer unlock()
+			if len(missing) > 0 {
+				unlock, err := e.stores.AcquireRWLocks(ctx, missing)
+				if err != nil {
+					return RunToolResult{}, err
+				}
+				defer unlock()
+			}
 		}
 	}
 	res, runErr := e.toolRunner(ctx, e.cfg, tool, RunToolInput{
 		Args:        args,
-		DryRun:      false,
+		DryRun:      dryRun,
 		UseDraft:    false,
 		Attachments: atts,
 	})
 	if runErr != nil {
-		log.Printf("engine: custom tool %q failed in %dms (exit=%d): %v", tool.ID, res.Duration.Milliseconds(), res.ExitCode, runErr)
+		log.Printf("engine: custom tool %q (dry_run=%t) failed in %dms (exit=%d): %v", tool.ID, dryRun, res.Duration.Milliseconds(), res.ExitCode, runErr)
 	} else {
-		log.Printf("engine: custom tool %q succeeded in %dms", tool.ID, res.Duration.Milliseconds())
+		log.Printf("engine: custom tool %q (dry_run=%t) succeeded in %dms", tool.ID, dryRun, res.Duration.Milliseconds())
 	}
 	return res, runErr
+}
+
+func (e *Engine) collectJobAndAllowedToolsRWStores(job JobMeta) ([]string, map[string]bool) {
+	seen := make(map[string]bool)
+	for _, name := range RWStoreNames(job.Stores) {
+		seen[name] = true
+	}
+	if e.customTools != nil {
+		for _, toolID := range job.AllowedTools {
+			tool, err := e.customTools.GetTool(toolID)
+			if err != nil {
+				continue
+			}
+			for _, name := range RWStoreNames(tool.Stores) {
+				seen[name] = true
+			}
+		}
+	}
+	if len(seen) == 0 {
+		return nil, nil
+	}
+	names := make([]string, 0, len(seen))
+	for name := range seen {
+		names = append(names, name)
+	}
+	return names, seen
+}
+
+func (e *Engine) jobTimeoutDuration(job JobMeta) time.Duration {
+	timeoutSec := job.TimeoutSeconds
+	if timeoutSec <= 0 && e.cfg != nil {
+		timeoutSec = e.cfg.Runner.DefaultTimeoutSeconds
+	}
+	if timeoutSec <= 0 {
+		timeoutSec = 60
+	}
+	return time.Duration(timeoutSec) * time.Second
+}
+
+func (e *Engine) startBridgeForJob(ctx context.Context, job JobMeta, dryRun bool, heldRWStores map[string]bool) (*jobToolBridge, context.CancelFunc, error) {
+	if len(job.AllowedTools) == 0 {
+		return nil, nil, nil
+	}
+	maxCalls := defaultMaxToolCallsPerJob
+	if e.cfg != nil && e.cfg.Runner.MaxToolCallsPerJob > 0 {
+		maxCalls = e.cfg.Runner.MaxToolCallsPerJob
+	}
+	bridgeCtx, cancel := context.WithTimeout(ctx, e.jobTimeoutDuration(job))
+	bridge, err := startJobToolBridge(
+		bridgeCtx,
+		job.AllowedTools,
+		maxCalls,
+		func(callCtx context.Context, toolID string, args map[string]any) (RunToolResult, error) {
+			return e.executeCustomToolFromJob(callCtx, toolID, args, dryRun, heldRWStores)
+		},
+		e.RedactString,
+		e.RedactAny,
+	)
+	if err != nil {
+		cancel()
+		return nil, nil, err
+	}
+	return bridge, cancel, nil
 }
 
 // Reject atomically rejects a pending approval request.
@@ -914,7 +1008,24 @@ func (e *Engine) DryRunJob(ctx context.Context, jobID string, input RunScriptInp
 		}
 		input.Attachments = atts
 	}
-	return e.runner(ctx, e.cfg, job, input)
+	var bridge *jobToolBridge
+	if input.ToolBridge == nil && len(job.AllowedTools) > 0 {
+		var cancelBridge context.CancelFunc
+		bridge, cancelBridge, err = e.startBridgeForJob(ctx, job, true, nil)
+		if err != nil {
+			return RunScriptResult{}, err
+		}
+		defer func() {
+			bridge.Close()
+			cancelBridge()
+		}()
+		input.ToolBridge = bridge.Config()
+	}
+	res, runErr := e.runner(ctx, e.cfg, job, input)
+	if bridge != nil {
+		res.ToolCalls = bridge.Traces()
+	}
+	return res, runErr
 }
 
 // EmitEvent dispatches an external or job-emitted event through reserved-prefix, debounce,
@@ -1040,17 +1151,36 @@ func (e *Engine) ExecuteJob(ctx context.Context, jobID string, input RunScriptIn
 		input.Attachments = atts
 	}
 
+	var heldRWStores map[string]bool
 	if !input.DryRun && e.stores != nil {
-		if rwNames := RWStoreNames(job.Stores); len(rwNames) > 0 {
+		if rwNames, heldSet := e.collectJobAndAllowedToolsRWStores(job); len(rwNames) > 0 {
 			unlock, err := e.stores.AcquireRWLocks(ctx, rwNames)
 			if err != nil {
 				return RunScriptResult{}, err
 			}
 			defer unlock()
+			heldRWStores = heldSet
 		}
 	}
 
+	var bridge *jobToolBridge
+	if input.ToolBridge == nil && len(job.AllowedTools) > 0 {
+		var cancelBridge context.CancelFunc
+		bridge, cancelBridge, err = e.startBridgeForJob(ctx, job, input.DryRun, heldRWStores)
+		if err != nil {
+			return RunScriptResult{}, err
+		}
+		defer func() {
+			bridge.Close()
+			cancelBridge()
+		}()
+		input.ToolBridge = bridge.Config()
+	}
+
 	res, runErr := e.runner(ctx, e.cfg, job, input)
+	if bridge != nil {
+		res.ToolCalls = bridge.Traces()
+	}
 	if input.DryRun {
 		return res, runErr
 	}

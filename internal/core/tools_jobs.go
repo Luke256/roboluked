@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 )
@@ -55,6 +56,7 @@ func toolListJobs(eng *Engine) (map[string]any, error) {
 			"env_keys":         meta.EnvKeys,
 			"attachment_ids":   meta.AttachmentIDs,
 			"allowed_channels": meta.AllowedChannels,
+			"allowed_tools":    meta.AllowedTools,
 			"model_profile":    meta.ModelProfile,
 			"state":            meta.State,
 			"has_draft":        hasDraft,
@@ -135,11 +137,15 @@ func toolSaveDraft(eng *Engine, args map[string]any) (map[string]any, error) {
 	effectiveAttIDs := resolveEffectiveDraftAttachmentIDs(eng, jobID, metaPatch, replaceMeta)
 	effectiveArgs := resolveEffectiveDraftArgs(eng, jobID, metaPatch, replaceMeta)
 	effectiveStores := resolveEffectiveDraftStores(eng, jobID, metaPatch, replaceMeta)
+	effectiveAllowedTools := resolveEffectiveDraftAllowedTools(eng, jobID, metaPatch, replaceMeta)
 	if err := validateAgentDraftArgs(effectiveAttIDs, effectiveArgs); err != nil {
 		return nil, err
 	}
+	if err := validateDraftAllowedToolsAvailable(eng, effectiveAllowedTools); err != nil {
+		return nil, err
+	}
 	if scriptPtr != nil {
-		if err := validateAgentDraftScript(effectiveAttIDs, effectiveStores, *scriptPtr); err != nil {
+		if err := validateAgentDraftScript(effectiveAttIDs, effectiveStores, effectiveAllowedTools, *scriptPtr); err != nil {
 			return nil, err
 		}
 	}
@@ -157,7 +163,7 @@ func toolSaveDraft(eng *Engine, args map[string]any) (map[string]any, error) {
 	}
 	if scriptPtr == nil {
 		if existingScript, ok := readEffectiveJobScript(eng, jobID); ok {
-			if err := validateAgentDraftScript(savedMeta.AttachmentIDs, savedMeta.Stores, existingScript); err != nil {
+			if err := validateAgentDraftScript(savedMeta.AttachmentIDs, savedMeta.Stores, savedMeta.AllowedTools, existingScript); err != nil {
 				resp["warnings"] = []string{err.Error()}
 			}
 		}
@@ -221,6 +227,9 @@ func toolDryRun(ctx context.Context, eng *Engine, args map[string]any) (map[stri
 		"stderr":      truncateRunes(res.Stderr, 4000),
 		"output":      res.Output,
 	}
+	if len(res.ToolCalls) > 0 {
+		out["tool_calls"] = res.ToolCalls
+	}
 	if hasEffectiveJob {
 		stdinArgs := effectiveJob.Args
 		if argsOverride != nil {
@@ -243,6 +252,7 @@ func toolDryRun(ctx context.Context, eng *Engine, args map[string]any) (map[stri
 				EventPayload: args["event_payload"],
 				DryRun:       true,
 				Attachments:  dryAtts,
+				AllowedTools: effectiveJob.AllowedTools,
 			},
 		}
 	}
@@ -281,6 +291,7 @@ var attachmentContextRefPatterns = []string{
 	`['attachments']`,
 	`.get("attachments"`,
 	`.get('attachments'`,
+	`roboluke.attachments(`,
 }
 
 var storeContextRefPatterns = []string{
@@ -288,6 +299,28 @@ var storeContextRefPatterns = []string{
 	`['stores']`,
 	`.get("stores"`,
 	`.get('stores'`,
+	`open_store(`,
+	`roboluke.stores(`,
+}
+
+var (
+	callToolLiteralPattern = regexp.MustCompile(`\bcall_tool\(\s*["']([a-z][a-z0-9_]{0,47})["']`)
+	callToolInvokePattern  = regexp.MustCompile(`\bcall_tool\(`)
+)
+
+func scriptUsesRobolukeSDK(script string) bool {
+	return strings.Contains(script, "import roboluke") || strings.Contains(script, "from roboluke import")
+}
+
+func scriptReadsInput(script string) bool {
+	if strings.Contains(script, "stdin") {
+		return true
+	}
+	return scriptUsesRobolukeSDK(script)
+}
+
+func scriptChecksDryRun(script string) bool {
+	return strings.Contains(script, "dry_run")
 }
 
 func scriptReferencesContextAttachments(script string) bool {
@@ -295,6 +328,9 @@ func scriptReferencesContextAttachments(script string) bool {
 		if strings.Contains(script, pat) {
 			return true
 		}
+	}
+	if scriptUsesRobolukeSDK(script) && strings.Contains(script, "attachments(") {
+		return true
 	}
 	return false
 }
@@ -305,7 +341,54 @@ func scriptReferencesContextStores(script string) bool {
 			return true
 		}
 	}
+	if scriptUsesRobolukeSDK(script) && strings.Contains(script, "stores(") {
+		return true
+	}
 	return false
+}
+
+func extractCalledToolIDs(script string) (ids []string, hasAnyCall bool) {
+	hasAnyCall = callToolInvokePattern.MatchString(script)
+	matches := callToolLiteralPattern.FindAllStringSubmatch(script, -1)
+	if len(matches) == 0 {
+		return nil, hasAnyCall
+	}
+	seen := make(map[string]struct{}, len(matches))
+	for _, m := range matches {
+		if len(m) < 2 {
+			continue
+		}
+		if _, dup := seen[m[1]]; dup {
+			continue
+		}
+		seen[m[1]] = struct{}{}
+		ids = append(ids, m[1])
+	}
+	sort.Strings(ids)
+	return ids, hasAnyCall
+}
+
+func validateDraftAllowedToolsAvailable(eng *Engine, allowedTools []string) error {
+	if len(allowedTools) == 0 || eng == nil || eng.CustomTools() == nil {
+		return nil
+	}
+	normalized, err := ValidateAllowedTools(allowedTools)
+	if err != nil {
+		return err
+	}
+	for _, tid := range normalized {
+		tool, err := eng.CustomTools().GetTool(tid)
+		if err != nil {
+			if errors.Is(err, ErrToolNotFound) || errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("allowed_tools references unknown or unapproved custom tool %q; approve the custom tool first or check list_tools", tid)
+			}
+			return fmt.Errorf("allowed_tools: load tool %q: %w", tid, err)
+		}
+		if tool.Status != ToolStatusActive {
+			return fmt.Errorf("allowed_tools references custom tool %q which is not active (status=%s)", tid, tool.Status)
+		}
+	}
+	return nil
 }
 
 func validateAgentDraftArgs(attachmentIDs []string, args map[string]any) error {
@@ -330,31 +413,50 @@ func validateAgentDraftArgs(attachmentIDs []string, args map[string]any) error {
 	return nil
 }
 
-func validateAgentDraftScript(attachmentIDs []string, stores []StoreAccess, script string) error {
+func validateAgentDraftScript(attachmentIDs []string, stores []StoreAccess, allowedTools []string, script string) error {
 	for _, badEnv := range nonexistentJobEnvVars {
 		if strings.Contains(script, badEnv) {
 			return fmt.Errorf(
-				"script references non-existent environment variable %q; roboluked passes args, context, attachments, and stores via sys.stdin JSON: payload = json.load(sys.stdin); ctx = payload.get('context', {}); stores = ctx.get('stores', {})",
+				"script references non-existent environment variable %q; use `import roboluke` (roboluke.args(), roboluke.context(), roboluke.open_store(name), roboluke.attachments()) or read sys.stdin JSON",
 				badEnv,
 			)
 		}
 	}
 	if len(attachmentIDs) == 0 && scriptReferencesContextAttachments(script) {
-		return errors.New("script reads context['attachments'], but meta.attachment_ids is empty; declare top-level meta.attachment_ids: [\"att_...\"] so roboluked mounts the cached files during production execution")
+		return errors.New("script reads attachments, but meta.attachment_ids is empty; declare top-level meta.attachment_ids: [\"att_...\"] so roboluked mounts the cached files during production execution")
 	}
 	if len(attachmentIDs) > 0 {
-		if !strings.Contains(script, "stdin") {
-			return errors.New("job declares attachment_ids, but script does not read sys.stdin; read input via `payload = json.load(sys.stdin)` and use `payload['context']['attachments']` (each item has id, filename, path, available)")
+		if !scriptReadsInput(script) {
+			return errors.New("job declares attachment_ids, but script does not read input; use `import roboluke` (roboluke.attachments()) or `json.load(sys.stdin)`")
 		}
-		if !strings.Contains(script, "dry_run") {
-			return errors.New("job declares attachment_ids, but script does not check context['dry_run']; during dry_run attachments are not mounted (available=False), so return early with notify=false when `payload['context'].get('dry_run')` is True")
+		if !scriptChecksDryRun(script) {
+			return errors.New("job declares attachment_ids, but script does not check dry_run; during dry_run attachments are not mounted (available=False), so return early with notify=false when `roboluke.is_dry_run()` (or `context.get('dry_run')`) is True")
 		}
 	}
 	if len(stores) == 0 && scriptReferencesContextStores(script) {
-		return errors.New("script reads context['stores'], but meta.stores is empty; declare top-level meta.stores: [{\"name\":\"...\",\"mode\":\"ro\"|\"rw\"}] so roboluked mounts the SQLite store")
+		return errors.New("script reads stores, but meta.stores is empty; declare top-level meta.stores: [{\"name\":\"...\",\"mode\":\"ro\"|\"rw\"}] so roboluked mounts the SQLite store")
 	}
-	if len(stores) > 0 && !strings.Contains(script, "stdin") {
-		return errors.New("job declares stores, but script does not read sys.stdin; read input via `payload = json.load(sys.stdin)` and use `payload['context']['stores'][name]['path']`")
+	if len(stores) > 0 && !scriptReadsInput(script) {
+		return errors.New("job declares stores, but script does not read input; use `import roboluke` (roboluke.open_store(name)) or `json.load(sys.stdin)`")
+	}
+	calledIDs, hasAnyToolCall := extractCalledToolIDs(script)
+	if hasAnyToolCall && len(allowedTools) == 0 {
+		return errors.New("script calls call_tool(...), but meta.allowed_tools is empty; declare top-level meta.allowed_tools: [\"<tool_id>\"] so roboluked enables the tool bridge")
+	}
+	if len(calledIDs) > 0 {
+		allowSet := make(map[string]struct{}, len(allowedTools))
+		for _, id := range allowedTools {
+			allowSet[strings.TrimSpace(id)] = struct{}{}
+		}
+		var undeclared []string
+		for _, id := range calledIDs {
+			if _, ok := allowSet[id]; !ok {
+				undeclared = append(undeclared, id)
+			}
+		}
+		if len(undeclared) > 0 {
+			return fmt.Errorf("script invokes call_tool(%q), which is not declared in meta.allowed_tools", strings.Join(undeclared, ", "))
+		}
 	}
 	return nil
 }
@@ -375,8 +477,42 @@ func validateSavedDraftBeforeApproval(eng *Engine, jobID string) error {
 	if err := validateAgentDraftArgs(meta.AttachmentIDs, meta.Args); err != nil {
 		return err
 	}
+	if err := validateDraftAllowedToolsAvailable(eng, meta.AllowedTools); err != nil {
+		return err
+	}
 	if script, ok := readEffectiveJobScript(eng, jobID); ok {
-		return validateAgentDraftScript(meta.AttachmentIDs, meta.Stores, script)
+		return validateAgentDraftScript(meta.AttachmentIDs, meta.Stores, meta.AllowedTools, script)
+	}
+	return nil
+}
+
+func resolveEffectiveDraftAllowedTools(eng *Engine, jobID string, metaPatch map[string]any, replaceMeta bool) []string {
+	if metaPatch != nil {
+		if raw, exists := metaPatch["allowed_tools"]; exists {
+			if raw == nil {
+				return nil
+			}
+			var ids []string
+			if err := decodePatchField("allowed_tools", raw, &ids); err == nil {
+				return ids
+			}
+			return nil
+		}
+		if replaceMeta {
+			return nil
+		}
+	}
+	dir, err := eng.Jobs().JobDir(jobID)
+	if err != nil {
+		return nil
+	}
+	if fileExists(filepath.Join(dir, "meta.draft.json")) {
+		if m, err := LoadJobMeta(filepath.Join(dir, "meta.draft.json")); err == nil {
+			return m.AllowedTools
+		}
+	}
+	if m, err := eng.Jobs().GetJob(jobID); err == nil {
+		return m.AllowedTools
 	}
 	return nil
 }

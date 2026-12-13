@@ -164,6 +164,9 @@ export function JobsPage() {
                         <Show when={(j.allowed_channels?.length ?? 0) > 0}>
                           <div class="dim">ch: {j.allowed_channels!.join(", ")}</div>
                         </Show>
+                        <Show when={(j.allowed_tools?.length ?? 0) > 0}>
+                          <div class="dim">tools: {j.allowed_tools!.join(", ")}</div>
+                        </Show>
                       </td>
                       <td class="mono" style={{ "font-size": "12px", "white-space": "nowrap" }}>
                         <Show when={j.latest_run} fallback={<span class="dim">未実行</span>}>

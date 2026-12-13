@@ -165,6 +165,19 @@ export function ToolsPage() {
                             </>
                           )}
                         </For>
+                        <For each={t.referenced_by_jobs || []}>
+                          {(ref) => (
+                            <>
+                              <a
+                                href={`#/jobs/${encodeURIComponent(ref.job_id)}`}
+                                class={["badge", ref.draft ? "badge-warn" : ""]}
+                              >
+                                job:{ref.job_id}
+                                {ref.draft ? "(draft)" : ""}
+                              </a>{" "}
+                            </>
+                          )}
+                        </For>
                       </td>
                       <td>
                         <div class="actions-row">

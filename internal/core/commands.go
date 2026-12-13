@@ -189,6 +189,9 @@ func (e *Engine) HandleCommand(ctx context.Context, text string) (bool, string, 
 			if st := FormatStoreAccessesSummary(j.Stores); st != "" {
 				fmt.Fprintf(&b, " stores=[%s]", st)
 			}
+			if len(j.AllowedTools) > 0 {
+				fmt.Fprintf(&b, " tools=[%s]", strings.Join(j.AllowedTools, ","))
+			}
 			if len(j.AllowedChannels) > 0 {
 				fmt.Fprintf(&b, " channels=[%s]", strings.Join(j.AllowedChannels, ","))
 			}

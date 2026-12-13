@@ -51,6 +51,7 @@ type JobMeta struct {
 	EnvKeys                []string       `json:"env_keys"`
 	AttachmentIDs          []string       `json:"attachment_ids,omitempty"`
 	AllowedChannels        []string       `json:"allowed_channels,omitempty"`
+	AllowedTools           []string       `json:"allowed_tools,omitempty"`
 	ModelProfile           string         `json:"model_profile,omitempty"`
 	TimeoutSeconds         int            `json:"timeout_seconds"`
 	MaxConsecutiveFailures int            `json:"max_consecutive_failures"`
@@ -60,18 +61,23 @@ type JobMeta struct {
 }
 
 var reservedEnvKeys = map[string]struct{}{
-	"PATH":                  {},
-	"TZ":                    {},
-	"UV_CACHE_DIR":          {},
-	"UV_PYTHON_INSTALL_DIR": {},
-	"HOME":                  {},
-	"JOB_ID":                {},
-	"JOB_DB_PATH":           {},
-	"TOOL_ID":               {},
-	"USERPROFILE":           {},
-	"TEMP":                  {},
-	"TMP":                   {},
-	"SYSTEMROOT":            {},
+	"PATH":                       {},
+	"PYTHONPATH":                 {},
+	"PYTHONUTF8":                 {},
+	"PYTHONIOENCODING":           {},
+	"TZ":                         {},
+	"UV_CACHE_DIR":               {},
+	"UV_PYTHON_INSTALL_DIR":      {},
+	"HOME":                       {},
+	"JOB_ID":                     {},
+	"JOB_DB_PATH":                {},
+	"TOOL_ID":                    {},
+	"ROBOLUKE_TOOL_BRIDGE_URL":   {},
+	"ROBOLUKE_TOOL_BRIDGE_TOKEN": {},
+	"USERPROFILE":                {},
+	"TEMP":                       {},
+	"TMP":                        {},
+	"SYSTEMROOT":                 {},
 }
 
 // ValidateJobID ensures a job ID is safe to use as a single directory name.
@@ -146,6 +152,30 @@ func ValidateAllowedChannels(channels []string, cfg *config.Config) ([]string, e
 		}
 		seen[ch] = struct{}{}
 		out = append(out, ch)
+	}
+	return out, nil
+}
+
+// ValidateAllowedTools normalizes and validates a job's allowed custom tool IDs.
+func ValidateAllowedTools(tools []string) ([]string, error) {
+	if len(tools) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(tools))
+	out := make([]string, 0, len(tools))
+	for _, raw := range tools {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			return nil, errors.New("allowed_tools must not contain empty tool ids")
+		}
+		if err := ValidateToolID(id); err != nil {
+			return nil, fmt.Errorf("allowed_tools: %w", err)
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
 	}
 	return out, nil
 }

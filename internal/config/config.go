@@ -278,6 +278,7 @@ type RunnerConfig struct {
 	MinNextRunSeconds     int    `yaml:"min_next_run_seconds"`
 	FallbackRetryMinutes  int    `yaml:"fallback_retry_minutes"`
 	MaxEventDepth         int    `yaml:"max_event_depth"`
+	MaxToolCallsPerJob    int    `yaml:"max_tool_calls_per_job"`
 	SandboxUser           string `yaml:"sandbox_user"`
 }
 
@@ -386,6 +387,7 @@ func Default() *Config {
 			MinNextRunSeconds:     60,
 			FallbackRetryMinutes:  60,
 			MaxEventDepth:         3,
+			MaxToolCallsPerJob:    16,
 			SandboxUser:           "runner",
 		},
 		Attachments: AttachmentsConfig{
@@ -465,6 +467,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Runner.MaxEventDepth <= 0 {
 		return errors.New("runner.max_event_depth must be positive")
+	}
+	if c.Runner.MaxToolCallsPerJob <= 0 {
+		return errors.New("runner.max_tool_calls_per_job must be positive")
 	}
 	if c.Dispatcher.QuietHours.Enabled {
 		if _, err := time.Parse("15:04", c.Dispatcher.QuietHours.Start); err != nil {

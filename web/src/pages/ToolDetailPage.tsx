@@ -265,6 +265,32 @@ export function ToolDetailPage(props: { toolID: string }) {
                           : "envなし"}
                       </div>
                     </div>
+                    <div>
+                      <div class="kv-label">参照中のジョブ</div>
+                      <div class="kv-val mono">
+                        <Show
+                          when={(snap().referenced_by_jobs?.length ?? 0) > 0}
+                          fallback={<span>なし</span>}
+                        >
+                          <For each={snap().referenced_by_jobs}>
+                            {(ref) => (
+                              <>
+                                <a
+                                  href={`#/jobs/${encodeURIComponent(ref.job_id)}`}
+                                  class={[
+                                    "badge",
+                                    ref.draft ? "badge-warn" : "badge-accent",
+                                  ]}
+                                >
+                                  {ref.job_id}
+                                  {ref.draft ? " (draft)" : ""}
+                                </a>{" "}
+                              </>
+                            )}
+                          </For>
+                        </Show>
+                      </div>
+                    </div>
                   </div>
                   <Show when={meta().description}>
                     <p class="muted" style={{ margin: "12px 0 0" }}>

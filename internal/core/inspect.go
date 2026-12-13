@@ -261,22 +261,105 @@ func (e *Engine) ToolFileFlags(toolID string) ToolFileFlags {
 	}
 }
 
+// ToolJobReference identifies a job (production or draft) that references a custom tool in allowed_tools.
+type ToolJobReference struct {
+	JobID  string `json:"job_id"`
+	Name   string `json:"name,omitempty"`
+	Status string `json:"status"`
+	Draft  bool   `json:"draft,omitempty"`
+}
+
+// CollectToolJobReferences scans all production and draft job metadata under jobs_dir
+// and returns a map of tool_id -> sorted list of referencing jobs.
+func (e *Engine) CollectToolJobReferences() map[string][]ToolJobReference {
+	refs := make(map[string][]ToolJobReference)
+	if e == nil || e.cfg == nil {
+		return refs
+	}
+	entries, err := os.ReadDir(e.cfg.Paths.JobsDir)
+	if err != nil {
+		return refs
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		jobID := entry.Name()
+		if err := ValidateJobID(jobID); err != nil {
+			continue
+		}
+		dir := filepath.Join(e.cfg.Paths.JobsDir, jobID)
+		addedForJob := make(map[string]bool)
+		if prodMeta, err := LoadJobMeta(filepath.Join(dir, "meta.json")); err == nil {
+			for _, tid := range prodMeta.AllowedTools {
+				if addedForJob[tid] {
+					continue
+				}
+				addedForJob[tid] = true
+				refs[tid] = append(refs[tid], ToolJobReference{
+					JobID:  prodMeta.ID,
+					Name:   prodMeta.Name,
+					Status: string(prodMeta.Status),
+					Draft:  false,
+				})
+			}
+		}
+		if draftMeta, err := LoadJobMeta(filepath.Join(dir, "meta.draft.json")); err == nil {
+			for _, tid := range draftMeta.AllowedTools {
+				if addedForJob[tid] {
+					continue
+				}
+				addedForJob[tid] = true
+				st := string(draftMeta.Status)
+				if st == "" {
+					st = string(JobStatusDraft)
+				}
+				refs[tid] = append(refs[tid], ToolJobReference{
+					JobID:  jobID,
+					Name:   draftMeta.Name,
+					Status: st,
+					Draft:  true,
+				})
+			}
+		}
+	}
+	for tid := range refs {
+		sort.Slice(refs[tid], func(i, j int) bool {
+			return refs[tid][i].JobID < refs[tid][j].JobID
+		})
+	}
+	return refs
+}
+
+// ToolJobReferences returns all jobs (production or draft) referencing toolID in allowed_tools.
+func (e *Engine) ToolJobReferences(toolID string) []ToolJobReference {
+	if e == nil {
+		return nil
+	}
+	list := e.CollectToolJobReferences()[toolID]
+	if len(list) == 0 {
+		return nil
+	}
+	return list
+}
+
 // ToolFilesSnapshot holds redacted metadata, scripts, draft files, and last_run.log for a custom tool.
 // When HasMeta is false, the tool is an unpromoted draft-only tool whose Meta is synthesized from
 // meta.draft.json (or a minimal draft placeholder when only script.draft.py exists).
 type ToolFilesSnapshot struct {
-	HasMeta        bool      `json:"has_meta"`
-	Meta           ToolMeta  `json:"meta"`
-	HasDraftMeta   bool      `json:"has_draft_meta"`
-	DraftMeta      *ToolMeta `json:"draft_meta,omitempty"`
-	HasScript      bool      `json:"has_script"`
-	Script         string    `json:"script,omitempty"`
-	HasDraftScript bool      `json:"has_draft_script"`
-	DraftScript    string    `json:"draft_script,omitempty"`
-	HasPrev        bool      `json:"has_prev"`
-	PrevScript     string    `json:"prev_script,omitempty"`
-	HasLastRunLog  bool      `json:"has_last_run_log"`
-	LastRunLog     string    `json:"last_run_log,omitempty"`
+	HasMeta          bool               `json:"has_meta"`
+	Meta             ToolMeta           `json:"meta"`
+	HasDraftMeta     bool               `json:"has_draft_meta"`
+	DraftMeta        *ToolMeta          `json:"draft_meta,omitempty"`
+	HasScript        bool               `json:"has_script"`
+	Script           string             `json:"script,omitempty"`
+	HasDraftScript   bool               `json:"has_draft_script"`
+	DraftScript      string             `json:"draft_script,omitempty"`
+	HasPrev          bool               `json:"has_prev"`
+	PrevScript       string             `json:"prev_script,omitempty"`
+	HasLastRunLog    bool               `json:"has_last_run_log"`
+	LastRunLog       string             `json:"last_run_log,omitempty"`
+	ReferencedByJobs []ToolJobReference `json:"referenced_by_jobs,omitempty"`
 }
 
 // DraftOnlyTools returns metadata for custom tools under tools_dir that have draft files
@@ -397,6 +480,7 @@ func (e *Engine) InspectToolFiles(toolID string) (ToolFilesSnapshot, error) {
 		snap.HasLastRunLog = true
 		snap.LastRunLog = txt
 	}
+	snap.ReferencedByJobs = e.ToolJobReferences(toolID)
 	return snap, nil
 }
 

@@ -955,3 +955,59 @@ func TestDashboardApprovalResolutionDispatchesLogNotifications(t *testing.T) {
 		t.Errorf("unexpected tool reject log: %q", sink.notifications[2].Message)
 	}
 }
+
+func TestDashboardJobAllowedToolsAndDeleteConflict(t *testing.T) {
+	srv, eng, _, _ := setupTestDashboard(t)
+	h := srv.Handler()
+
+	if _, err := eng.CustomTools().SaveTool(core.ToolMeta{
+		ID:          "weather_tool",
+		Name:        "天気ツール",
+		Description: "天気取得",
+		Status:      core.ToolStatusActive,
+	}); err != nil {
+		t.Fatalf("SaveTool: %v", err)
+	}
+	if _, err := eng.Jobs().SaveJob(core.JobMeta{
+		ID:           "morning_job",
+		Name:         "朝のジョブ",
+		Status:       core.JobStatusActive,
+		Triggers:     []core.Trigger{{Type: "schedule", Expr: "0 7 * * *"}},
+		AllowedTools: []string{"weather_tool"},
+	}); err != nil {
+		t.Fatalf("SaveJob: %v", err)
+	}
+
+	// GET /api/jobs exposes allowed_tools
+	rr := doJSONReq(t, h, http.MethodGet, "/api/jobs", nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /api/jobs = %d: %s", rr.Code, rr.Body.String())
+	}
+	if !strings.Contains(rr.Body.String(), `"allowed_tools":["weather_tool"]`) {
+		t.Fatalf("expected allowed_tools in /api/jobs response: %s", rr.Body.String())
+	}
+
+	// GET /api/tools and GET /api/tools/weather_tool expose referenced_by_jobs
+	rrTools := doJSONReq(t, h, http.MethodGet, "/api/tools", nil)
+	if rrTools.Code != http.StatusOK || !strings.Contains(rrTools.Body.String(), `"referenced_by_jobs"`) {
+		t.Fatalf("expected referenced_by_jobs in /api/tools: status=%d body=%s", rrTools.Code, rrTools.Body.String())
+	}
+	rrTool := doJSONReq(t, h, http.MethodGet, "/api/tools/weather_tool", nil)
+	if rrTool.Code != http.StatusOK || !strings.Contains(rrTool.Body.String(), `"job_id":"morning_job"`) {
+		t.Fatalf("expected job_id morning_job in /api/tools/weather_tool: status=%d body=%s", rrTool.Code, rrTool.Body.String())
+	}
+
+	// DELETE /api/tools/weather_tool returns 409 Conflict while referenced
+	rrDel := doJSONReq(t, h, http.MethodDelete, "/api/tools/weather_tool", nil)
+	if rrDel.Code != http.StatusConflict {
+		t.Fatalf("DELETE referenced tool status = %d, want 409: %s", rrDel.Code, rrDel.Body.String())
+	}
+
+	// Delete referencing job, then DELETE tool succeeds
+	if rrDelJob := doJSONReq(t, h, http.MethodDelete, "/api/jobs/morning_job", nil); rrDelJob.Code != http.StatusOK {
+		t.Fatalf("DELETE job status = %d: %s", rrDelJob.Code, rrDelJob.Body.String())
+	}
+	if rrDel2 := doJSONReq(t, h, http.MethodDelete, "/api/tools/weather_tool", nil); rrDel2.Code != http.StatusOK {
+		t.Fatalf("DELETE unreferenced tool status = %d: %s", rrDel2.Code, rrDel2.Body.String())
+	}
+}

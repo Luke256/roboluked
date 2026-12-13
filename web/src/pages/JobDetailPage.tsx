@@ -283,11 +283,29 @@ export function JobDetailPage(props: { jobID: string }) {
                       </div>
                     </div>
                     <div>
-                      <div class="kv-label">許可チャンネル</div>
+                      <div class="kv-label">許可チャンネル / 許可ツール</div>
                       <div class="kv-val mono">
                         {(meta().allowed_channels?.length ?? 0) > 0
                           ? meta().allowed_channels!.join(", ")
                           : "(既定)"}
+                        {" · "}
+                        <Show
+                          when={(meta().allowed_tools?.length ?? 0) > 0}
+                          fallback={<span>ツールなし</span>}
+                        >
+                          <For each={meta().allowed_tools}>
+                            {(tid) => (
+                              <>
+                                <a
+                                  href={`#/tools/${encodeURIComponent(tid)}`}
+                                  class="badge badge-accent"
+                                >
+                                  {tid}
+                                </a>{" "}
+                              </>
+                            )}
+                          </For>
+                        </Show>
                       </div>
                     </div>
                     <div>

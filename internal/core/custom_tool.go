@@ -22,6 +22,7 @@ const (
 var (
 	ErrToolNotFound = errors.New("custom tool not found")
 	ErrToolDisabled = errors.New("custom tool is not active")
+	ErrToolInUse    = errors.New("custom tool is still referenced by jobs")
 
 	validToolIDPattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,47}$`)
 )

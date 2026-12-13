@@ -52,6 +52,7 @@ func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request) {
 			"stores":                   j.Stores,
 			"env_keys":                 j.EnvKeys,
 			"allowed_channels":         j.AllowedChannels,
+			"allowed_tools":            j.AllowedTools,
 			"model_profile":            j.ModelProfile,
 			"timeout_seconds":          j.TimeoutSeconds,
 			"max_consecutive_failures": j.MaxConsecutiveFailures,
@@ -259,9 +260,10 @@ func (s *Server) handleListTools(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	refsByTool := s.engine.CollectToolJobReferences()
 	buildEntry := func(t core.ToolMeta, hasMeta bool) map[string]any {
 		flags := s.engine.ToolFileFlags(t.ID)
-		return map[string]any{
+		entry := map[string]any{
 			"id":                  t.ID,
 			"function_name":       core.CustomToolFunctionName(t.ID),
 			"name":                t.Name,
@@ -281,6 +283,10 @@ func (s *Server) handleListTools(w http.ResponseWriter, _ *http.Request) {
 			"has_prev":            flags.HasPrev,
 			"has_last_run_log":    flags.HasLastRunLog,
 		}
+		if refs := refsByTool[t.ID]; len(refs) > 0 {
+			entry["referenced_by_jobs"] = refs
+		}
+		return entry
 	}
 	items := make([]map[string]any, 0, len(tools)+len(draftTools))
 	for _, t := range tools {
@@ -376,11 +382,14 @@ func (s *Server) handleDeleteTool(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.engine.DeleteTool(r.Context(), toolID, "dashboard"); err != nil {
-		if errors.Is(err, core.ErrToolNotFound) || errors.Is(err, os.ErrNotExist) {
+		switch {
+		case errors.Is(err, core.ErrToolNotFound), errors.Is(err, os.ErrNotExist):
 			writeError(w, http.StatusNotFound, err.Error())
-			return
+		case errors.Is(err, core.ErrToolInUse):
+			writeError(w, http.StatusConflict, err.Error())
+		default:
+			writeError(w, http.StatusBadRequest, err.Error())
 		}
-		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{

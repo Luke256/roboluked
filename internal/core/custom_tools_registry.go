@@ -64,7 +64,7 @@ func registerCustomToolManagementTools(reg *ToolRegistry, eng *Engine) {
 			"properties": map[string]any{
 				"tool_id":      map[string]any{"type": "string", "description": "Custom tool ID matching ^[a-z][a-z0-9_]{0,47}$ (without 'tool_' prefix)"},
 				"meta":         map[string]any{"type": "object", "description": "Optional meta.draft.json object or partial patch (name, description, status, parameters JSON Schema object, accepts_attachments, stores [{name, mode:'ro'|'rw'}], env_keys, timeout_seconds)"},
-				"script":       map[string]any{"type": "string", "description": "Optional PEP 723 Python script for script.draft.py. Reads JSON from sys.stdin ({args, context:{dry_run, attachments, stores}}) — declared meta.env_keys secrets are injected via os.environ — and prints a single JSON object to stdout."},
+				"script":       map[string]any{"type": "string", "description": "Optional PEP 723 Python script for script.draft.py. Use `import roboluke` (standard-library SDK: args(), context(), is_dry_run(), open_store(name), attachments(), log(...), emit({...})) or sys.stdin/stdout JSON directly — declared meta.env_keys secrets are injected via os.environ — and print a single JSON object to stdout."},
 				"replace_meta": map[string]any{"type": "boolean", "description": "If true, replace meta.draft.json instead of merging into existing tool metadata (default false)"},
 			},
 			"required": []string{"tool_id"},
@@ -255,6 +255,7 @@ func toolListCustomTools(eng *Engine) (map[string]any, error) {
 		return nil, err
 	}
 
+	refsByTool := eng.CollectToolJobReferences()
 	items := make([]map[string]any, 0, len(entries))
 	for _, e := range entries {
 		if !e.IsDir() {
@@ -279,7 +280,7 @@ func toolListCustomTools(eng *Engine) (map[string]any, error) {
 		} else {
 			meta = ToolMeta{ID: e.Name(), Status: ToolStatusDraft}
 		}
-		items = append(items, map[string]any{
+		item := map[string]any{
 			"id":                  meta.ID,
 			"function_name":       CustomToolFunctionName(meta.ID),
 			"name":                meta.Name,
@@ -291,7 +292,11 @@ func toolListCustomTools(eng *Engine) (map[string]any, error) {
 			"env_keys":            meta.EnvKeys,
 			"timeout_seconds":     meta.TimeoutSeconds,
 			"has_draft":           hasDraft,
-		})
+		}
+		if refs := refsByTool[meta.ID]; len(refs) > 0 {
+			item["referenced_by_jobs"] = refs
+		}
+		items = append(items, item)
 	}
 	sort.Slice(items, func(i, j int) bool {
 		return fmt.Sprint(items[i]["id"]) < fmt.Sprint(items[j]["id"])
@@ -326,6 +331,9 @@ func toolReadCustomTool(eng *Engine, toolID string) (map[string]any, error) {
 	}
 	if b, err := os.ReadFile(filepath.Join(dir, "last_run.log")); err == nil {
 		out["last_run_log"] = truncateRunes(string(b), 4000)
+	}
+	if refs := eng.ToolJobReferences(toolID); len(refs) > 0 {
+		out["referenced_by_jobs"] = refs
 	}
 	return redactToolOutput(eng, out), nil
 }
@@ -464,27 +472,30 @@ func validateCustomToolScript(acceptsAttachments bool, stores []StoreAccess, scr
 	for _, badEnv := range nonexistentJobEnvVars {
 		if strings.Contains(script, badEnv) {
 			return fmt.Errorf(
-				"script references non-existent environment variable %q; roboluked passes args, context, attachments, and stores via sys.stdin JSON: payload = json.load(sys.stdin); args = payload.get('args', {}); ctx = payload.get('context', {})",
+				"script references non-existent environment variable %q; use `import roboluke` (roboluke.args(), roboluke.context(), roboluke.open_store(name), roboluke.attachments()) or read sys.stdin JSON",
 				badEnv,
 			)
 		}
 	}
+	if _, hasToolCall := extractCalledToolIDs(script); hasToolCall {
+		return errors.New("custom tools cannot invoke roboluke.call_tool(...); only jobs with meta.allowed_tools may call custom tools")
+	}
 	if !acceptsAttachments && scriptReferencesContextAttachments(script) {
-		return errors.New("script reads context['attachments'], but meta.accepts_attachments is false; set meta.accepts_attachments: true if this tool should receive cached attachments")
+		return errors.New("script reads attachments, but meta.accepts_attachments is false; set meta.accepts_attachments: true if this tool should receive cached attachments")
 	}
 	if acceptsAttachments {
-		if !strings.Contains(script, "stdin") {
-			return errors.New("tool sets accepts_attachments=true, but script does not read sys.stdin; read input via `payload = json.load(sys.stdin)` and use `payload['context'].get('attachments', [])`")
+		if !scriptReadsInput(script) {
+			return errors.New("tool sets accepts_attachments=true, but script does not read input; use `import roboluke` (roboluke.attachments()) or `json.load(sys.stdin)`")
 		}
-		if !strings.Contains(script, "dry_run") {
-			return errors.New("tool sets accepts_attachments=true, but script does not check context['dry_run']; during dry_run attachments are not mounted (available=False), so handle `payload['context'].get('dry_run')` cleanly")
+		if !scriptChecksDryRun(script) {
+			return errors.New("tool sets accepts_attachments=true, but script does not check dry_run; during dry_run attachments are not mounted (available=False), so handle `roboluke.is_dry_run()` (or `context.get('dry_run')`) cleanly")
 		}
 	}
 	if len(stores) == 0 && scriptReferencesContextStores(script) {
-		return errors.New("script reads context['stores'], but meta.stores is empty; declare top-level meta.stores: [{\"name\":\"...\",\"mode\":\"ro\"|\"rw\"}] so roboluked mounts the SQLite store")
+		return errors.New("script reads stores, but meta.stores is empty; declare top-level meta.stores: [{\"name\":\"...\",\"mode\":\"ro\"|\"rw\"}] so roboluked mounts the SQLite store")
 	}
-	if len(stores) > 0 && !strings.Contains(script, "stdin") {
-		return errors.New("tool declares stores, but script does not read sys.stdin; read input via `payload = json.load(sys.stdin)` and use `payload['context']['stores'][name]['path']`")
+	if len(stores) > 0 && !scriptReadsInput(script) {
+		return errors.New("tool declares stores, but script does not read input; use `import roboluke` (roboluke.open_store(name)) or `json.load(sys.stdin)`")
 	}
 	return nil
 }

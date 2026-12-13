@@ -232,6 +232,7 @@ runner:
   min_next_run_seconds: 60          # next_run の最短間隔下限
   fallback_retry_minutes: 60        # 自己スケジュール型ジョブ異常終了時の再予約間隔
   max_event_depth: 3                # emit_events の連鎖ループ防止
+  max_tool_calls_per_job: 16        # 1 ジョブ実行あたりのカスタムツール呼び出し回数上限
   sandbox_user: "runner"            # Linux root 実行時にスクリプト子プロセスを降格する非特権ユーザー（空文字で無効）
 
 attachments:
@@ -274,6 +275,7 @@ agent_trace:
   "env_keys": ["WEATHER_API_KEY"],
   "attachment_ids": [],
   "allowed_channels": ["discord_main", "traq_times"],
+  "allowed_tools": ["weather_fetch"],
   "model_profile": "strong_flex",
   "timeout_seconds": 30,
   "max_consecutive_failures": 3,
@@ -288,6 +290,7 @@ agent_trace:
 ```
 
 * `allowed_channels`（任意）: 指定した論理チャンネル以外への通知要求をブロックし、`system_log_channel` へ警告通知する。
+* `allowed_tools`（任意）: このジョブから `roboluke.call_tool(...)` で呼び出しを許可する承認済みカスタムツール ID の配列。宣言がある場合のみ実行ごとの使い捨てローカルツールブリッジを起動し、ジョブと宣言ツールの `rw` ストアロックを和集合で一括取得してデッドロックを防止する。参照中のカスタムツールは削除できない（参照チェック付き）。
 * `model_profile`（任意）: `mode: "agent"` で起動する際に `llm.routes.auto_job` の代わりに使う名前付きモデルプロファイル（`llm.models` に定義済みであること）。
 * `attachment_ids`（任意）: ジョブが参照するキャッシュ済み添付ファイル ID 配列。`dry_run` では実ファイルを渡さず、承認後の本番実行時のみ `runTmpDir/attachments/` へ使い捨てコピーを配置して `context.attachments` で渡す。
 
@@ -359,11 +362,13 @@ Agent が対話・自律処理中に直接呼び出せる再利用可能な Pyth
 ジョブ（`RunScript`）とカスタムツール（`RunToolScript`）は共通の `runPythonSandbox` 経由で `uv run --no-project --quiet <script>` を実行する。
 
 ### 入力（Core → スクリプト）
+* **共通 Python SDK（`roboluke` モジュール）:** ジョブ・カスタムツール共通で標準ライブラリのみの極小モジュール `roboluke.py` を `runTmpDir/_sdk/` へ配置し `PYTHONPATH` で自動注入する（PEP 723 `dependencies = []` のまま利用可、従来の直接 `sys.stdin` / `print(json.dumps(...))` とも完全互換）。提供関数: `load_input()`, `args()`, `context()`, `is_dry_run()`, `stores()`, `open_store(name)`, `attachments()`, `allowed_tools()`, `call_tool(tool_id, args)`（ジョブ専用・失敗時 `ToolCallError`）, `log(...)`（stderr）, `emit({...})`（stdout JSON）。
 * **環境変数（ホワイトリスト方式）:** 親プロセス（Core）の環境変数は継承しない。以下のみ渡す。
-  * 最小実行環境: `PATH`, `TZ`, `UV_CACHE_DIR`, `UV_PYTHON_INSTALL_DIR`（`<uv_cache_dir>/python`）, `HOME`（実行ごとの一時ディレクトリ）
+  * 最小実行環境: `PATH`, `PYTHONPATH`（`runTmpDir/_sdk`）, `TZ`, `UV_CACHE_DIR`, `UV_PYTHON_INSTALL_DIR`（`<uv_cache_dir>/python`）, `HOME`（実行ごとの一時ディレクトリ）
   * Windows のみ追加: `USERPROFILE`, `TEMP`, `TMP`, `SYSTEMROOT`
-  * Core 自動注入: ジョブは `JOB_ID`、カスタムツールは `TOOL_ID`
+  * Core 自動注入: ジョブは `JOB_ID`、カスタムツールは `TOOL_ID`。`meta.allowed_tools` を宣言したジョブのみ使い捨てツールブリッジ用の `ROBOLUKE_TOOL_BRIDGE_URL` / `ROBOLUKE_TOOL_BRIDGE_TOKEN`（32B ランダムワンタイム Bearer トークン）を注入
   * 許可シークレット: `meta.json` の `env_keys` に列挙されたキーのみ `job_secrets.env` から抽出して注入（予約済みシステム変数名は拒否）
+* **ジョブからのカスタムツール呼び出し（ローカルツールブリッジ）:** `meta.allowed_tools` が非空のジョブ実行中のみ `127.0.0.1:0` で一時 HTTP サーバー（`POST /v1/tools/{tool_id}`、リクエストは `{"args": {...}}` のみ）を起動する。定数時間 Bearer 認証・`allowed_tools` 認可・`status == active` 確認・回数上限（`runner.max_tool_calls_per_job`）・出力リダクション（ツール側シークレット隔離）を強制し、`dry_run` はツール側へも自動伝播する。カスタムツール実行時はブリッジを起動しないため再帰呼び出しは不可（ジョブ → ツールの 1 段固定）。
 * **OS ユーザー隔離（Linux / Docker 本番）:** Core が `root` で起動し `runner.sandbox_user`（既定 `"runner"`、コンテナ内 UID/GID `10001`）が存在する場合、`uv run` 子プロセスのみ `SysProcAttr.Credential` で非特権 UID/GID へ降格する。起動時に `data/` 配下の `other` 権限（`o-rwx`）のみを落とし、さらに `jobs/`・`tools/`・`stores/`・`data/` 配下のファイル作成・アトミック上書き時はマウント元の非 root 所有者（例: Arcane の `1000:1000`）を自動継承するため、ホスト・Arcane からの読み書きを保ったまま子プロセスから `/proc/1/environ`・`core.db`・`job_secrets.env`・`attachments/`・スクリプト改ざんを OS 権限で遮断する（コンテナに `user:` を指定して非 root 起動した場合は UID 降格が無効化され、起動ログに理由が出力される）。`jobs/<id>/`・`tools/<id>/` は常に読み取り・通過のみ（書込不可）とし、本番 `mode: "rw"` 宣言された `stores/<name>/` のみ `runner` グループ書込可（`0770` / `0660`）にする。
 * **作業ディレクトリ:** すべてのジョブ・カスタムツールで常に実行ごとの使い捨て一時ディレクトリ（`runTmpDir`）。
 * **名前付きデータストア（`stores`）のマウントと保護:**
@@ -387,7 +392,8 @@ Agent が対話・自律処理中に直接呼び出せる再利用可能な Pyth
         "attachments": [],
         "stores": {
           "weather_log": { "path": "/app/stores/weather_log/data.db", "mode": "rw", "exists": true }
-        }
+        },
+        "allowed_tools": ["weather_fetch"]
       }
     }
     ```

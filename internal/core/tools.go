@@ -133,8 +133,8 @@ func NewStandardToolRegistry(eng *Engine, httpClient *http.Client, fetchMaxChars
 			"type": "object",
 			"properties": map[string]any{
 				"job_id":       map[string]any{"type": "string", "description": "Job ID (safe directory name)"},
-				"meta":         map[string]any{"type": "object", "description": "Optional meta.draft.json object or partial patch (name, description, status, triggers [{type:'once'|'schedule'|'event', after, at, on_approve, expr, name}], args, stores [{name, mode:'ro'|'rw'}], env_keys, attachment_ids, allowed_channels, model_profile, timeout_seconds, max_consecutive_failures)"},
-				"script":       map[string]any{"type": "string", "description": "Optional PEP 723 Python script for script.draft.py. Reads JSON input from sys.stdin ({args, context:{trigger, dry_run, attachments, stores}}) — NOT env vars (only declared meta.env_keys secrets are injected via os.environ); stdout must print a single JSON object (include notify:true to send notifications)."},
+				"meta":         map[string]any{"type": "object", "description": "Optional meta.draft.json object or partial patch (name, description, status, triggers [{type:'once'|'schedule'|'event', after, at, on_approve, expr, name}], args, stores [{name, mode:'ro'|'rw'}], env_keys, attachment_ids, allowed_channels, allowed_tools, model_profile, timeout_seconds, max_consecutive_failures)"},
+				"script":       map[string]any{"type": "string", "description": "Optional PEP 723 Python script for script.draft.py. Use `import roboluke` (standard-library SDK: args(), context(), is_dry_run(), open_store(name), attachments(), call_tool(tool_id, args), log(...), emit({...})) or sys.stdin/stdout JSON directly. Only declared meta.env_keys secrets are injected via os.environ; stdout must print a single JSON object (include notify:true to send notifications)."},
 				"replace_meta": map[string]any{"type": "boolean", "description": "If true, replace meta.draft.json instead of merging into existing job metadata (default false)"},
 			},
 			"required": []string{"job_id"},

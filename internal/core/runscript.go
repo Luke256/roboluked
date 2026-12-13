@@ -45,6 +45,7 @@ type RunScriptInput struct {
 	UseDraft     bool
 	ArgsOverride map[string]any
 	Attachments  []ScriptAttachment
+	ToolBridge   *ToolBridgeConfig
 }
 
 // ScriptInput is the JSON document passed to the script on stdin.
@@ -61,6 +62,7 @@ type ScriptContext struct {
 	DryRun       bool                        `json:"dry_run"`
 	Attachments  []ScriptAttachment          `json:"attachments,omitempty"`
 	Stores       map[string]ScriptStoreMount `json:"stores,omitempty"`
+	AllowedTools []string                    `json:"allowed_tools,omitempty"`
 }
 
 // MemoryNote represents an optional TTL memory emitted by a job script.
@@ -105,6 +107,7 @@ type RunScriptResult struct {
 	TimedOut        bool
 	StdoutTruncated bool
 	StderrTruncated bool
+	ToolCalls       []ToolCallTrace
 }
 
 // RunToolInput specifies invocation parameters for RunToolScript.
@@ -150,6 +153,7 @@ type sandboxSpec struct {
 	timeoutSec  int
 	dryRun      bool
 	attachments []ScriptAttachment
+	toolBridge  *ToolBridgeConfig
 	buildStdin  func(stagedAtts []ScriptAttachment, stagedStores map[string]ScriptStoreMount) ([]byte, error)
 }
 
@@ -189,6 +193,11 @@ func RunScript(ctx context.Context, cfg *config.Config, job JobMeta, input RunSc
 		args = map[string]any{}
 	}
 
+	allowedTools, err := ValidateAllowedTools(job.AllowedTools)
+	if err != nil {
+		return RunScriptResult{}, err
+	}
+
 	sres, runErr := runPythonSandbox(ctx, cfg, sandboxSpec{
 		workDir:     jobDir,
 		scriptPath:  scriptPath,
@@ -199,6 +208,7 @@ func RunScript(ctx context.Context, cfg *config.Config, job JobMeta, input RunSc
 		timeoutSec:  job.TimeoutSeconds,
 		dryRun:      input.DryRun,
 		attachments: input.Attachments,
+		toolBridge:  input.ToolBridge,
 		buildStdin: func(stagedAtts []ScriptAttachment, stagedStores map[string]ScriptStoreMount) ([]byte, error) {
 			return json.Marshal(ScriptInput{
 				Args: args,
@@ -209,6 +219,7 @@ func RunScript(ctx context.Context, cfg *config.Config, job JobMeta, input RunSc
 					DryRun:       input.DryRun,
 					Attachments:  stagedAtts,
 					Stores:       stagedStores,
+					AllowedTools: allowedTools,
 				},
 			})
 		},
@@ -350,12 +361,17 @@ func runPythonSandbox(ctx context.Context, cfg *config.Config, spec sandboxSpec)
 		return sandboxResult{}, fmt.Errorf("create isolated home dir: %w", err)
 	}
 
+	sdkDir, err := stagePythonSDK(runTmpDir)
+	if err != nil {
+		return sandboxResult{}, err
+	}
+
 	ctxStores, rwStoreDirs, err := stageScriptStores(ctx, cfg, runTmpDir, spec.dryRun, spec.stores)
 	if err != nil {
 		return sandboxResult{}, err
 	}
 
-	env, err := buildWhitelistedEnv(cfg, spec.idEnvName, spec.idValue, spec.envKeys, homeDir, runTmpDir, uvCacheDir)
+	env, err := buildWhitelistedEnv(cfg, spec.idEnvName, spec.idValue, spec.envKeys, homeDir, runTmpDir, uvCacheDir, sdkDir, spec.toolBridge)
 	if err != nil {
 		return sandboxResult{}, err
 	}
@@ -443,7 +459,7 @@ func runPythonSandbox(ctx context.Context, cfg *config.Config, spec sandboxSpec)
 	return res, nil
 }
 
-func buildWhitelistedEnv(cfg *config.Config, idEnvName, idValue string, envKeys []string, homeDir, runTmpDir, uvCacheDir string) ([]string, error) {
+func buildWhitelistedEnv(cfg *config.Config, idEnvName, idValue string, envKeys []string, homeDir, runTmpDir, uvCacheDir, sdkDir string, toolBridge *ToolBridgeConfig) ([]string, error) {
 	tz := cfg.Timezone
 	if strings.TrimSpace(tz) == "" {
 		tz = "UTC"
@@ -452,11 +468,20 @@ func buildWhitelistedEnv(cfg *config.Config, idEnvName, idValue string, envKeys 
 	// Strictly whitelist minimal runtime variables; never inherit os.Environ().
 	env := []string{
 		"PATH=" + os.Getenv("PATH"),
+		"PYTHONPATH=" + sdkDir,
+		"PYTHONUTF8=1",
+		"PYTHONIOENCODING=utf-8",
 		"UV_PYTHON_INSTALL_DIR=" + filepath.Join(uvCacheDir, "python"),
 		"TZ=" + tz,
 		"UV_CACHE_DIR=" + uvCacheDir,
 		"HOME=" + homeDir,
 		idEnvName + "=" + idValue,
+	}
+	if toolBridge != nil && strings.TrimSpace(toolBridge.URL) != "" && strings.TrimSpace(toolBridge.Token) != "" {
+		env = append(env,
+			"ROBOLUKE_TOOL_BRIDGE_URL="+toolBridge.URL,
+			"ROBOLUKE_TOOL_BRIDGE_TOKEN="+toolBridge.Token,
+		)
 	}
 
 	if runtime.GOOS == "windows" {
