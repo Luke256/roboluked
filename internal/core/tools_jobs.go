@@ -198,9 +198,15 @@ func toolDryRun(ctx context.Context, eng *Engine, args map[string]any) (map[stri
 		hasEffectiveJob = true
 	}
 
+	eventName := stringArg(args, "event_name")
+	trigger := "manual"
+	if eventName != "" {
+		trigger = "event"
+	}
+
 	res, runErr := eng.DryRunJob(ctx, jobID, RunScriptInput{
-		Trigger:      "manual",
-		EventName:    stringArg(args, "event_name"),
+		Trigger:      trigger,
+		EventName:    eventName,
 		EventPayload: args["event_payload"],
 		DryRun:       true,
 		UseDraft:     useDraft,
@@ -232,8 +238,8 @@ func toolDryRun(ctx context.Context, eng *Engine, args map[string]any) (map[stri
 		out["stdin_input"] = ScriptInput{
 			Args: stdinArgs,
 			Context: ScriptContext{
-				Trigger:      "manual",
-				EventName:    stringArg(args, "event_name"),
+				Trigger:      trigger,
+				EventName:    eventName,
 				EventPayload: args["event_payload"],
 				DryRun:       true,
 				Attachments:  dryAtts,

@@ -171,6 +171,21 @@ func TestWebhookServerAuthEventAndDebounce(t *testing.T) {
 	if rec.Code != http.StatusTooManyRequests {
 		t.Fatalf("duplicate event status = %d, want 429", rec.Code)
 	}
+
+	// 6. Reserved system.* event names -> 403 Forbidden (spoofing prevention).
+	for _, target := range []string{"/events/system.approval.approved", "/events/SYSTEM.engine.started"} {
+		rec = doReq(http.MethodPost, target, `{"request_id":"fake"}`, map[string]string{
+			"Authorization": "Bearer super-secret-token",
+		})
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("reserved event %s status = %d, want 403", target, rec.Code)
+		}
+		var errBody map[string]any
+		_ = json.NewDecoder(rec.Body).Decode(&errBody)
+		if errBody["status"] != "reserved_event_name" {
+			t.Fatalf("reserved event %s body = %v, want status=reserved_event_name", target, errBody)
+		}
+	}
 }
 
 func TestNewServerRejectsEmptyToken(t *testing.T) {

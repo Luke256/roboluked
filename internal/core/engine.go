@@ -22,11 +22,25 @@ var defaultAutoJobRetryDelays = []time.Duration{
 	30 * time.Minute,
 }
 
+const (
+	SystemEventPrefix            = "system."
+	SystemEventEngineStarted     = "system.engine.started"
+	SystemEventApprovalRequested = "system.approval.requested"
+	SystemEventApprovalApproved  = "system.approval.approved"
+	SystemEventApprovalRejected  = "system.approval.rejected"
+)
+
 var (
 	ErrJobAlreadyRunning     = errors.New("job is already running")
 	ErrEventDebounced        = errors.New("event debounced")
 	ErrMaxEventDepthExceeded = errors.New("max_event_depth exceeded")
+	ErrReservedEventName     = errors.New("event name uses reserved system. prefix")
 )
+
+// IsReservedSystemEvent reports whether eventName uses the engine-reserved "system." prefix.
+func IsReservedSystemEvent(eventName string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(eventName)), SystemEventPrefix)
+}
 
 type eventDepthKey struct{}
 
@@ -346,6 +360,10 @@ func (e *Engine) Start(ctx context.Context) error {
 		e.scheduler.Stop()
 		return err
 	}
+	e.emitSystemEvent(runCtx, SystemEventEngineStarted, map[string]any{
+		"started_at": e.now().In(e.loc).Format(time.RFC3339),
+		"timezone":   e.cfg.Timezone,
+	})
 	return nil
 }
 
@@ -530,14 +548,22 @@ func (e *Engine) RequestApproval(ctx context.Context, jobID, summary, payloadJSO
 	if err != nil {
 		return db.Approval{}, err
 	}
-	if err := e.dispatcher.DispatchApprovalRequest(ctx, ApprovalPrompt{
+	dispatchErr := e.dispatcher.DispatchApprovalRequest(ctx, ApprovalPrompt{
 		RequestID: approval.RequestID,
 		JobID:     approval.JobID,
 		Channel:   e.cfg.ApprovalNotificationChannel(),
 		Summary:   approval.Summary,
 		Payload:   approval.PayloadJSON,
-	}); err != nil {
-		return approval, err
+	})
+	e.emitSystemEvent(ctx, SystemEventApprovalRequested, map[string]any{
+		"request_id":   approval.RequestID,
+		"kind":         "job",
+		"target_id":    approval.JobID,
+		"summary":      redactStringWithSecrets(approval.Summary, e.redactionSecrets()),
+		"requested_at": approval.CreatedAt.In(e.loc).Format(time.RFC3339),
+	})
+	if dispatchErr != nil {
+		return approval, dispatchErr
 	}
 	return approval, nil
 }
@@ -557,6 +583,21 @@ func (e *Engine) Approve(ctx context.Context, requestID, resolvedBy string) (Job
 	log.Printf("engine: approved request %q by %s -> promoted job %q (status=%s triggers=%q)",
 		requestID, resolvedBy, meta.ID, meta.Status, FormatTriggersSummary(meta.Triggers))
 	e.scheduler.SyncJob(meta)
+	var summary string
+	if e.db != nil {
+		if ap, apErr := e.db.GetApproval(ctx, requestID); apErr == nil {
+			summary = redactStringWithSecrets(ap.Summary, e.redactionSecrets())
+		}
+	}
+	e.emitSystemEvent(ctx, SystemEventApprovalApproved, map[string]any{
+		"request_id":  requestID,
+		"kind":        "job",
+		"target_id":   meta.ID,
+		"name":        meta.Name,
+		"summary":     summary,
+		"resolved_by": resolvedBy,
+		"resolved_at": e.now().In(e.loc).Format(time.RFC3339),
+	})
 	return meta, nil
 }
 
@@ -582,6 +623,15 @@ func (e *Engine) ApproveRequest(ctx context.Context, requestID, resolvedBy strin
 		}
 		log.Printf("engine: approved tool request %q by %s -> promoted tool %q (status=%s accepts_attachments=%t)",
 			requestID, resolvedBy, meta.ID, meta.Status, meta.AcceptsAttachments)
+		e.emitSystemEvent(ctx, SystemEventApprovalApproved, map[string]any{
+			"request_id":  requestID,
+			"kind":        "tool",
+			"target_id":   meta.ID,
+			"name":        meta.Name,
+			"summary":     redactStringWithSecrets(ap.Summary, e.redactionSecrets()),
+			"resolved_by": resolvedBy,
+			"resolved_at": e.now().In(e.loc).Format(time.RFC3339),
+		})
 		return ApprovalResult{
 			Kind: "tool",
 			ID:   meta.ID,
@@ -607,14 +657,22 @@ func (e *Engine) RequestToolApproval(ctx context.Context, toolID, summary, paylo
 	if err != nil {
 		return db.Approval{}, err
 	}
-	if err := e.dispatcher.DispatchApprovalRequest(ctx, ApprovalPrompt{
+	dispatchErr := e.dispatcher.DispatchApprovalRequest(ctx, ApprovalPrompt{
 		RequestID: approval.RequestID,
 		JobID:     approval.JobID,
 		Channel:   e.cfg.ApprovalNotificationChannel(),
 		Summary:   approval.Summary,
 		Payload:   approval.PayloadJSON,
-	}); err != nil {
-		return approval, err
+	})
+	e.emitSystemEvent(ctx, SystemEventApprovalRequested, map[string]any{
+		"request_id":   approval.RequestID,
+		"kind":         "tool",
+		"target_id":    toolID,
+		"summary":      redactStringWithSecrets(approval.Summary, e.redactionSecrets()),
+		"requested_at": approval.CreatedAt.In(e.loc).Format(time.RFC3339),
+	})
+	if dispatchErr != nil {
+		return approval, dispatchErr
 	}
 	return approval, nil
 }
@@ -735,7 +793,25 @@ func (e *Engine) ExecuteCustomTool(ctx context.Context, toolID string, args map[
 
 // Reject atomically rejects a pending approval request.
 func (e *Engine) Reject(ctx context.Context, requestID, resolvedBy string) (db.Approval, error) {
-	return e.jobs.RejectApproval(ctx, requestID, resolvedBy)
+	app, err := e.jobs.RejectApproval(ctx, requestID, resolvedBy)
+	if err != nil {
+		return db.Approval{}, err
+	}
+	kind := "job"
+	targetID := app.JobID
+	if toolID, isTool := ParseToolApprovalTarget(app.JobID); isTool {
+		kind = "tool"
+		targetID = toolID
+	}
+	e.emitSystemEvent(ctx, SystemEventApprovalRejected, map[string]any{
+		"request_id":  app.RequestID,
+		"kind":        kind,
+		"target_id":   targetID,
+		"summary":     redactStringWithSecrets(app.Summary, e.redactionSecrets()),
+		"resolved_by": resolvedBy,
+		"resolved_at": e.now().In(e.loc).Format(time.RFC3339),
+	})
+	return app, nil
 }
 
 // DiscardDraft removes saved draft files for jobID and marks its pending approvals as revised.
@@ -841,10 +917,30 @@ func (e *Engine) DryRunJob(ctx context.Context, jobID string, input RunScriptInp
 	return e.runner(ctx, e.cfg, job, input)
 }
 
-// EmitEvent dispatches an event through debounce and max_event_depth guards, then
-// asynchronously executes all active jobs subscribed to eventName.
+// EmitEvent dispatches an external or job-emitted event through reserved-prefix, debounce,
+// and max_event_depth guards, then asynchronously executes all active jobs subscribed to eventName.
 // Both Webhook (/events/:name) and job emit_events use this single path.
 func (e *Engine) EmitEvent(ctx context.Context, eventName string, payload any) ([]string, error) {
+	eventName = strings.TrimSpace(eventName)
+	if eventName == "" {
+		return nil, errors.New("event name must not be empty")
+	}
+	if IsReservedSystemEvent(eventName) {
+		return nil, fmt.Errorf("%w: %s", ErrReservedEventName, eventName)
+	}
+	return e.emitEventInternal(ctx, eventName, payload, true)
+}
+
+// emitSystemEvent dispatches an internal engine lifecycle event (under the reserved "system."
+// prefix), bypassing webhook debounce while still enforcing max_event_depth and per-job
+// concurrent execution guards.
+func (e *Engine) emitSystemEvent(ctx context.Context, eventName string, payload map[string]any) {
+	if _, err := e.emitEventInternal(ctx, eventName, payload, false); err != nil {
+		log.Printf("engine: system event %q failed: %v", eventName, err)
+	}
+}
+
+func (e *Engine) emitEventInternal(ctx context.Context, eventName string, payload any, applyDebounce bool) ([]string, error) {
 	eventName = strings.TrimSpace(eventName)
 	if eventName == "" {
 		return nil, errors.New("event name must not be empty")
@@ -859,17 +955,19 @@ func (e *Engine) EmitEvent(ctx context.Context, eventName string, payload any) (
 		return nil, fmt.Errorf("%w: event %q at depth %d (limit %d)", ErrMaxEventDepthExceeded, eventName, depth, maxDepth)
 	}
 
-	now := e.now()
-	debounceSec := e.cfg.Webhook.EventDebounceSeconds
-	if debounceSec > 0 {
-		e.eventMu.Lock()
-		last, exists := e.lastEventAt[eventName]
-		if exists && now.Sub(last) < time.Duration(debounceSec)*time.Second {
+	if applyDebounce {
+		now := e.now()
+		debounceSec := e.cfg.Webhook.EventDebounceSeconds
+		if debounceSec > 0 {
+			e.eventMu.Lock()
+			last, exists := e.lastEventAt[eventName]
+			if exists && now.Sub(last) < time.Duration(debounceSec)*time.Second {
+				e.eventMu.Unlock()
+				return nil, fmt.Errorf("%w: %s", ErrEventDebounced, eventName)
+			}
+			e.lastEventAt[eventName] = now
 			e.eventMu.Unlock()
-			return nil, fmt.Errorf("%w: %s", ErrEventDebounced, eventName)
 		}
-		e.lastEventAt[eventName] = now
-		e.eventMu.Unlock()
 	}
 
 	allJobs, err := e.jobs.ListJobs()
@@ -888,7 +986,9 @@ func (e *Engine) EmitEvent(ctx context.Context, eventName string, payload any) (
 	}
 
 	triggered := make([]string, 0, len(matched))
-	baseCtx := WithEventDepth(e.baseContext(), depth)
+	// Increment event depth for downstream executions so both emit_events and any
+	// system events triggered indirectly by subscriber jobs remain bounded by max_event_depth.
+	baseCtx := WithEventDepth(e.baseContext(), depth+1)
 	for _, job := range matched {
 		triggered = append(triggered, job.ID)
 		jobID := job.ID
@@ -1315,11 +1415,11 @@ func (e *Engine) finalizeJobSuccess(
 			job.ID, triggerType, durationMS, mode, shouldNotify, notified)
 	}
 
-	// 5. Chain emit_events through Engine.EmitEvent with incremented depth.
+	// 5. Chain emit_events through Engine.EmitEvent (ctx already carries the incremented depth
+	// when this job itself was triggered by an event).
 	if len(out.EmitEvents) > 0 {
-		nextDepthCtx := WithEventDepth(ctx, EventDepth(ctx)+1)
 		for _, ev := range out.EmitEvents {
-			if _, err := e.EmitEvent(nextDepthCtx, ev.Name, ev.Payload); err != nil {
+			if _, err := e.EmitEvent(ctx, ev.Name, ev.Payload); err != nil {
 				log.Printf("engine: emit_events from %q (%q): %v", job.ID, ev.Name, err)
 			}
 		}

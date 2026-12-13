@@ -302,7 +302,12 @@ agent_trace:
 * **`schedule`**: `expr` に 5 フィールド cron 式（`"0 7 * * *"`）、ディスクリプタ（`@daily` 等）、またはインターバル（`"@every 30m"`）を指定。
 * **`once`**: 登録時は `after`（例: `"30m"`）、`at`（RFC3339）、または `on_approve: true`（承認直後に即時実行）のいずれか 1 つを指定し、本番昇格時に必ず絶対時刻 `at` へ変換して記録する。`once` のみのジョブは実行成功後にディレクトリごと自動削除される（実行履歴は `core.db` の `job_runs` / `messages` に残り、失敗時のみ原因確認・修正のため保持）。
   * **再起動時の期限切れ `once`:** 予定時刻を過ぎていた場合、遅延 1 時間以内なら即実行、それ以上なら遅延通知を出して自動削除（起動時に既存の `archived` な `once` 専用ジョブも自動掃除）。
-* **`event`**: `name`（例: `"home.arrived"`）を指定。Webhook または他ジョブの `emit_events` で発火。
+* **`event`**: `name`（例: `"home.arrived"` や `"system.approval.approved"`）を指定。Webhook、他ジョブの `emit_events`、またはエンジン内部のシステムイベントで発火。
+  * **エンジン発行システムイベント（`system.*` 予約プレフィックス）:** 外部 Webhook（HTTP 403）およびジョブの `emit_events` からは発行不可（なりすまし防止）。デバウンス対象外で、多重起動時は他イベント同様スキップ、`max_event_depth` で連鎖制限される。
+    * `system.engine.started`: `Engine.Start` 完了時（`started_at`, `timezone`）
+    * `system.approval.requested`: 承認依頼作成時（`request_id`, `kind` (`"job"`/`"tool"`), `target_id`, `summary`, `requested_at`）
+    * `system.approval.approved`: 承認・本番昇格時（`request_id`, `kind`, `target_id`, `name`, `summary`, `resolved_by`, `resolved_at`）
+    * `system.approval.rejected`: 承認却下時（`request_id`, `kind`, `target_id`, `summary`, `resolved_by`, `resolved_at`）
 
 ### ドラフト昇格・破棄・ロールバック
 1. 承認依頼時に `script.draft.py` / `meta.draft.json` の SHA-256 ハッシュと変更サマリを `approvals.payload_json` に保存する。
@@ -496,7 +501,7 @@ type Reply struct {
 
 ### Webhook サーバー（`internal/adapter/webhook`）
 * `GET /healthz`: ヘルスチェック
-* `POST /events/{name}`: 外部イベントを `Engine.EmitEvent` へ投入。`Authorization: Bearer <token>` または `X-Webhook-Token: <token>` による定数時間比較認証が必須（`WEBHOOK_TOKEN` 未設定時は起動拒否）。ボディ上限 1MiB。デバウンス超過・連鎖深度超過は HTTP 429 を返す。
+* `POST /events/{name}`: 外部イベントを `Engine.EmitEvent` へ投入。`Authorization: Bearer <token>` または `X-Webhook-Token: <token>` による定数時間比較認証が必須（`WEBHOOK_TOKEN` 未設定時は起動拒否）。ボディ上限 1MiB。予約済み `system.*` イベント名は HTTP 403、デバウンス超過・連鎖深度超過は HTTP 429 を返す。
 
 ### 管理用ダッシュボード（`internal/adapter/dashboard` + `web/`）
 * Tailscale / LAN 内限定利用を前提とした管理 UI（認証なし、`http.NewCrossOriginProtection()` による CSRF 保護のみ）。

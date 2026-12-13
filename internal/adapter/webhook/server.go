@@ -126,6 +126,12 @@ func (s *Server) handleEvent(w http.ResponseWriter, r *http.Request) {
 	triggered, err := s.emitter.EmitEvent(r.Context(), name, payload)
 	if err != nil {
 		switch {
+		case errors.Is(err, core.ErrReservedEventName):
+			writeJSON(w, http.StatusForbidden, map[string]any{
+				"status": "reserved_event_name",
+				"event":  name,
+				"error":  "system.* event names are reserved for internal engine events",
+			})
 		case errors.Is(err, core.ErrEventDebounced):
 			writeJSON(w, http.StatusTooManyRequests, map[string]any{
 				"status": "debounced",
