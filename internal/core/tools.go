@@ -112,7 +112,7 @@ func NewStandardToolRegistry(eng *Engine, httpClient *http.Client, fetchMaxChars
 	// 3. list_available_secrets (KEY NAMES ONLY; values are NEVER returned)
 	reg.Register(llm.ToolDef{
 		Name:        "list_available_secrets",
-		Description: "List available secret key names in job_secrets.env that can be referenced in meta.json env_keys. Secret values are never exposed.",
+		Description: "List available secret key names in job_secrets.env that can be referenced in job or custom tool meta.json env_keys (injected via os.environ at runtime). Secret values are never exposed.",
 		Parameters: map[string]any{
 			"type":       "object",
 			"properties": map[string]any{},
@@ -134,7 +134,7 @@ func NewStandardToolRegistry(eng *Engine, httpClient *http.Client, fetchMaxChars
 			"properties": map[string]any{
 				"job_id":       map[string]any{"type": "string", "description": "Job ID (safe directory name)"},
 				"meta":         map[string]any{"type": "object", "description": "Optional meta.draft.json object or partial patch (name, description, status, triggers [{type:'once'|'schedule'|'event', after, at, on_approve, expr, name}], args, stores [{name, mode:'ro'|'rw'}], env_keys, attachment_ids, allowed_channels, model_profile, timeout_seconds, max_consecutive_failures)"},
-				"script":       map[string]any{"type": "string", "description": "Optional PEP 723 Python script for script.draft.py. Reads JSON input from sys.stdin ({args, context:{trigger, dry_run, attachments, stores}}) — NOT env vars; stdout must print a single JSON object (include notify:true to send notifications)."},
+				"script":       map[string]any{"type": "string", "description": "Optional PEP 723 Python script for script.draft.py. Reads JSON input from sys.stdin ({args, context:{trigger, dry_run, attachments, stores}}) — NOT env vars (only declared meta.env_keys secrets are injected via os.environ); stdout must print a single JSON object (include notify:true to send notifications)."},
 				"replace_meta": map[string]any{"type": "boolean", "description": "If true, replace meta.draft.json instead of merging into existing job metadata (default false)"},
 			},
 			"required": []string{"job_id"},

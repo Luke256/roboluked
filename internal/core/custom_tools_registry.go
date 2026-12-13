@@ -64,7 +64,7 @@ func registerCustomToolManagementTools(reg *ToolRegistry, eng *Engine) {
 			"properties": map[string]any{
 				"tool_id":      map[string]any{"type": "string", "description": "Custom tool ID matching ^[a-z][a-z0-9_]{0,47}$ (without 'tool_' prefix)"},
 				"meta":         map[string]any{"type": "object", "description": "Optional meta.draft.json object or partial patch (name, description, status, parameters JSON Schema object, accepts_attachments, stores [{name, mode:'ro'|'rw'}], env_keys, timeout_seconds)"},
-				"script":       map[string]any{"type": "string", "description": "Optional PEP 723 Python script for script.draft.py. Reads JSON from sys.stdin ({args, context:{dry_run, attachments, stores}}) and prints a single JSON object to stdout."},
+				"script":       map[string]any{"type": "string", "description": "Optional PEP 723 Python script for script.draft.py. Reads JSON from sys.stdin ({args, context:{dry_run, attachments, stores}}) — declared meta.env_keys secrets are injected via os.environ — and prints a single JSON object to stdout."},
 				"replace_meta": map[string]any{"type": "boolean", "description": "If true, replace meta.draft.json instead of merging into existing tool metadata (default false)"},
 			},
 			"required": []string{"tool_id"},

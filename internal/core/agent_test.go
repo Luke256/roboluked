@@ -1731,6 +1731,9 @@ func TestPromptAndToolPruningOnEscalationAndAttachments(t *testing.T) {
 	if strings.Contains(fastReq1.SystemPrompt, "## カスタムツール (tools) の作成・活用ルール") {
 		t.Errorf("fast prompt should omit custom tool authoring rules when escalation is available")
 	}
+	if strings.Contains(fastReq1.SystemPrompt, "## シークレット・環境変数 (env_keys) を使うジョブ・ツールのルール") {
+		t.Errorf("fast prompt should omit secret env_keys rules when escalation is available")
+	}
 	if strings.Contains(fastReq1.SystemPrompt, "## 添付ファイルの扱い") {
 		t.Errorf("fast prompt should omit attachment rules when no active attachments exist")
 	}
@@ -1745,8 +1748,11 @@ func TestPromptAndToolPruningOnEscalationAndAttachments(t *testing.T) {
 		}
 	}
 
-	if !strings.Contains(strongReq1.SystemPrompt, "## ジョブ作成・編集ルール") || !strings.Contains(strongReq1.SystemPrompt, "## カスタムツール (tools) の作成・活用ルール") {
-		t.Errorf("strong prompt after escalation must restore job & custom tool authoring rules")
+	if !strings.Contains(strongReq1.SystemPrompt, "## ジョブ作成・編集ルール") ||
+		!strings.Contains(strongReq1.SystemPrompt, "## カスタムツール (tools) の作成・活用ルール") ||
+		!strings.Contains(strongReq1.SystemPrompt, "## シークレット・環境変数 (env_keys) を使うジョブ・ツールのルール") ||
+		!strings.Contains(strongReq1.SystemPrompt, `os.environ["API_KEY"]`) {
+		t.Errorf("strong prompt after escalation must restore job, custom tool, and shared env_keys authoring rules")
 	}
 	if strings.Contains(strongReq1.SystemPrompt, "## 添付ファイルの扱い") {
 		t.Errorf("strong prompt should still omit attachment rules when no active attachments exist")
