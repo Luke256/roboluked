@@ -6,6 +6,7 @@ export function Modal(props: {
   open: boolean;
   title: string;
   onClose: () => void;
+  wide?: boolean;
   footer?: JSX.Element;
   children?: JSX.Element;
 }) {
@@ -25,7 +26,7 @@ export function Modal(props: {
           if (e.target === e.currentTarget) props.onClose();
         }}
       >
-        <div class="modal" role="dialog" aria-modal="true">
+        <div class={["modal", { "modal-wide": props.wide }]} role="dialog" aria-modal="true">
           <div class="modal-header">
             <h3>{props.title}</h3>
             <button

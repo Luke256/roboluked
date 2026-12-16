@@ -108,64 +108,65 @@ export function StoresPage() {
                           <span class="badge badge-warn">未初期化</span>
                         </Show>
                         <Show when={st.description}>
-                          <div class="muted" style={{ "font-size": "12px" }}>
+                          <div class="muted store-desc-clamp" title={st.description}>
                             {st.description}
                           </div>
                         </Show>
                       </td>
-                      <td class="mono" style={{ "font-size": "12px" }}>
+                      <td class="mono" style={{ "font-size": "12px", "max-width": "280px" }}>
                         <Show
                           when={(st.tables?.length ?? 0) > 0}
                           fallback={<span class="dim">—</span>}
                         >
-                          <For each={st.tables.slice(0, 6)}>
-                            {(tbl) => (
-                              <>
-                                <span class="badge">{tbl}</span>{" "}
-                              </>
-                            )}
-                          </For>
-                          <Show when={st.tables.length > 6}>
-                            <span class="dim">+{st.tables.length - 6}</span>
-                          </Show>
+                          <div class="badge-list">
+                            <For each={st.tables.slice(0, 6)}>
+                              {(tbl) => <span class="badge">{tbl}</span>}
+                            </For>
+                            <Show when={st.tables.length > 6}>
+                              <span class="badge">+{st.tables.length - 6}</span>
+                            </Show>
+                          </div>
                         </Show>
                       </td>
                       <td class="mono" style={{ "font-size": "12px", "white-space": "nowrap" }}>
                         <div>{st.exists ? fmtBytes(st.size_bytes) : "—"}</div>
                         <div class="dim">{st.updated_at ? fmtShortTime(st.updated_at) : "—"}</div>
                       </td>
-                      <td class="mono" style={{ "font-size": "12px" }}>
+                      <td class="mono" style={{ "font-size": "12px", "max-width": "320px" }}>
                         <Show
                           when={(st.referenced_by?.length ?? 0) > 0}
                           fallback={<span class="dim">参照なし</span>}
                         >
-                          <For each={st.referenced_by}>
-                            {(ref) => (
-                              <div style={{ "margin-bottom": "2px" }}>
+                          <div class="badge-list">
+                            <For each={st.referenced_by}>
+                              {(ref) => (
                                 <a
                                   href={
                                     ref.kind === "job"
                                       ? `#/jobs/${encodeURIComponent(ref.id)}`
                                       : `#/tools/${encodeURIComponent(ref.id)}`
                                   }
+                                  class="store-ref-chip"
                                 >
-                                  {ref.kind}:{ref.id}
-                                </a>{" "}
-                                <span
-                                  class={[
-                                    "badge",
-                                    ref.mode === "rw" ? "badge-warn" : "badge-accent",
-                                  ]}
-                                >
-                                  {ref.mode}
-                                </span>
-                              </div>
-                            )}
-                          </For>
+                                  <span>
+                                    {ref.kind}:{ref.id}
+                                  </span>
+                                  <span
+                                    class={[
+                                      "store-ref-mode",
+                                      ref.mode === "rw" ? "mode-rw" : "mode-ro",
+                                    ]}
+                                  >
+                                    {ref.mode}
+                                  </span>
+                                </a>
+                              )}
+                            </For>
+                          </div>
                         </Show>
                       </td>
-                      <td>
-                        <div class="actions-row">
+                      <td style={{ "white-space": "nowrap" }}>
+                        <div class="actions-row" style={{ "flex-wrap": "nowrap" }}>
                           <a
                             href={`#/stores/${encodeURIComponent(st.name)}`}
                             class="btn btn-ghost btn-sm"

@@ -245,16 +245,14 @@ export function TracesPage(props: { initialParams: URLSearchParams }) {
                             when={(t.tools_used?.length ?? 0) > 0}
                             fallback={<span class="dim">—</span>}
                           >
-                            <For each={t.tools_used.slice(0, 4)}>
-                              {(name) => (
-                                <>
-                                  <span class="badge">{name}</span>{" "}
-                                </>
-                              )}
-                            </For>
-                            <Show when={t.tools_used.length > 4}>
-                              <span class="badge">+{t.tools_used.length - 4}</span>
-                            </Show>
+                            <div class="badge-list">
+                              <For each={t.tools_used.slice(0, 4)}>
+                                {(name) => <span class="badge">{name}</span>}
+                              </For>
+                              <Show when={t.tools_used.length > 4}>
+                                <span class="badge">+{t.tools_used.length - 4}</span>
+                              </Show>
+                            </div>
                           </Show>
                         </td>
                         <td class="mono" style={{ "white-space": "nowrap" }}>

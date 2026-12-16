@@ -63,11 +63,13 @@ export function fmtJSON(v: unknown): string {
 
 export function statusTone(status: string | null | undefined): string {
   const s = String(status || "").toLowerCase();
-  if (["active", "ok", "reply", "approved", "sent"].includes(s)) return "badge-ok";
-  if (["paused", "pending", "react", "draft", "casual", "revised"].includes(s)) return "badge-warn";
+  if (["active", "ok", "reply", "approved", "sent", "assistant"].includes(s)) return "badge-ok";
+  if (["paused", "pending", "draft", "casual", "revised", "warn", "job_notification"].includes(s))
+    return "badge-warn";
   if (["broken", "error", "rejected", "expired", "failed", "urgent"].includes(s))
     return "badge-danger";
-  if (["chat", "auto_job", "ambient_chat", "llm_wrap", "running"].includes(s))
+  if (["chat", "auto_job", "ambient_chat", "llm_wrap", "running", "user"].includes(s))
     return "badge-accent";
+  if (["react"].includes(s)) return "badge-violet";
   return "";
 }

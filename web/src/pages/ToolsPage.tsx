@@ -139,45 +139,34 @@ export function ToolsPage() {
                         <StatusBadge value={t.status} />
                       </td>
                       <td style={{ "max-width": "340px" }}>{t.description || t.name || "—"}</td>
-                      <td class="mono" style={{ "font-size": "12px" }}>
-                        <Show when={t.accepts_attachments}>
-                          <span class="badge badge-accent">attachments</span>{" "}
-                        </Show>
-                        <For each={t.stores || []}>
-                          {(st) => (
-                            <>
+                      <td class="mono" style={{ "font-size": "12px", "max-width": "300px" }}>
+                        <div class="badge-list">
+                          <Show when={t.accepts_attachments}>
+                            <span class="badge badge-accent">attachments</span>
+                          </Show>
+                          <For each={t.stores || []}>
+                            {(st) => (
                               <a
                                 href={`#/stores/${encodeURIComponent(st.name)}`}
-                                class={[
-                                  "badge",
-                                  st.mode === "rw" ? "badge-warn" : "badge-accent",
-                                ]}
+                                class={["badge", st.mode === "rw" ? "badge-warn" : "badge-accent"]}
                               >
                                 {st.name}:{st.mode}
-                              </a>{" "}
-                            </>
-                          )}
-                        </For>
-                        <For each={t.env_keys || []}>
-                          {(k) => (
-                            <>
-                              <span class="badge">{k}</span>{" "}
-                            </>
-                          )}
-                        </For>
-                        <For each={t.referenced_by_jobs || []}>
-                          {(ref) => (
-                            <>
+                              </a>
+                            )}
+                          </For>
+                          <For each={t.env_keys || []}>{(k) => <span class="badge">{k}</span>}</For>
+                          <For each={t.referenced_by_jobs || []}>
+                            {(ref) => (
                               <a
                                 href={`#/jobs/${encodeURIComponent(ref.job_id)}`}
                                 class={["badge", ref.draft ? "badge-warn" : ""]}
                               >
                                 job:{ref.job_id}
                                 {ref.draft ? "(draft)" : ""}
-                              </a>{" "}
-                            </>
-                          )}
-                        </For>
+                              </a>
+                            )}
+                          </For>
+                        </div>
                       </td>
                       <td>
                         <div class="actions-row">

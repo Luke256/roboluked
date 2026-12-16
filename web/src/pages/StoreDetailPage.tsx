@@ -2,13 +2,66 @@ import { For, Match, Show, Switch, createEffect, createSignal, useContext } from
 import { apiFetch } from "../api/client.ts";
 import type { StoreDetail, StoreTablePreview } from "../api/types.ts";
 import { StatusBadge } from "../components/Badges.tsx";
+import { CodeBlock } from "../components/CodeBlock.tsx";
+import { Modal } from "../components/Modal.tsx";
 import { AppContext } from "../lib/appState.tsx";
 import { fmtBytes, fmtNum, fmtTime } from "../lib/format.ts";
 import { navigate } from "../lib/router.ts";
 
 type StoreTab = "tables" | "schema" | "refs";
 
+interface RecordDetailState {
+  rowNumber: number;
+  focusedCol: string;
+  entries: Array<{ column: string; value: unknown }>;
+}
+
 const PREVIEW_PAGE_SIZE = 50;
+
+function primitiveToText(val: unknown): string {
+  if (val === null || val === undefined) return "NULL";
+  if (typeof val === "string") return val;
+  if (typeof val === "number" || typeof val === "boolean" || typeof val === "bigint") {
+    return String(val);
+  }
+  if (typeof val === "symbol") return val.toString();
+  try {
+    return JSON.stringify(val);
+  } catch {
+    return "[unserializable]";
+  }
+}
+
+function formatDetailValue(val: unknown): { isNull: boolean; isJSON: boolean; text: string } {
+  if (val === null || val === undefined) {
+    return { isNull: true, isJSON: false, text: "NULL" };
+  }
+  if (typeof val === "object") {
+    try {
+      return { isNull: false, isJSON: true, text: JSON.stringify(val, null, 2) };
+    } catch {
+      return { isNull: false, isJSON: false, text: "[unserializable]" };
+    }
+  }
+  if (typeof val === "string") {
+    const trimmed = val.trim();
+    if (
+      (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+      (trimmed.startsWith("[") && trimmed.endsWith("]"))
+    ) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        if (parsed && typeof parsed === "object") {
+          return { isNull: false, isJSON: true, text: JSON.stringify(parsed, null, 2) };
+        }
+      } catch {
+        // fall through to plain text
+      }
+    }
+    return { isNull: false, isJSON: false, text: val };
+  }
+  return { isNull: false, isJSON: false, text: primitiveToText(val) };
+}
 
 export function StoreDetailPage(props: { storeName: string }) {
   const app = useContext(AppContext);
@@ -19,6 +72,8 @@ export function StoreDetailPage(props: { storeName: string }) {
   const [preview, setPreview] = createSignal<StoreTablePreview | null>(null);
   const [previewLoading, setPreviewLoading] = createSignal(false);
   const [previewError, setPreviewError] = createSignal<string | null>(null);
+  const [wrapCells, setWrapCells] = createSignal(false);
+  const [selectedRecord, setSelectedRecord] = createSignal<RecordDetailState | null>(null);
 
   const [descInput, setDescInput] = createSignal("");
   const [savingDesc, setSavingDesc] = createSignal(false);
@@ -132,10 +187,44 @@ export function StoreDetailPage(props: { storeName: string }) {
     }
   };
 
-  const formatCell = (val: unknown): string => {
+  const formatCellFull = (val: unknown): string => {
+    return primitiveToText(val);
+  };
+
+  const formatCellCompact = (val: unknown): string => {
+    const text = formatCellFull(val);
+    return text.replace(/\r?\n/g, " ");
+  };
+
+  const formatCellTitle = (val: unknown): string => {
     if (val === null || val === undefined) return "NULL";
-    if (typeof val === "object") return JSON.stringify(val);
-    return String(val);
+    const text = formatCellFull(val);
+    return text.length > 500 ? `${text.slice(0, 500)}…` : text;
+  };
+
+  const openRecordModal = (
+    p: StoreTablePreview,
+    row: unknown[],
+    rowIdx: number,
+    colIdx: number,
+  ) => {
+    const entries = p.columns.map((column, i) => ({
+      column,
+      value: row[i],
+    }));
+    setSelectedRecord({
+      rowNumber: p.offset + rowIdx + 1,
+      focusedCol: p.columns[colIdx] ?? "",
+      entries,
+    });
+  };
+
+  const copyRecordJSON = (rec: RecordDetailState) => {
+    const obj: Record<string, unknown> = {};
+    for (const e of rec.entries) {
+      obj[e.column] = e.value ?? null;
+    }
+    void app.copyText(JSON.stringify(obj, null, 2));
   };
 
   return (
@@ -280,10 +369,27 @@ export function StoreDetailPage(props: { storeName: string }) {
                         <h3 class="card-title mono">{selectedTable()}</h3>
                         <Show when={preview()}>
                           {(p) => (
-                            <div class="actions-row">
+                            <div class="actions-row" style={{ "align-items": "center" }}>
+                              <div class="segmented" title="セル表示切替">
+                                <button
+                                  type="button"
+                                  class={{ active: !wrapCells() }}
+                                  onClick={() => setWrapCells(false)}
+                                >
+                                  1行表示
+                                </button>
+                                <button
+                                  type="button"
+                                  class={{ active: wrapCells() }}
+                                  onClick={() => setWrapCells(true)}
+                                >
+                                  折り返し
+                                </button>
+                              </div>
                               <span class="muted mono" style={{ "font-size": "12px" }}>
-                                {p().offset + 1}–{p().offset + p().row_count} /{" "}
-                                {fmtNum(p().total_rows)} 行
+                                {p().row_count > 0
+                                  ? `${fmtNum(p().offset + 1)}–${fmtNum(p().offset + p().row_count)} / ${fmtNum(p().total_rows)} 行`
+                                  : `0 / ${fmtNum(p().total_rows)} 行`}
                               </span>
                               <button
                                 type="button"
@@ -314,52 +420,78 @@ export function StoreDetailPage(props: { storeName: string }) {
                       >
                         <Show when={preview()}>
                           {(p) => (
-                            <div class="table-wrap">
-                              <table>
-                                <thead>
-                                  <tr>
-                                    <For each={p().columns}>
-                                      {(col) => <th class="mono">{col}</th>}
+                            <>
+                              <div class="store-data-wrap">
+                                <table class={["store-data-table", { "wrap-cells": wrapCells() }]}>
+                                  <thead>
+                                    <tr>
+                                      <th class="mono store-row-num">#</th>
+                                      <For each={p().columns}>
+                                        {(col) => <th class="mono">{col}</th>}
+                                      </For>
+                                    </tr>
+                                  </thead>
+                                  <tbody>
+                                    <For
+                                      each={p().rows}
+                                      fallback={
+                                        <tr>
+                                          <td
+                                            colspan={Math.max(1, p().columns.length + 1)}
+                                            class="empty-box"
+                                          >
+                                            レコードはありません
+                                          </td>
+                                        </tr>
+                                      }
+                                    >
+                                      {(row, rowIdx) => (
+                                        <tr>
+                                          <td
+                                            class="mono store-row-num"
+                                            style={{ cursor: "pointer" }}
+                                            title="レコード詳細を表示"
+                                            onClick={() => openRecordModal(p(), row, rowIdx(), 0)}
+                                          >
+                                            {p().offset + rowIdx() + 1}
+                                          </td>
+                                          <For each={row}>
+                                            {(cell, colIdx) => {
+                                              const isNull = cell === null || cell === undefined;
+                                              const isNum = typeof cell === "number";
+                                              return (
+                                                <td
+                                                  class={[
+                                                    "mono store-cell",
+                                                    { "cell-null": isNull, "is-num": isNum },
+                                                  ]}
+                                                  title={formatCellTitle(cell)}
+                                                  onClick={() =>
+                                                    openRecordModal(p(), row, rowIdx(), colIdx())
+                                                  }
+                                                >
+                                                  {wrapCells()
+                                                    ? formatCellFull(cell)
+                                                    : formatCellCompact(cell)}
+                                                </td>
+                                              );
+                                            }}
+                                          </For>
+                                        </tr>
+                                      )}
                                     </For>
-                                  </tr>
-                                </thead>
-                                <tbody>
-                                  <For
-                                    each={p().rows}
-                                    fallback={
-                                      <tr>
-                                        <td
-                                          colspan={Math.max(1, p().columns.length)}
-                                          class="empty-box"
-                                        >
-                                          レコードはありません
-                                        </td>
-                                      </tr>
-                                    }
-                                  >
-                                    {(row) => (
-                                      <tr>
-                                        <For each={row}>
-                                          {(cell) => (
-                                            <td
-                                              class={["mono", { dim: cell === null }]}
-                                              style={{
-                                                "font-size": "12px",
-                                                "max-width": "320px",
-                                                "white-space": "pre-wrap",
-                                                "word-break": "break-word",
-                                              }}
-                                            >
-                                              {formatCell(cell)}
-                                            </td>
-                                          )}
-                                        </For>
-                                      </tr>
-                                    )}
-                                  </For>
-                                </tbody>
-                              </table>
-                            </div>
+                                  </tbody>
+                                </table>
+                              </div>
+                              <Show when={p().row_count > 0}>
+                                <div class="store-preview-hint">
+                                  <span>
+                                    セルまたは行番号をクリックすると全文・整形 JSON を確認できます
+                                  </span>
+                                  <span class="mono">{p().columns.length} カラム</span>
+                                </div>
+                              </Show>
+                            </>
                           )}
                         </Show>
                       </Show>
@@ -474,6 +606,92 @@ export function StoreDetailPage(props: { storeName: string }) {
                   </div>
                 </Match>
               </Switch>
+
+              <Modal
+                open={selectedRecord() !== null}
+                wide
+                title={
+                  selectedRecord()
+                    ? `${selectedTable()} — 行 #${fmtNum(selectedRecord()!.rowNumber)}`
+                    : ""
+                }
+                onClose={() => setSelectedRecord(null)}
+                footer={
+                  <Show when={selectedRecord()}>
+                    {(rec) => (
+                      <>
+                        <button
+                          type="button"
+                          class="btn btn-secondary btn-sm"
+                          onClick={() => copyRecordJSON(rec())}
+                        >
+                          行を JSON コピー
+                        </button>
+                        <button
+                          type="button"
+                          class="btn btn-primary btn-sm"
+                          onClick={() => setSelectedRecord(null)}
+                        >
+                          閉じる
+                        </button>
+                      </>
+                    )}
+                  </Show>
+                }
+              >
+                <Show when={selectedRecord()}>
+                  {(rec) => (
+                    <div class="record-detail-list">
+                      <For each={rec().entries}>
+                        {(entry) => {
+                          const formatted = formatDetailValue(entry.value);
+                          return (
+                            <div
+                              class={[
+                                "record-detail-item",
+                                { highlighted: entry.column === rec().focusedCol },
+                              ]}
+                            >
+                              <div class="record-detail-head">
+                                <span class="mono record-detail-col">{entry.column}</span>
+                                <Show when={!formatted.isNull}>
+                                  <button
+                                    type="button"
+                                    class="btn btn-ghost btn-sm"
+                                    onClick={() => void app.copyText(formatted.text)}
+                                  >
+                                    Copy
+                                  </button>
+                                </Show>
+                              </div>
+                              <Show
+                                when={!formatted.isNull}
+                                fallback={<span class="mono cell-null">NULL</span>}
+                              >
+                                <Show
+                                  when={formatted.isJSON}
+                                  fallback={
+                                    <pre class="code-block" style={{ "max-height": "260px" }}>
+                                      {formatted.text}
+                                    </pre>
+                                  }
+                                >
+                                  <CodeBlock
+                                    code={formatted.text}
+                                    language="json"
+                                    lineNumbers={false}
+                                    style={{ "max-height": "300px" }}
+                                  />
+                                </Show>
+                              </Show>
+                            </div>
+                          );
+                        }}
+                      </For>
+                    </div>
+                  )}
+                </Show>
+              </Modal>
             </>
           )}
         </Show>
