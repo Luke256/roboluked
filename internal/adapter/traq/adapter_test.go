@@ -2,11 +2,13 @@ package traq
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,11 +32,13 @@ type addedStamp struct {
 }
 
 type mockTraQClient struct {
-	mu      sync.Mutex
-	botID   string
-	botName string
-	stamps  []traqStamp
-	files   map[string]struct {
+	mu          sync.Mutex
+	botID       string
+	botName     string
+	stamps      []traqStamp
+	getMeFn     func(ctx context.Context) (string, string, error)
+	getStampsFn func(ctx context.Context) ([]traqStamp, error)
+	files       map[string]struct {
 		meta traqFileMeta
 		body string
 	}
@@ -43,8 +47,15 @@ type mockTraQClient struct {
 	nextID      int
 }
 
-func (m *mockTraQClient) GetMe(_ context.Context) (string, string, error) {
-	return m.botID, m.botName, nil
+func (m *mockTraQClient) GetMe(ctx context.Context) (string, string, error) {
+	m.mu.Lock()
+	fn := m.getMeFn
+	botID, botName := m.botID, m.botName
+	m.mu.Unlock()
+	if fn != nil {
+		return fn(ctx)
+	}
+	return botID, botName, nil
 }
 
 func (m *mockTraQClient) PostMessage(_ context.Context, channelID, content string) (string, error) {
@@ -62,8 +73,15 @@ func (m *mockTraQClient) AddMessageStamp(_ context.Context, messageID, stampID s
 	return nil
 }
 
-func (m *mockTraQClient) GetStamps(_ context.Context) ([]traqStamp, error) {
-	return m.stamps, nil
+func (m *mockTraQClient) GetStamps(ctx context.Context) ([]traqStamp, error) {
+	m.mu.Lock()
+	fn := m.getStampsFn
+	stamps := append([]traqStamp(nil), m.stamps...)
+	m.mu.Unlock()
+	if fn != nil {
+		return fn(ctx)
+	}
+	return stamps, nil
 }
 
 func (m *mockTraQClient) GetFileMeta(_ context.Context, fileID string) (traqFileMeta, error) {
@@ -218,6 +236,11 @@ func setupTraQTestEnv(t *testing.T, llmResponses ...llm.GenerateResponse) (*Adap
 	adapter := newAdapterWithClient(cfg, eng, client, markovEng, "bot-uuid")
 	if err := adapter.Start(ctx); err != nil {
 		t.Fatalf("adapter.Start: %v", err)
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if err := adapter.waitBootstrap(waitCtx); err != nil {
+		t.Fatalf("adapter.waitBootstrap: %v", err)
 	}
 	t.Cleanup(func() { _ = adapter.Close() })
 	eng.RegisterSink(adapter)
@@ -580,5 +603,248 @@ func TestTraQChannelContextSurvivesAdapterRestart(t *testing.T) {
 		if !strings.Contains(reqPrompt, want) {
 			t.Errorf("post-restart prompt missing %q:\n%s", want, reqPrompt)
 		}
+	}
+}
+
+func TestTraQStartNonBlockingAndRecoversAfterMaintenance(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	cfg := config.Default()
+	cfg.Paths.DataDir = filepath.Join(dir, "data")
+	cfg.Paths.JobsDir = filepath.Join(dir, "jobs")
+	cfg.Paths.ToolsDir = filepath.Join(dir, "tools")
+	cfg.Paths.UVCacheDir = filepath.Join(dir, "uv-cache")
+	cfg.Paths.JobSecretsFile = filepath.Join(dir, "data", "job_secrets.env")
+	cfg.TraQ.Enabled = true
+	cfg.TraQ.StartupChannelID = "ch-times"
+	cfg.TraQ.StartupMessage = ":okita-nya:"
+	cfg.TraQ.ShutdownMessage = ":neru-nya:"
+
+	coreDB, err := db.Open(ctx, cfg.CoreDBPath())
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = coreDB.Close() })
+
+	eng, err := core.NewEngine(cfg, coreDB)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	firstCallStarted := make(chan struct{})
+	releaseFirstCall := make(chan struct{})
+	var getMeCalls atomic.Int32
+	var getStampsCalls atomic.Int32
+
+	client := &mockTraQClient{
+		botID:   "bot-uuid",
+		botName: "BOT_roboluke",
+		stamps:  []traqStamp{{ID: "stamp-thumbsup", Name: "+1"}},
+	}
+	client.getMeFn = func(callCtx context.Context) (string, string, error) {
+		n := getMeCalls.Add(1)
+		if n == 1 {
+			close(firstCallStarted)
+			select {
+			case <-releaseFirstCall:
+			case <-callCtx.Done():
+				return "", "", callCtx.Err()
+			}
+			return "", "", errors.New("503 service unavailable (maintenance)")
+		}
+		if n == 2 {
+			return "", "", errors.New("503 service unavailable (maintenance)")
+		}
+		return "bot-uuid", "BOT_roboluke", nil
+	}
+	client.getStampsFn = func(_ context.Context) ([]traqStamp, error) {
+		if getStampsCalls.Add(1) == 1 {
+			return nil, errors.New("503 stamps unavailable")
+		}
+		return []traqStamp{{ID: "stamp-thumbsup", Name: "+1"}}, nil
+	}
+
+	adapter := newAdapterWithClient(cfg, eng, client, nil, "")
+	adapter.retryInitial = 10 * time.Millisecond
+	adapter.retryMax = 25 * time.Millisecond
+
+	startBegin := time.Now()
+	if err := adapter.Start(ctx); err != nil {
+		t.Fatalf("adapter.Start: %v", err)
+	}
+	if elapsed := time.Since(startBegin); elapsed > 200*time.Millisecond {
+		t.Fatalf("adapter.Start blocked for %v while traQ GetMe was stalled", elapsed)
+	}
+
+	select {
+	case <-firstCallStarted:
+	case <-time.After(time.Second):
+		t.Fatalf("expected background GetMe to start")
+	}
+	close(releaseFirstCall)
+
+	waitCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if err := adapter.waitBootstrap(waitCtx); err != nil {
+		t.Fatalf("waitBootstrap failed: %v", err)
+	}
+
+	if got := adapter.getBotUserID(); got != "bot-uuid" {
+		t.Fatalf("botUserID = %q, want %q", got, "bot-uuid")
+	}
+	if !adapter.isBootstrapped() {
+		t.Fatalf("expected adapter to be bootstrapped after maintenance recovery")
+	}
+	if got := adapter.lookupStampID([]string{"+1"}); got != "stamp-thumbsup" {
+		t.Fatalf("stamp +1 = %q, want %q", got, "stamp-thumbsup")
+	}
+	posts := client.snapshotPosts()
+	if len(posts) != 1 || posts[0].channelID != "ch-times" || posts[0].content != ":okita-nya:" {
+		t.Fatalf("expected startup greeting once after recovery, got %+v", posts)
+	}
+
+	// Closing after successful bootstrap should post the shutdown message.
+	if err := adapter.Close(); err != nil {
+		t.Fatalf("adapter.Close: %v", err)
+	}
+	posts = client.snapshotPosts()
+	if len(posts) != 2 || posts[1].content != ":neru-nya:" {
+		t.Fatalf("expected shutdown greeting on close after bootstrap, got %+v", posts)
+	}
+}
+
+func TestTraQCloseWhileUnderMaintenanceCancelsCleanlyWithoutShutdownMessage(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	cfg := config.Default()
+	cfg.Paths.DataDir = filepath.Join(dir, "data")
+	cfg.Paths.JobsDir = filepath.Join(dir, "jobs")
+	cfg.Paths.ToolsDir = filepath.Join(dir, "tools")
+	cfg.Paths.UVCacheDir = filepath.Join(dir, "uv-cache")
+	cfg.Paths.JobSecretsFile = filepath.Join(dir, "data", "job_secrets.env")
+	cfg.TraQ.Enabled = true
+	cfg.TraQ.StartupChannelID = "ch-times"
+	cfg.TraQ.StartupMessage = ":okita-nya:"
+	cfg.TraQ.ShutdownMessage = ":neru-nya:"
+
+	coreDB, err := db.Open(ctx, cfg.CoreDBPath())
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = coreDB.Close() })
+
+	eng, err := core.NewEngine(cfg, coreDB)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	attemptStarted := make(chan struct{}, 1)
+	client := &mockTraQClient{
+		getMeFn: func(_ context.Context) (string, string, error) {
+			select {
+			case attemptStarted <- struct{}{}:
+			default:
+			}
+			return "", "", errors.New("503 maintenance")
+		},
+	}
+
+	adapter := newAdapterWithClient(cfg, eng, client, nil, "")
+	adapter.retryInitial = 5 * time.Second // long backoff to prove Close cancels timer promptly
+	adapter.retryMax = 10 * time.Second
+
+	if err := adapter.Start(ctx); err != nil {
+		t.Fatalf("adapter.Start: %v", err)
+	}
+	select {
+	case <-attemptStarted:
+	case <-time.After(time.Second):
+		t.Fatalf("expected GetMe attempt during maintenance")
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- adapter.Close() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("adapter.Close: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("adapter.Close hung while waiting on maintenance retry backoff")
+	}
+
+	if posts := client.snapshotPosts(); len(posts) != 0 {
+		t.Fatalf("expected no startup/shutdown posts when traQ never bootstrapped, got %+v", posts)
+	}
+}
+
+func TestTraQWebSocketLoopRetriesAndStopsOnCancel(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	cfg := config.Default()
+	cfg.Paths.DataDir = filepath.Join(dir, "data")
+	cfg.Paths.JobsDir = filepath.Join(dir, "jobs")
+	cfg.Paths.ToolsDir = filepath.Join(dir, "tools")
+	cfg.Paths.UVCacheDir = filepath.Join(dir, "uv-cache")
+	cfg.Paths.JobSecretsFile = filepath.Join(dir, "data", "job_secrets.env")
+	cfg.TraQ.Enabled = true
+
+	coreDB, err := db.Open(ctx, cfg.CoreDBPath())
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = coreDB.Close() })
+
+	eng, err := core.NewEngine(cfg, coreDB)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	var attempts atomic.Int32
+	connectedCh := make(chan struct{})
+	disconnectCh := make(chan struct{})
+	reconnectedCh := make(chan struct{})
+
+	adapter := newAdapterWithClient(cfg, eng, nil, nil, "bot-uuid")
+	adapter.retryInitial = 10 * time.Millisecond
+	adapter.retryMax = 25 * time.Millisecond
+	adapter.wsConnect = func() error {
+		switch attempts.Add(1) {
+		case 1, 2:
+			return errors.New("dial failed: 503 maintenance")
+		case 3:
+			close(connectedCh)
+			<-disconnectCh
+			return nil // clean disconnect after connection
+		case 4:
+			close(reconnectedCh)
+			return errors.New("temporary error after reconnect")
+		default:
+			return errors.New("stopped")
+		}
+	}
+
+	if err := adapter.Start(ctx); err != nil {
+		t.Fatalf("adapter.Start: %v", err)
+	}
+
+	select {
+	case <-connectedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("websocket did not connect after maintenance retries (attempts=%d)", attempts.Load())
+	}
+
+	close(disconnectCh)
+	select {
+	case <-reconnectedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("websocket did not retry after disconnect (attempts=%d)", attempts.Load())
+	}
+
+	if err := adapter.Close(); err != nil {
+		t.Fatalf("adapter.Close: %v", err)
 	}
 }

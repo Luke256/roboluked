@@ -24,6 +24,9 @@ import (
 
 const (
 	markovBotContextName = "roboluke_markov"
+
+	defaultRetryInitial = 3 * time.Second
+	defaultRetryMax     = 1 * time.Minute
 )
 
 var (
@@ -149,26 +152,32 @@ func (c *liveTraQClient) DownloadFile(ctx context.Context, fileID string) (io.Re
 // Adapter connects traQ (via traq-ws-bot + go-traq) to the Core Engine as both an input adapter
 // and a FrontendSink, while optionally hosting the integrated Markov RoboLuke behaviors.
 type Adapter struct {
-	cfg      *config.Config
-	engine   *core.Engine
-	bot      *traqwsbot.Bot
-	client   traqClient
-	markov   *markov.Engine
-	httpBase string
-	loc      *time.Location
-	now      func() time.Time
-	randIntn func(n int) int
+	cfg       *config.Config
+	engine    *core.Engine
+	bot       *traqwsbot.Bot
+	wsConnect func() error
+	client    traqClient
+	markov    *markov.Engine
+	httpBase  string
+	loc       *time.Location
+	now       func() time.Time
+	randIntn  func(n int) int
 
 	callingDelay time.Duration
+	retryInitial time.Duration
+	retryMax     time.Duration
 
 	mu                 sync.RWMutex
 	botUserID          string
 	botUserName        string
 	stampsByName       map[string]string // lower(name) -> stamp UUID
+	bootstrapped       bool
 	latestMsgByChannel map[string]string
 	channelContext     *core.ChannelContextBuffer
 	runCtx             context.Context
 	runCancel          context.CancelFunc
+	bootstrapWake      chan struct{}
+	bootstrapDone      chan struct{}
 	wg                 sync.WaitGroup
 }
 
@@ -191,8 +200,9 @@ func NewAdapter(cfg *config.Config, eng *core.Engine, accessToken string) (*Adap
 
 	wsOrigin := wsOriginFromOrigin(cfg.TraQ.Origin)
 	bot, err := traqwsbot.NewBot(&traqwsbot.Options{
-		AccessToken: accessToken,
-		Origin:      wsOrigin,
+		AccessToken:          accessToken,
+		Origin:               wsOrigin,
+		DisableAutoReconnect: true,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("create traq websocket bot: %w", err)
@@ -210,6 +220,7 @@ func NewAdapter(cfg *config.Config, eng *core.Engine, accessToken string) (*Adap
 		cfg:                cfg,
 		engine:             eng,
 		bot:                bot,
+		wsConnect:          bot.Start,
 		client:             &liveTraQClient{api: bot.API()},
 		markov:             markovEng,
 		httpBase:           httpBaseFromOrigin(cfg.TraQ.Origin),
@@ -217,10 +228,16 @@ func NewAdapter(cfg *config.Config, eng *core.Engine, accessToken string) (*Adap
 		now:                time.Now,
 		randIntn:           rand.Intn,
 		callingDelay:       1 * time.Second,
+		retryInitial:       defaultRetryInitial,
+		retryMax:           defaultRetryMax,
 		stampsByName:       make(map[string]string),
 		latestMsgByChannel: make(map[string]string),
 		channelContext:     core.NewChannelContextBuffer(core.DefaultChannelContextMaxEntries, core.DefaultChannelContextMaxContentRunes),
 	}
+
+	bot.OnPing(func(_ *payload.Ping) {
+		a.triggerBootstrapIfNeeded()
+	})
 
 	bot.OnMessageCreated(func(p *payload.MessageCreated) {
 		if p == nil {
@@ -270,6 +287,8 @@ func newAdapterWithClient(cfg *config.Config, eng *core.Engine, client traqClien
 		now:                time.Now,
 		randIntn:           rand.Intn,
 		callingDelay:       0,
+		retryInitial:       defaultRetryInitial,
+		retryMax:           defaultRetryMax,
 		botUserID:          botUserID,
 		stampsByName:       make(map[string]string),
 		latestMsgByChannel: make(map[string]string),
@@ -282,54 +301,219 @@ func newAdapterWithClient(cfg *config.Config, eng *core.Engine, client traqClien
 // Name implements core.FrontendSink.
 func (a *Adapter) Name() string { return "traq" }
 
-// Start connects to traQ, refreshes bot identity and stamps, posts the optional startup greeting,
-// and begins listening for WebSocket events until ctx is cancelled.
+// Start launches background initialization (bot identity, stamp cache, optional startup greeting)
+// and the WebSocket reconnect loop without blocking daemon startup when traQ is unreachable.
 func (a *Adapter) Start(ctx context.Context) error {
 	a.mu.Lock()
 	a.runCtx, a.runCancel = context.WithCancel(ctx)
 	runCtx := a.runCtx
+	a.bootstrapped = false
+	a.bootstrapWake = make(chan struct{}, 1)
+	doneCh := make(chan struct{})
+	a.bootstrapDone = doneCh
 	a.mu.Unlock()
 
 	if a.client != nil {
-		initCtx, cancel := context.WithTimeout(runCtx, 15*time.Second)
-		if id, name, err := a.client.GetMe(initCtx); err != nil {
-			log.Printf("traq: GetMe failed (continuing): %v", err)
-		} else {
-			a.mu.Lock()
-			a.botUserID = id
-			a.botUserName = name
-			a.mu.Unlock()
+		a.wg.Add(1)
+		go func() {
+			defer a.wg.Done()
+			defer close(doneCh)
+			a.runBootstrapLoop(runCtx)
+		}()
+	} else {
+		close(doneCh)
+	}
+
+	if a.wsConnect != nil {
+		go a.runWebSocketLoop(runCtx)
+	}
+	return nil
+}
+
+func (a *Adapter) initialRetryDelay() time.Duration {
+	if a.retryInitial > 0 {
+		return a.retryInitial
+	}
+	return defaultRetryInitial
+}
+
+func (a *Adapter) maxRetryDelay() time.Duration {
+	maxWait := a.retryMax
+	if maxWait <= 0 {
+		maxWait = defaultRetryMax
+	}
+	if initWait := a.initialRetryDelay(); maxWait < initWait {
+		return initWait
+	}
+	return maxWait
+}
+
+func (a *Adapter) isBootstrapped() bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.bootstrapped
+}
+
+func (a *Adapter) waitBootstrap(ctx context.Context) error {
+	a.mu.RLock()
+	done := a.bootstrapDone
+	a.mu.RUnlock()
+	if done == nil {
+		return nil
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (a *Adapter) triggerBootstrapIfNeeded() {
+	a.mu.RLock()
+	done := a.bootstrapped
+	wake := a.bootstrapWake
+	a.mu.RUnlock()
+	if done || wake == nil {
+		return
+	}
+	select {
+	case wake <- struct{}{}:
+	default:
+	}
+}
+
+func (a *Adapter) runBootstrapLoop(ctx context.Context) {
+	retryWait := a.initialRetryDelay()
+	maxWait := a.maxRetryDelay()
+	meLoaded := false
+	stampsLoaded := false
+
+	for {
+		if ctx.Err() != nil {
+			return
 		}
-		if stamps, err := a.client.GetStamps(initCtx); err != nil {
-			log.Printf("traq: GetStamps failed (continuing): %v", err)
-		} else {
-			a.mu.Lock()
-			for _, s := range stamps {
-				a.stampsByName[strings.ToLower(strings.TrimSpace(s.Name))] = s.ID
+
+		initCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		if !meLoaded {
+			if id, name, err := a.client.GetMe(initCtx); err != nil {
+				if ctx.Err() == nil {
+					log.Printf("traq: GetMe failed (retrying in %v): %v", retryWait, err)
+				}
+			} else {
+				a.mu.Lock()
+				a.botUserID = id
+				a.botUserName = name
+				a.mu.Unlock()
+				meLoaded = true
 			}
-			a.mu.Unlock()
+		}
+		if meLoaded && !stampsLoaded {
+			if stamps, err := a.client.GetStamps(initCtx); err != nil {
+				if ctx.Err() == nil {
+					log.Printf("traq: GetStamps failed (retrying in %v): %v", retryWait, err)
+				}
+			} else {
+				a.storeStamps(stamps)
+				stampsLoaded = true
+			}
 		}
 		cancel()
 
-		if ch := strings.TrimSpace(a.cfg.TraQ.StartupChannelID); ch != "" {
-			if greeting := strings.TrimSpace(a.cfg.TraQ.StartupMessage); greeting != "" {
-				postCtx, pCancel := context.WithTimeout(runCtx, 10*time.Second)
-				if _, err := a.client.PostMessage(postCtx, ch, greeting); err != nil {
-					log.Printf("traq: failed to send startup message: %v", err)
+		if meLoaded && stampsLoaded {
+			a.mu.Lock()
+			a.bootstrapped = true
+			botName := a.botUserName
+			stampCount := len(a.stampsByName)
+			a.mu.Unlock()
+			log.Printf("traq: initialized (bot=%s, stamps=%d)", botName, stampCount)
+
+			if ch := strings.TrimSpace(a.cfg.TraQ.StartupChannelID); ch != "" {
+				if greeting := strings.TrimSpace(a.cfg.TraQ.StartupMessage); greeting != "" {
+					postCtx, pCancel := context.WithTimeout(ctx, 10*time.Second)
+					if _, err := a.client.PostMessage(postCtx, ch, greeting); err != nil && ctx.Err() == nil {
+						log.Printf("traq: failed to send startup message: %v", err)
+					}
+					pCancel()
 				}
-				pCancel()
 			}
+			return
+		}
+
+		if ctx.Err() != nil {
+			return
+		}
+		a.mu.RLock()
+		wake := a.bootstrapWake
+		a.mu.RUnlock()
+
+		timer := time.NewTimer(retryWait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-wake:
+			timer.Stop()
+			retryWait = a.initialRetryDelay()
+		case <-timer.C:
+			retryWait = min(retryWait*2, maxWait)
 		}
 	}
+}
 
-	if a.bot != nil {
-		go func() {
-			if err := a.bot.Start(); err != nil && runCtx.Err() == nil {
-				log.Printf("traq: websocket bot exited: %v", err)
-			}
-		}()
+func (a *Adapter) runWebSocketLoop(ctx context.Context) {
+	retryWait := a.initialRetryDelay()
+	maxWait := a.maxRetryDelay()
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		err := a.wsConnect()
+		if ctx.Err() != nil {
+			return
+		}
+		if err == nil {
+			retryWait = a.initialRetryDelay()
+			log.Printf("traq: websocket disconnected, retrying in %v", retryWait)
+		} else {
+			log.Printf("traq: websocket connect failed (%v), retrying in %v", err, retryWait)
+		}
+		timer := time.NewTimer(retryWait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		if err != nil {
+			retryWait = min(retryWait*2, maxWait)
+		}
 	}
-	return nil
+}
+
+func (a *Adapter) storeStamps(stamps []traqStamp) {
+	a.mu.Lock()
+	if a.stampsByName == nil {
+		a.stampsByName = make(map[string]string, len(stamps))
+	}
+	for _, s := range stamps {
+		a.stampsByName[strings.ToLower(strings.TrimSpace(s.Name))] = s.ID
+	}
+	a.mu.Unlock()
+}
+
+func (a *Adapter) refreshStampsOnce(ctx context.Context) {
+	if a.client == nil {
+		return
+	}
+	syncCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	stamps, err := a.client.GetStamps(syncCtx)
+	if err != nil {
+		log.Printf("traq: on-demand GetStamps failed: %v", err)
+		return
+	}
+	a.storeStamps(stamps)
 }
 
 // Close cancels background timers, sends the optional shutdown message, and closes the Markov DB.
@@ -344,7 +528,7 @@ func (a *Adapter) Close() error {
 	a.wg.Wait()
 
 	var errs []error
-	if a.client != nil {
+	if a.client != nil && a.isBootstrapped() {
 		if ch := strings.TrimSpace(a.cfg.TraQ.StartupChannelID); ch != "" {
 			if farewell := strings.TrimSpace(a.cfg.TraQ.ShutdownMessage); farewell != "" {
 				postCtx, pCancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -409,6 +593,7 @@ func (a *Adapter) handleMessageCreated(m payload.Message, isDM bool) {
 	if m.ChannelID == "" {
 		return
 	}
+	a.triggerBootstrapIfNeeded()
 	a.recordLatestChannelMessage(m.ChannelID, m.ID)
 
 	// Ignore all bot messages (including self) to prevent feedback loops.
@@ -665,6 +850,10 @@ func (a *Adapter) reactWithStamp(ctx context.Context, messageID, reaction string
 		candidates = resolveStampCandidates("👍")
 	}
 	stampID := a.lookupStampID(candidates)
+	if stampID == "" && !a.isBootstrapped() && a.client != nil {
+		a.refreshStampsOnce(ctx)
+		stampID = a.lookupStampID(candidates)
+	}
 	if stampID == "" {
 		log.Printf("traq: no matching stamp found for reaction %q (candidates=%v)", reaction, candidates)
 		return

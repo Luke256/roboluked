@@ -169,7 +169,7 @@ func main() {
 			}
 			log.Fatalf("start traq adapter: %v", err)
 		}
-		log.Printf("traq adapter connected (origin=%s, markov=%t)", cfg.TraQ.Origin, cfg.TraQ.Markov.Enabled)
+		log.Printf("traq adapter started (origin=%s, markov=%t; connecting in background)", cfg.TraQ.Origin, cfg.TraQ.Markov.Enabled)
 	}
 
 	closeFrontends := func() {
