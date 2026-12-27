@@ -186,6 +186,21 @@ func TestWebhookServerAuthEventAndDebounce(t *testing.T) {
 			t.Fatalf("reserved event %s body = %v, want status=reserved_event_name", target, errBody)
 		}
 	}
+
+	// 7. Internal core.* and adapter.* event names -> 403 Forbidden from external webhooks.
+	for _, target := range []string{"/events/core.send_message", "/events/CORE.send_message", "/events/adapter.discord.action", "/events/ADAPTER.traq.action"} {
+		rec = doReq(http.MethodPost, target, `{"message":"hello"}`, map[string]string{
+			"Authorization": "Bearer super-secret-token",
+		})
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("internal endpoint event %s status = %d, want 403", target, rec.Code)
+		}
+		var errBody map[string]any
+		_ = json.NewDecoder(rec.Body).Decode(&errBody)
+		if errBody["status"] != "forbidden_event_name" {
+			t.Fatalf("internal endpoint event %s body = %v, want status=forbidden_event_name", target, errBody)
+		}
+	}
 }
 
 func TestNewServerRejectsEmptyToken(t *testing.T) {

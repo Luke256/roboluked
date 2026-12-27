@@ -1011,3 +1011,38 @@ func TestDashboardJobAllowedToolsAndDeleteConflict(t *testing.T) {
 		t.Fatalf("DELETE unreferenced tool status = %d: %s", rrDel2.Code, rrDel2.Body.String())
 	}
 }
+
+func TestDashboardExposesAllowedEventsAndEventEndpoints(t *testing.T) {
+	srv, eng, _, _ := setupTestDashboard(t)
+	h := srv.Handler()
+
+	if _, err := eng.CustomTools().SaveTool(core.ToolMeta{
+		ID:            "signal_tool",
+		Name:          "シグナルツール",
+		Status:        core.ToolStatusActive,
+		AllowedEvents: []string{core.CoreEventSendMessage},
+	}); err != nil {
+		t.Fatalf("SaveTool: %v", err)
+	}
+	if _, err := eng.Jobs().SaveJob(core.JobMeta{
+		ID:            "signal_job",
+		Name:          "シグナルジョブ",
+		Status:        core.JobStatusActive,
+		AllowedEvents: []string{core.CoreEventSendMessage},
+	}); err != nil {
+		t.Fatalf("SaveJob: %v", err)
+	}
+
+	rrJobs := doJSONReq(t, h, http.MethodGet, "/api/jobs", nil)
+	if rrJobs.Code != http.StatusOK || !strings.Contains(rrJobs.Body.String(), `"allowed_events":["core.send_message"]`) {
+		t.Fatalf("expected allowed_events in /api/jobs: status=%d body=%s", rrJobs.Code, rrJobs.Body.String())
+	}
+	rrTools := doJSONReq(t, h, http.MethodGet, "/api/tools", nil)
+	if rrTools.Code != http.StatusOK || !strings.Contains(rrTools.Body.String(), `"allowed_events":["core.send_message"]`) {
+		t.Fatalf("expected allowed_events in /api/tools: status=%d body=%s", rrTools.Code, rrTools.Body.String())
+	}
+	rrCfg := doJSONReq(t, h, http.MethodGet, "/api/config", nil)
+	if rrCfg.Code != http.StatusOK || !strings.Contains(rrCfg.Body.String(), `"core.send_message"`) {
+		t.Fatalf("expected core.send_message in /api/config event_endpoints: status=%d body=%s", rrCfg.Code, rrCfg.Body.String())
+	}
+}

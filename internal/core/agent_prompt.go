@@ -15,6 +15,7 @@ type promptSnapshot struct {
 	stores         []StoreSummary
 	memories       []db.Memory
 	reminders      []db.Reminder
+	eventEndpoints []EventEndpoint
 	hasAttachments bool
 }
 
@@ -29,6 +30,9 @@ func (a *Agent) loadPromptSnapshot(ctx context.Context, mode string) (promptSnap
 		if stores, err := a.engine.Stores().ListStores(ctx); err == nil {
 			snap.stores = stores
 		}
+	}
+	if mode != "llm_wrap" && a.engine != nil {
+		snap.eventEndpoints = a.engine.EventEndpoints()
 	}
 	if a.db != nil {
 		nowUTC := a.now().UTC()
@@ -127,9 +131,10 @@ func (a *Agent) formatSystemPrompt(mode string, snap promptSnapshot, hasEscalati
 			b.WriteString("      - `system.approval.rejected`: 承認却下完了時（payload: `request_id`, `kind`, `target_id`, `summary`, `resolved_by`, `resolved_at`）\n")
 			b.WriteString("- meta には分かりやすい日本語の name と description を必ず設定してください。\n")
 			b.WriteString("- script.py は PEP 723 形式で書き、標準ライブラリだけで済む場合は dependencies = [] にしてください。共通 SDK `import roboluke`（標準ライブラリのみ・追加依存不要）が常に利用可能です:\n")
-			b.WriteString("  - `roboluke.args()` / `roboluke.context()` / `roboluke.is_dry_run()` / `roboluke.attachments()` / `roboluke.open_store(name)` / `roboluke.log(...)`（stderr）/ `roboluke.emit({...})`（stdout 単一 JSON）\n")
+			b.WriteString("  - `roboluke.args()` / `roboluke.context()` / `roboluke.is_dry_run()` / `roboluke.attachments()` / `roboluke.open_store(name)` / `roboluke.emit_event(name, payload)` / `roboluke.log(...)`（stderr）/ `roboluke.emit({...})`（stdout 単一 JSON）\n")
 			b.WriteString("  - 従来の `json.load(sys.stdin)` + `print(json.dumps(...))` 形式も引き続き利用可能です。stdout には必ず単一の JSON オブジェクトのみを出力してください。\n")
 			b.WriteString("- ジョブからのカスタムツール呼び出し: 承認済み・有効なカスタムツールを再利用したい場合、コードをジョブへコピペせず `meta.allowed_tools: [\"<tool_id>\"]` を宣言し、スクリプトから `roboluke.call_tool(\"<tool_id>\", {...})` で呼び出してください（`args` のみ受け渡し可能、シークレットはツール側に隔離されます。失敗時は `roboluke.ToolCallError` を送出）。1 呼び出しごとに `uv run` が起動するため細かいループ連打は避け、粗粒度の処理に使ってください。また、同じストアを `rw` で開いている場合は `call_tool` を呼ぶ前に SQLite トランザクションをコミット／クローズしてください。\n")
+			b.WriteString("- シグナルエンドポイント（`core.*` / `adapter.*`）の発火: ジョブ（stdout `emit_events` または `roboluke.emit_event(name, payload)`）やカスタムツール（`roboluke.emit_event(name, payload)`）からチャンネル送信（`core.send_message`）やアダプタ固有機能（`adapter.*`）を呼び出す場合は、必ず `meta.allowed_events` にそのイベント名を宣言して承認を得てください（`dry_run` 中は認可とペイロード検証のみで実送信は抑止されます）。Agent 自身は `emit_event` ツールで直接発火できます。\n")
 			b.WriteString("- ユーザーへ通知するジョブは、stdout JSON に必ず \"notify\": true を含めてください（省略すると false 扱いとなり自動実行時に通知されません）。\n")
 			b.WriteString("- stdout JSON 例: {\"notify\":true,\"mode\":\"direct\",\"priority\":\"casual\",\"channel\":\"default\",\"message\":\"本文\"}（複数送信は \"channels\":[\"ch1\",\"ch2\"] も可）\n")
 			b.WriteString("  - mode: \"direct\"（そのまま送信）/ \"llm_wrap\"（相棒口調で整形）/ \"agent\"（自律深掘り）\n")
@@ -141,7 +146,7 @@ func (a *Agent) formatSystemPrompt(mode string, snap promptSnapshot, hasEscalati
 			b.WriteString("- 承認済みのカスタムツールは `tool_<tool_id>` としてすでにあなたのツール一覧に並んでいます。同じ機能を作り直さず、既存の `tool_<tool_id>` をそのまま呼び出して活用してください。\n")
 			b.WriteString("- 新規作成・既存更新ともに、必ず save_tool_draft -> dry_run_tool -> request_tool_approval の手順を踏んでください（1ツール1責務を保ち、機能追加・バグ修正は新IDを切らず read_tool -> save_tool_draft で既存ツールを更新）。\n")
 			b.WriteString("- 任意のコードやコマンドを実行する汎用ラッパーなど、承認機構を回避できる危険なツールは作らないでください。\n")
-			b.WriteString("- カスタムツールの script.py も共通 SDK `import roboluke`（`args()`, `context()`, `is_dry_run()`, `open_store(name)`, `attachments()`, `log(...)`, `emit({...})`）または `sys.stdin` JSON を読み込み、stdout に任意の単一 JSON オブジェクトを返します（ジョブ用の notify/mode は不要、カスタムツールからの `call_tool` 呼び出しは不可）。添付を受け取るツールは meta.accepts_attachments: true を指定し、`roboluke.is_dry_run()` 時は available=False を前提に早期 return してください。\n")
+			b.WriteString("- カスタムツールの script.py も共通 SDK `import roboluke`（`args()`, `context()`, `is_dry_run()`, `open_store(name)`, `attachments()`, `emit_event(name, payload)`, `log(...)`, `emit({...})`）または `sys.stdin` JSON を読み込み、stdout に任意の単一 JSON オブジェクトを返します（ジョブ用の notify/mode は不要、カスタムツールからの `call_tool` 呼び出しは不可、`emit_event` を使う場合は `meta.allowed_events` の宣言必須）。添付を受け取るツールは meta.accepts_attachments: true を指定し、`roboluke.is_dry_run()` 時は available=False を前提に早期 return してください。\n")
 			b.WriteString("\n## シークレット・環境変数 (env_keys) を使うジョブ・ツールのルール\n")
 			b.WriteString("- ジョブ・カスタムツールともに実行環境はホワイトリスト制であり、ホストの環境変数は継承されません。入力（`args`, `context`）は `sys.stdin` の JSON で渡され、API キー等のシークレットのみが `meta.env_keys` 経由で環境変数として注入されます。\n")
 			b.WriteString("- シークレットが必要な場合は必ず `list_available_secrets` で利用可能なキー名のみ確認し、`meta.env_keys` に指定してください（秘密情報の値をスクリプトや `meta` へ直書きしない）。\n")
@@ -194,6 +199,21 @@ func (a *Agent) formatSystemPrompt(mode string, snap promptSnapshot, hasEscalati
 			}
 		}
 
+		if len(snap.eventEndpoints) > 0 {
+			b.WriteString("\n## 利用可能なシグナルエンドポイント (core.* / adapter.*)\n")
+			b.WriteString("`emit_event` ツール（または承認済みジョブ／ツールの `meta.allowed_events` + `roboluke.emit_event` / `emit_events`）から以下の機能を呼び出せます:\n")
+			for _, ep := range snap.eventEndpoints {
+				fmt.Fprintf(&b, "- `%s` [%s]", ep.Name, ep.Adapter)
+				if keys := parameterPropertyKeys(ep.PayloadSchema); len(keys) > 0 {
+					fmt.Fprintf(&b, " payload=[%s]", strings.Join(keys, ", "))
+				}
+				if desc := strings.TrimSpace(ep.Description); desc != "" {
+					fmt.Fprintf(&b, " — %s", desc)
+				}
+				b.WriteByte('\n')
+			}
+		}
+
 		if len(snap.jobs) > 0 {
 			b.WriteString("\n## 登録済みジョブ (jobs)\n")
 			for _, j := range snap.jobs {
@@ -206,6 +226,9 @@ func (a *Agent) formatSystemPrompt(mode string, snap promptSnapshot, hasEscalati
 				}
 				if len(j.AllowedTools) > 0 {
 					fmt.Fprintf(&b, " allowed_tools=[%s]", strings.Join(j.AllowedTools, ","))
+				}
+				if len(j.AllowedEvents) > 0 {
+					fmt.Fprintf(&b, " allowed_events=[%s]", strings.Join(j.AllowedEvents, ","))
 				}
 				if len(j.AllowedChannels) > 0 {
 					fmt.Fprintf(&b, " allowed_channels=[%s]", strings.Join(j.AllowedChannels, ","))

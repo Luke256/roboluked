@@ -56,13 +56,14 @@ type ScriptInput struct {
 
 // ScriptContext is the "context" object passed to the script on stdin.
 type ScriptContext struct {
-	Trigger      string                      `json:"trigger"`
-	EventName    string                      `json:"event_name"`
-	EventPayload any                         `json:"event_payload"`
-	DryRun       bool                        `json:"dry_run"`
-	Attachments  []ScriptAttachment          `json:"attachments,omitempty"`
-	Stores       map[string]ScriptStoreMount `json:"stores,omitempty"`
-	AllowedTools []string                    `json:"allowed_tools,omitempty"`
+	Trigger       string                      `json:"trigger"`
+	EventName     string                      `json:"event_name"`
+	EventPayload  any                         `json:"event_payload"`
+	DryRun        bool                        `json:"dry_run"`
+	Attachments   []ScriptAttachment          `json:"attachments,omitempty"`
+	Stores        map[string]ScriptStoreMount `json:"stores,omitempty"`
+	AllowedTools  []string                    `json:"allowed_tools,omitempty"`
+	AllowedEvents []string                    `json:"allowed_events,omitempty"`
 }
 
 // MemoryNote represents an optional TTL memory emitted by a job script.
@@ -108,6 +109,7 @@ type RunScriptResult struct {
 	StdoutTruncated bool
 	StderrTruncated bool
 	ToolCalls       []ToolCallTrace
+	EmittedEvents   []EventEmitTrace
 }
 
 // RunToolInput specifies invocation parameters for RunToolScript.
@@ -116,13 +118,15 @@ type RunToolInput struct {
 	DryRun      bool
 	UseDraft    bool
 	Attachments []ScriptAttachment
+	ToolBridge  *ToolBridgeConfig
 }
 
 // ToolScriptContext is the "context" object passed to a custom tool script on stdin.
 type ToolScriptContext struct {
-	DryRun      bool                        `json:"dry_run"`
-	Attachments []ScriptAttachment          `json:"attachments,omitempty"`
-	Stores      map[string]ScriptStoreMount `json:"stores,omitempty"`
+	DryRun        bool                        `json:"dry_run"`
+	Attachments   []ScriptAttachment          `json:"attachments,omitempty"`
+	Stores        map[string]ScriptStoreMount `json:"stores,omitempty"`
+	AllowedEvents []string                    `json:"allowed_events,omitempty"`
 }
 
 // ToolScriptInput is the JSON document passed to a custom tool script on stdin.
@@ -141,6 +145,7 @@ type RunToolResult struct {
 	TimedOut        bool
 	StdoutTruncated bool
 	StderrTruncated bool
+	EmittedEvents   []EventEmitTrace
 }
 
 type sandboxSpec struct {
@@ -197,6 +202,10 @@ func RunScript(ctx context.Context, cfg *config.Config, job JobMeta, input RunSc
 	if err != nil {
 		return RunScriptResult{}, err
 	}
+	allowedEvents, err := ValidateAllowedEvents(job.AllowedEvents)
+	if err != nil {
+		return RunScriptResult{}, err
+	}
 
 	sres, runErr := runPythonSandbox(ctx, cfg, sandboxSpec{
 		workDir:     jobDir,
@@ -213,13 +222,14 @@ func RunScript(ctx context.Context, cfg *config.Config, job JobMeta, input RunSc
 			return json.Marshal(ScriptInput{
 				Args: args,
 				Context: ScriptContext{
-					Trigger:      input.Trigger,
-					EventName:    input.EventName,
-					EventPayload: input.EventPayload,
-					DryRun:       input.DryRun,
-					Attachments:  stagedAtts,
-					Stores:       stagedStores,
-					AllowedTools: allowedTools,
+					Trigger:       input.Trigger,
+					EventName:     input.EventName,
+					EventPayload:  input.EventPayload,
+					DryRun:        input.DryRun,
+					Attachments:   stagedAtts,
+					Stores:        stagedStores,
+					AllowedTools:  allowedTools,
+					AllowedEvents: allowedEvents,
 				},
 			})
 		},
@@ -272,6 +282,10 @@ func RunToolScript(ctx context.Context, cfg *config.Config, tool ToolMeta, input
 	if args == nil {
 		args = map[string]any{}
 	}
+	allowedEvents, err := ValidateAllowedEvents(tool.AllowedEvents)
+	if err != nil {
+		return RunToolResult{}, err
+	}
 
 	sres, runErr := runPythonSandbox(ctx, cfg, sandboxSpec{
 		workDir:     toolDir,
@@ -283,13 +297,15 @@ func RunToolScript(ctx context.Context, cfg *config.Config, tool ToolMeta, input
 		timeoutSec:  tool.TimeoutSeconds,
 		dryRun:      input.DryRun,
 		attachments: input.Attachments,
+		toolBridge:  input.ToolBridge,
 		buildStdin: func(stagedAtts []ScriptAttachment, stagedStores map[string]ScriptStoreMount) ([]byte, error) {
 			return json.Marshal(ToolScriptInput{
 				Args: args,
 				Context: ToolScriptContext{
-					DryRun:      input.DryRun,
-					Attachments: stagedAtts,
-					Stores:      stagedStores,
+					DryRun:        input.DryRun,
+					Attachments:   stagedAtts,
+					Stores:        stagedStores,
+					AllowedEvents: allowedEvents,
 				},
 			})
 		},

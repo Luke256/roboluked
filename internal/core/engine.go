@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -177,6 +178,10 @@ type Engine struct {
 	eventMu     sync.Mutex
 	lastEventAt map[string]time.Time
 
+	// Registered adapter signal endpoints keyed by event name (e.g. "adapter.discord.send_message").
+	endpointsMu    sync.RWMutex
+	eventEndpoints map[string]EventEndpoint
+
 	// Code-free one-shot reminder timers keyed by reminder ID.
 	reminderMu      sync.Mutex
 	reminderCancels map[int64]context.CancelFunc
@@ -217,6 +222,7 @@ func NewEngine(cfg *config.Config, coreDB *db.DB, opts ...EngineOption) (*Engine
 		autoJobRetryDelays: autoJobRetryDelays,
 		running:            make(map[string]bool),
 		lastEventAt:        make(map[string]time.Time),
+		eventEndpoints:     make(map[string]EventEndpoint),
 		reminderCancels:    make(map[int64]context.CancelFunc),
 		idleCh:             idleCh,
 	}
@@ -254,6 +260,7 @@ func NewEngine(cfg *config.Config, coreDB *db.DB, opts ...EngineOption) (*Engine
 	e.channelContext = NewChannelContextBuffer(DefaultChannelContextMaxEntries, DefaultChannelContextMaxContentRunes)
 	e.dispatcher = disp
 	e.scheduler = NewScheduler(jm, loc, e.now, e.onScheduledTrigger, e.onExpiredOnce)
+	e.registerBuiltinEventEndpoints()
 	return e, nil
 }
 
@@ -327,8 +334,302 @@ func (e *Engine) Agent() *Agent {
 }
 
 // RegisterSink attaches a FrontendSink to receive notifications and approval prompts.
+// If sink also implements EventEndpointRegistrar, its adapter signal endpoints are registered automatically.
 func (e *Engine) RegisterSink(sink FrontendSink) {
 	e.dispatcher.RegisterSink(sink)
+	if registrar, ok := sink.(EventEndpointRegistrar); ok && registrar != nil {
+		for _, ep := range registrar.EventEndpoints() {
+			if err := e.RegisterEventEndpoint(ep); err != nil {
+				log.Printf("engine: register event endpoint %q from sink %q failed: %v", ep.Name, sink.Name(), err)
+			}
+		}
+	}
+}
+
+// RegisterEventEndpoint registers a Core ("core.*") or adapter ("adapter.*") signal endpoint.
+func (e *Engine) RegisterEventEndpoint(ep EventEndpoint) error {
+	ep.Name = strings.TrimSpace(ep.Name)
+	if err := ValidateEventEndpointName(ep.Name); err != nil {
+		return err
+	}
+	if ep.Handler == nil {
+		return fmt.Errorf("event endpoint %q must provide a non-nil handler", ep.Name)
+	}
+	ep.Adapter = strings.TrimSpace(ep.Adapter)
+	if ep.Adapter == "" {
+		if IsCoreEvent(ep.Name) {
+			ep.Adapter = "core"
+		} else {
+			parts := strings.Split(ep.Name, ".")
+			if len(parts) >= 2 {
+				ep.Adapter = parts[1]
+			}
+		}
+	}
+	ep.Description = strings.TrimSpace(ep.Description)
+	if ep.PayloadSchema != nil {
+		ep.PayloadSchema = cloneJSONMap(ep.PayloadSchema)
+	}
+
+	e.endpointsMu.Lock()
+	if e.eventEndpoints == nil {
+		e.eventEndpoints = make(map[string]EventEndpoint)
+	}
+	e.eventEndpoints[ep.Name] = ep
+	e.endpointsMu.Unlock()
+	return nil
+}
+
+func (e *Engine) registerBuiltinEventEndpoints() {
+	if err := e.RegisterEventEndpoint(EventEndpoint{
+		Name:        CoreEventSendMessage,
+		Adapter:     "core",
+		Description: "Send a message to one or more configured logical channels via Dispatcher (handles Discord/traQ/multi-target routing, priority/quiet-hours control for casual, and timeline recording just like normal outgoing messages).",
+		PayloadSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"message": map[string]any{
+					"type":        "string",
+					"description": "Message text to send.",
+				},
+				"channel": map[string]any{
+					"type":        "string",
+					"description": "Optional logical channel name (e.g. 'discord_main', 'traq_times'). Defaults to the configured default channel when omitted.",
+				},
+				"channels": map[string]any{
+					"type":        "array",
+					"items":       map[string]any{"type": "string"},
+					"description": "Optional list of logical channel names to send to.",
+				},
+				"priority": map[string]any{
+					"type":        "string",
+					"enum":        []string{PriorityUrgent, PriorityCasual},
+					"description": "Optional delivery priority: 'urgent' (default, sends immediately) or 'casual' (subject to quiet hours, cooldown, and daily limit).",
+				},
+			},
+			"required": []string{"message"},
+		},
+		Validate: e.validateSendMessageSignalPayload,
+		Handler:  e.handleSendMessageSignal,
+	}); err != nil {
+		log.Printf("engine: register builtin endpoint %q failed: %v", CoreEventSendMessage, err)
+	}
+}
+
+func (e *Engine) validateSendMessageSignalPayload(ctx context.Context, payload map[string]any) error {
+	_, _, _, err := e.parseSendMessageSignalPayload(ctx, payload)
+	return err
+}
+
+func (e *Engine) parseSendMessageSignalPayload(ctx context.Context, payload map[string]any) ([]string, string, string, error) {
+	if payload == nil {
+		return nil, "", "", errors.New("payload must not be empty")
+	}
+	rawMsg, ok := payload["message"]
+	if !ok {
+		return nil, "", "", errors.New("payload.message is required")
+	}
+	msg, ok := rawMsg.(string)
+	if !ok || strings.TrimSpace(msg) == "" {
+		return nil, "", "", errors.New("payload.message must be a non-empty string")
+	}
+
+	priority := PriorityUrgent
+	if rawPrio, exists := payload["priority"]; exists && rawPrio != nil {
+		pStr, ok := rawPrio.(string)
+		if !ok {
+			return nil, "", "", errors.New("payload.priority must be a string")
+		}
+		pStr = strings.ToLower(strings.TrimSpace(pStr))
+		if pStr != "" {
+			if pStr != PriorityUrgent && pStr != PriorityCasual {
+				return nil, "", "", fmt.Errorf("payload.priority must be %q or %q, got %q", PriorityUrgent, PriorityCasual, pStr)
+			}
+			priority = pStr
+		}
+	}
+
+	var requested []string
+	seen := make(map[string]struct{})
+	addChannel := func(raw string) {
+		ch := strings.TrimSpace(raw)
+		if ch == "" {
+			return
+		}
+		if _, dup := seen[ch]; dup {
+			return
+		}
+		seen[ch] = struct{}{}
+		requested = append(requested, ch)
+	}
+	if rawChannels, exists := payload["channels"]; exists && rawChannels != nil {
+		list, err := stringSliceArg(rawChannels)
+		if err != nil {
+			return nil, "", "", fmt.Errorf("payload.channels: %w", err)
+		}
+		for _, ch := range list {
+			addChannel(ch)
+		}
+	}
+	if rawChannel, exists := payload["channel"]; exists && rawChannel != nil {
+		ch, ok := rawChannel.(string)
+		if !ok {
+			return nil, "", "", errors.New("payload.channel must be a string")
+		}
+		addChannel(ch)
+	}
+
+	caller := signalCallerFromContext(ctx)
+	if len(requested) == 0 {
+		if caller.Kind == "job" && len(caller.AllowedChannels) > 0 {
+			addChannel(caller.AllowedChannels[0])
+		} else {
+			addChannel(e.cfg.DefaultNotificationChannel())
+		}
+	}
+
+	if e.cfg != nil && e.cfg.HasConfiguredChannels() {
+		known := e.cfg.AllLogicalChannels()
+		for _, ch := range requested {
+			if _, ok := known[ch]; !ok {
+				return nil, "", "", fmt.Errorf("unknown logical channel %q", ch)
+			}
+		}
+	}
+
+	if caller.Kind == "job" && len(caller.AllowedChannels) > 0 {
+		for _, ch := range requested {
+			if !containsString(caller.AllowedChannels, ch) {
+				return nil, "", "", fmt.Errorf("channel %q is not allowed for job %q (allowed_channels: [%s])",
+					ch, caller.ID, strings.Join(caller.AllowedChannels, ", "))
+			}
+		}
+	}
+
+	return requested, msg, priority, nil
+}
+
+func (e *Engine) handleSendMessageSignal(ctx context.Context, _ string, payload map[string]any) error {
+	targetChannels, msg, priority, err := e.parseSendMessageSignalPayload(ctx, payload)
+	if err != nil {
+		return err
+	}
+	caller := signalCallerFromContext(ctx)
+	now := e.now().UTC()
+
+	notif := Notification{
+		Channel:  targetChannels[0],
+		Priority: priority,
+		Message:  msg,
+	}
+	if caller.Kind == "job" && caller.ID != "" {
+		notif.JobID = caller.ID
+	}
+
+	isCasual := priority != PriorityUrgent
+	if isCasual {
+		e.casualDispatchMu.Lock()
+	}
+	dRes, dErr := e.dispatcher.DispatchNotificationChannels(ctx, notif, targetChannels)
+	if dRes.Delivered && e.db != nil {
+		rec := db.Message{
+			SessionID: db.DefaultSessionID,
+			Channel:   strings.Join(targetChannels, ","),
+			Content:   msg,
+			CreatedAt: now,
+		}
+		if caller.Kind == "job" && caller.ID != "" {
+			jobID := caller.ID
+			rec.Role = "job_notification"
+			rec.Source = "job"
+			rec.JobID = &jobID
+		} else {
+			rec.Role = "assistant"
+			rec.Source = e.resolveTimelineSourceForChannels(targetChannels, priority, caller.OriginSource)
+		}
+		if _, insErr := e.db.InsertMessage(ctx, rec); insErr != nil {
+			log.Printf("engine: record core.send_message timeline failed: %v", insErr)
+		}
+	}
+	if isCasual {
+		e.casualDispatchMu.Unlock()
+	}
+
+	if dRes.SuppressedReason != "" {
+		log.Printf("engine: core.send_message suppressed (%s) channels=%v", dRes.SuppressedReason, targetChannels)
+	}
+	return dErr
+}
+
+func (e *Engine) resolveTimelineSourceForChannels(channels []string, priority, originSource string) string {
+	var frontends []string
+	seen := make(map[string]struct{})
+	if e.cfg != nil && e.cfg.HasConfiguredChannels() {
+		for _, ch := range channels {
+			targets, ok := e.cfg.ResolveChannelTargets(ch, priority)
+			if !ok {
+				continue
+			}
+			for _, t := range targets {
+				fe := strings.ToLower(strings.TrimSpace(t.Frontend))
+				if fe == "" {
+					continue
+				}
+				if _, dup := seen[fe]; dup {
+					continue
+				}
+				seen[fe] = struct{}{}
+				frontends = append(frontends, fe)
+			}
+		}
+	}
+	if len(frontends) == 1 {
+		return frontends[0]
+	}
+	if src := strings.ToLower(strings.TrimSpace(originSource)); src != "" {
+		return src
+	}
+	if len(frontends) > 0 {
+		return frontends[0]
+	}
+	return "web"
+}
+
+// EventEndpoints returns metadata copies of all registered adapter signal endpoints sorted by name.
+func (e *Engine) EventEndpoints() []EventEndpoint {
+	e.endpointsMu.RLock()
+	out := make([]EventEndpoint, 0, len(e.eventEndpoints))
+	for _, ep := range e.eventEndpoints {
+		copyEP := EventEndpoint{
+			Name:        ep.Name,
+			Adapter:     ep.Adapter,
+			Description: ep.Description,
+		}
+		if ep.PayloadSchema != nil {
+			copyEP.PayloadSchema = cloneJSONMap(ep.PayloadSchema)
+		}
+		out = append(out, copyEP)
+	}
+	e.endpointsMu.RUnlock()
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// HasEventEndpoint reports whether an adapter signal endpoint with name is registered.
+func (e *Engine) HasEventEndpoint(name string) bool {
+	_, ok := e.lookupEventEndpoint(name)
+	return ok
+}
+
+func (e *Engine) lookupEventEndpoint(name string) (EventEndpoint, bool) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return EventEndpoint{}, false
+	}
+	e.endpointsMu.RLock()
+	ep, ok := e.eventEndpoints[name]
+	e.endpointsMu.RUnlock()
+	return ep, ok
 }
 
 // Start begins scheduling active jobs and enables background task execution.
@@ -755,7 +1056,24 @@ func (e *Engine) DryRunCustomTool(ctx context.Context, toolID string, input RunT
 		}
 		input.Attachments = atts
 	}
-	return e.toolRunner(ctx, e.cfg, tool, input)
+	var bridge *jobToolBridge
+	if input.ToolBridge == nil && len(tool.AllowedEvents) > 0 {
+		var cancelBridge context.CancelFunc
+		bridge, cancelBridge, err = e.startBridgeForTool(ctx, tool, true)
+		if err != nil {
+			return RunToolResult{}, err
+		}
+		defer func() {
+			bridge.Close()
+			cancelBridge()
+		}()
+		input.ToolBridge = bridge.Config()
+	}
+	res, runErr := e.toolRunner(ctx, e.cfg, tool, input)
+	if bridge != nil {
+		res.EmittedEvents = bridge.EventTraces()
+	}
+	return res, runErr
 }
 
 // ExecuteCustomTool executes an approved active custom tool synchronously on behalf of the Agent,
@@ -808,12 +1126,28 @@ func (e *Engine) executeCustomTool(ctx context.Context, toolID string, args map[
 			}
 		}
 	}
+	var bridge *jobToolBridge
+	if len(tool.AllowedEvents) > 0 {
+		var cancelBridge context.CancelFunc
+		bridge, cancelBridge, err = e.startBridgeForTool(ctx, tool, dryRun)
+		if err != nil {
+			return RunToolResult{}, err
+		}
+		defer func() {
+			bridge.Close()
+			cancelBridge()
+		}()
+	}
 	res, runErr := e.toolRunner(ctx, e.cfg, tool, RunToolInput{
 		Args:        args,
 		DryRun:      dryRun,
 		UseDraft:    false,
 		Attachments: atts,
+		ToolBridge:  bridge.Config(),
 	})
+	if bridge != nil {
+		res.EmittedEvents = bridge.EventTraces()
+	}
 	if runErr != nil {
 		log.Printf("engine: custom tool %q (dry_run=%t) failed in %dms (exit=%d): %v", tool.ID, dryRun, res.Duration.Milliseconds(), res.ExitCode, runErr)
 	} else {
@@ -859,8 +1193,19 @@ func (e *Engine) jobTimeoutDuration(job JobMeta) time.Duration {
 	return time.Duration(timeoutSec) * time.Second
 }
 
+func (e *Engine) toolTimeoutDuration(tool ToolMeta) time.Duration {
+	timeoutSec := tool.TimeoutSeconds
+	if timeoutSec <= 0 && e.cfg != nil {
+		timeoutSec = e.cfg.Runner.DefaultTimeoutSeconds
+	}
+	if timeoutSec <= 0 {
+		timeoutSec = 60
+	}
+	return time.Duration(timeoutSec) * time.Second
+}
+
 func (e *Engine) startBridgeForJob(ctx context.Context, job JobMeta, dryRun bool, heldRWStores map[string]bool) (*jobToolBridge, context.CancelFunc, error) {
-	if len(job.AllowedTools) == 0 {
+	if len(job.AllowedTools) == 0 && len(job.AllowedEvents) == 0 {
 		return nil, nil, nil
 	}
 	maxCalls := defaultMaxToolCallsPerJob
@@ -868,13 +1213,68 @@ func (e *Engine) startBridgeForJob(ctx context.Context, job JobMeta, dryRun bool
 		maxCalls = e.cfg.Runner.MaxToolCallsPerJob
 	}
 	bridgeCtx, cancel := context.WithTimeout(ctx, e.jobTimeoutDuration(job))
+	var execFn jobToolExecFunc
+	if len(job.AllowedTools) > 0 {
+		execFn = func(callCtx context.Context, toolID string, args map[string]any) (RunToolResult, error) {
+			return e.executeCustomToolFromJob(callCtx, toolID, args, dryRun, heldRWStores)
+		}
+	}
+	var emitFn scriptEventEmitFunc
+	if len(job.AllowedEvents) > 0 {
+		allowedCopy := append([]string(nil), job.AllowedEvents...)
+		caller := signalCaller{
+			Kind:            "job",
+			ID:              job.ID,
+			AllowedChannels: append([]string(nil), job.AllowedChannels...),
+		}
+		emitFn = func(callCtx context.Context, eventName string, payload any) (EmitResult, error) {
+			return e.emitAuthorizedScriptEvent(withSignalCaller(callCtx, caller), allowedCopy, eventName, payload, dryRun)
+		}
+	}
 	bridge, err := startJobToolBridge(
 		bridgeCtx,
 		job.AllowedTools,
+		job.AllowedEvents,
 		maxCalls,
-		func(callCtx context.Context, toolID string, args map[string]any) (RunToolResult, error) {
-			return e.executeCustomToolFromJob(callCtx, toolID, args, dryRun, heldRWStores)
-		},
+		dryRun,
+		execFn,
+		emitFn,
+		e.RedactString,
+		e.RedactAny,
+	)
+	if err != nil {
+		cancel()
+		return nil, nil, err
+	}
+	return bridge, cancel, nil
+}
+
+func (e *Engine) startBridgeForTool(ctx context.Context, tool ToolMeta, dryRun bool) (*jobToolBridge, context.CancelFunc, error) {
+	if len(tool.AllowedEvents) == 0 {
+		return nil, nil, nil
+	}
+	maxCalls := defaultMaxToolCallsPerJob
+	if e.cfg != nil && e.cfg.Runner.MaxToolCallsPerJob > 0 {
+		maxCalls = e.cfg.Runner.MaxToolCallsPerJob
+	}
+	bridgeCtx, cancel := context.WithTimeout(ctx, e.toolTimeoutDuration(tool))
+	allowedCopy := append([]string(nil), tool.AllowedEvents...)
+	caller := signalCaller{
+		Kind:         "tool",
+		ID:           tool.ID,
+		OriginSource: TurnOriginFromContext(ctx).Source,
+	}
+	emitFn := func(callCtx context.Context, eventName string, payload any) (EmitResult, error) {
+		return e.emitAuthorizedScriptEvent(withSignalCaller(callCtx, caller), allowedCopy, eventName, payload, dryRun)
+	}
+	bridge, err := startJobToolBridge(
+		bridgeCtx,
+		nil,
+		tool.AllowedEvents,
+		maxCalls,
+		dryRun,
+		nil,
+		emitFn,
 		e.RedactString,
 		e.RedactAny,
 	)
@@ -1009,7 +1409,7 @@ func (e *Engine) DryRunJob(ctx context.Context, jobID string, input RunScriptInp
 		input.Attachments = atts
 	}
 	var bridge *jobToolBridge
-	if input.ToolBridge == nil && len(job.AllowedTools) > 0 {
+	if input.ToolBridge == nil && (len(job.AllowedTools) > 0 || len(job.AllowedEvents) > 0) {
 		var cancelBridge context.CancelFunc
 		bridge, cancelBridge, err = e.startBridgeForJob(ctx, job, true, nil)
 		if err != nil {
@@ -1024,13 +1424,14 @@ func (e *Engine) DryRunJob(ctx context.Context, jobID string, input RunScriptInp
 	res, runErr := e.runner(ctx, e.cfg, job, input)
 	if bridge != nil {
 		res.ToolCalls = bridge.Traces()
+		res.EmittedEvents = bridge.EventTraces()
 	}
 	return res, runErr
 }
 
-// EmitEvent dispatches an external or job-emitted event through reserved-prefix, debounce,
+// EmitEvent dispatches an external (Webhook) event through reserved-prefix, debounce,
 // and max_event_depth guards, then asynchronously executes all active jobs subscribed to eventName.
-// Both Webhook (/events/:name) and job emit_events use this single path.
+// system.*, core.*, and adapter.* prefixes are rejected on this external path.
 func (e *Engine) EmitEvent(ctx context.Context, eventName string, payload any) ([]string, error) {
 	eventName = strings.TrimSpace(eventName)
 	if eventName == "" {
@@ -1039,22 +1440,118 @@ func (e *Engine) EmitEvent(ctx context.Context, eventName string, payload any) (
 	if IsReservedSystemEvent(eventName) {
 		return nil, fmt.Errorf("%w: %s", ErrReservedEventName, eventName)
 	}
-	return e.emitEventInternal(ctx, eventName, payload, true)
+	if IsEndpointEvent(eventName) {
+		return nil, fmt.Errorf("%w: %s", ErrEndpointEventForbidden, eventName)
+	}
+	res, err := e.emitEventInternal(ctx, eventName, payload, true, false)
+	if err != nil {
+		return nil, err
+	}
+	return res.TriggeredJobs, nil
+}
+
+// EmitAgentEvent dispatches an event/signal emitted by the unified Agent.
+// Agent may invoke registered core.* and adapter.* endpoints (bypassing webhook debounce)
+// as well as regular custom events, while system.* remains strictly reserved for Engine internals.
+func (e *Engine) EmitAgentEvent(ctx context.Context, eventName string, payload any) (EmitResult, error) {
+	eventName = strings.TrimSpace(eventName)
+	if eventName == "" {
+		return EmitResult{}, errors.New("event name must not be empty")
+	}
+	if IsReservedSystemEvent(eventName) {
+		return EmitResult{}, fmt.Errorf("%w: %s", ErrReservedEventName, eventName)
+	}
+	ctx = withSignalCaller(ctx, signalCaller{
+		Kind:         "agent",
+		OriginSource: TurnOriginFromContext(ctx).Source,
+	})
+	if IsEndpointEvent(eventName) {
+		return e.emitEventInternal(ctx, eventName, payload, false, true)
+	}
+	return e.emitEventInternal(ctx, eventName, payload, true, false)
+}
+
+// emitAuthorizedScriptEvent validates and dispatches an event emitted via the local script
+// bridge from an approved job or custom tool. Every event emitted through the bridge must be
+// declared in allowedEvents. During dryRun, authorization and endpoint payload validation run
+// synchronously without dispatching any side effects.
+func (e *Engine) emitAuthorizedScriptEvent(ctx context.Context, allowedEvents []string, eventName string, payload any, dryRun bool) (EmitResult, error) {
+	eventName = strings.TrimSpace(eventName)
+	if eventName == "" {
+		return EmitResult{}, errors.New("event name must not be empty")
+	}
+	if IsReservedSystemEvent(eventName) {
+		return EmitResult{}, fmt.Errorf("%w: %s", ErrReservedEventName, eventName)
+	}
+	if !containsString(allowedEvents, eventName) {
+		return EmitResult{}, fmt.Errorf("%w: %s", ErrEventNotAllowed, eventName)
+	}
+	if IsEndpointEvent(eventName) {
+		ep, ok := e.lookupEventEndpoint(eventName)
+		if !ok {
+			return EmitResult{}, fmt.Errorf("%w: %s", ErrUnknownEventEndpoint, eventName)
+		}
+		payloadMap, err := normalizeEventPayloadMap(payload)
+		if err != nil {
+			return EmitResult{}, err
+		}
+		if ep.Validate != nil {
+			if err := ep.Validate(ctx, payloadMap); err != nil {
+				return EmitResult{}, err
+			}
+		}
+		if dryRun {
+			return EmitResult{
+				Event:              eventName,
+				TriggeredEndpoints: []string{ep.Name},
+			}, nil
+		}
+		return e.emitEventInternal(ctx, eventName, payloadMap, false, true)
+	}
+	if dryRun {
+		return EmitResult{Event: eventName}, nil
+	}
+	return e.emitEventInternal(ctx, eventName, payload, true, false)
+}
+
+// emitEventFromJobOutput dispatches an event listed in a job's stdout emit_events array.
+// Regular custom events preserve backwards compatibility without requiring allowed_events,
+// whereas core.* and adapter.* signals strictly require explicit declaration in job.AllowedEvents.
+func (e *Engine) emitEventFromJobOutput(ctx context.Context, job JobMeta, eventName string, payload any) (EmitResult, error) {
+	eventName = strings.TrimSpace(eventName)
+	if eventName == "" {
+		return EmitResult{}, errors.New("event name must not be empty")
+	}
+	if IsReservedSystemEvent(eventName) {
+		return EmitResult{}, fmt.Errorf("%w: %s", ErrReservedEventName, eventName)
+	}
+	ctx = withSignalCaller(ctx, signalCaller{
+		Kind:            "job",
+		ID:              job.ID,
+		AllowedChannels: append([]string(nil), job.AllowedChannels...),
+	})
+	if IsEndpointEvent(eventName) {
+		if !containsString(job.AllowedEvents, eventName) {
+			return EmitResult{}, fmt.Errorf("%w: %s", ErrEventNotAllowed, eventName)
+		}
+		return e.emitEventInternal(ctx, eventName, payload, false, true)
+	}
+	return e.emitEventInternal(ctx, eventName, payload, true, false)
 }
 
 // emitSystemEvent dispatches an internal engine lifecycle event (under the reserved "system."
 // prefix), bypassing webhook debounce while still enforcing max_event_depth and per-job
 // concurrent execution guards.
 func (e *Engine) emitSystemEvent(ctx context.Context, eventName string, payload map[string]any) {
-	if _, err := e.emitEventInternal(ctx, eventName, payload, false); err != nil {
+	if _, err := e.emitEventInternal(ctx, eventName, payload, false, false); err != nil {
 		log.Printf("engine: system event %q failed: %v", eventName, err)
 	}
 }
 
-func (e *Engine) emitEventInternal(ctx context.Context, eventName string, payload any, applyDebounce bool) ([]string, error) {
+func (e *Engine) emitEventInternal(ctx context.Context, eventName string, payload any, applyDebounce bool, allowEndpoints bool) (EmitResult, error) {
 	eventName = strings.TrimSpace(eventName)
 	if eventName == "" {
-		return nil, errors.New("event name must not be empty")
+		return EmitResult{}, errors.New("event name must not be empty")
 	}
 
 	depth := EventDepth(ctx)
@@ -1063,7 +1560,31 @@ func (e *Engine) emitEventInternal(ctx context.Context, eventName string, payloa
 		maxDepth = 3
 	}
 	if depth >= maxDepth {
-		return nil, fmt.Errorf("%w: event %q at depth %d (limit %d)", ErrMaxEventDepthExceeded, eventName, depth, maxDepth)
+		return EmitResult{}, fmt.Errorf("%w: event %q at depth %d (limit %d)", ErrMaxEventDepthExceeded, eventName, depth, maxDepth)
+	}
+
+	var (
+		endpoint        EventEndpoint
+		hasEndpoint     bool
+		endpointPayload map[string]any
+	)
+	if allowEndpoints && IsEndpointEvent(eventName) {
+		ep, ok := e.lookupEventEndpoint(eventName)
+		if !ok {
+			return EmitResult{}, fmt.Errorf("%w: %s", ErrUnknownEventEndpoint, eventName)
+		}
+		pm, err := normalizeEventPayloadMap(payload)
+		if err != nil {
+			return EmitResult{}, err
+		}
+		if ep.Validate != nil {
+			if err := ep.Validate(ctx, pm); err != nil {
+				return EmitResult{}, err
+			}
+		}
+		endpoint = ep
+		hasEndpoint = true
+		endpointPayload = pm
 	}
 
 	if applyDebounce {
@@ -1074,7 +1595,7 @@ func (e *Engine) emitEventInternal(ctx context.Context, eventName string, payloa
 			last, exists := e.lastEventAt[eventName]
 			if exists && now.Sub(last) < time.Duration(debounceSec)*time.Second {
 				e.eventMu.Unlock()
-				return nil, fmt.Errorf("%w: %s", ErrEventDebounced, eventName)
+				return EmitResult{}, fmt.Errorf("%w: %s", ErrEventDebounced, eventName)
 			}
 			e.lastEventAt[eventName] = now
 			e.eventMu.Unlock()
@@ -1083,7 +1604,7 @@ func (e *Engine) emitEventInternal(ctx context.Context, eventName string, payloa
 
 	allJobs, err := e.jobs.ListJobs()
 	if err != nil {
-		return nil, fmt.Errorf("list jobs for event %q: %w", eventName, err)
+		return EmitResult{}, fmt.Errorf("list jobs for event %q: %w", eventName, err)
 	}
 
 	var matched []JobMeta
@@ -1096,12 +1617,32 @@ func (e *Engine) emitEventInternal(ctx context.Context, eventName string, payloa
 		}
 	}
 
-	triggered := make([]string, 0, len(matched))
+	result := EmitResult{
+		Event:         eventName,
+		TriggeredJobs: make([]string, 0, len(matched)),
+	}
 	// Increment event depth for downstream executions so both emit_events and any
-	// system events triggered indirectly by subscriber jobs remain bounded by max_event_depth.
+	// system/core/adapter events triggered indirectly by subscriber jobs remain bounded by max_event_depth.
 	baseCtx := WithEventDepth(e.baseContext(), depth+1)
+	if caller := signalCallerFromContext(ctx); caller.Kind != "" || caller.OriginSource != "" {
+		baseCtx = withSignalCaller(baseCtx, caller)
+	}
+
+	if hasEndpoint {
+		result.TriggeredEndpoints = []string{endpoint.Name}
+		epCopy := endpoint
+		payloadCopy := cloneJSONMap(endpointPayload)
+		e.beginAsyncTask()
+		go func() {
+			defer e.endAsyncTask()
+			if err := epCopy.Handler(baseCtx, epCopy.Name, payloadCopy); err != nil {
+				log.Printf("engine: signal event endpoint %q failed: %v", epCopy.Name, err)
+			}
+		}()
+	}
+
 	for _, job := range matched {
-		triggered = append(triggered, job.ID)
+		result.TriggeredJobs = append(result.TriggeredJobs, job.ID)
 		jobID := job.ID
 		e.beginAsyncTask()
 		go func() {
@@ -1117,7 +1658,7 @@ func (e *Engine) emitEventInternal(ctx context.Context, eventName string, payloa
 		}()
 	}
 
-	return triggered, nil
+	return result, nil
 }
 
 // ExecuteJob runs a single job via RunScript, applies state transitions, records job_runs,
@@ -1164,7 +1705,7 @@ func (e *Engine) ExecuteJob(ctx context.Context, jobID string, input RunScriptIn
 	}
 
 	var bridge *jobToolBridge
-	if input.ToolBridge == nil && len(job.AllowedTools) > 0 {
+	if input.ToolBridge == nil && (len(job.AllowedTools) > 0 || len(job.AllowedEvents) > 0) {
 		var cancelBridge context.CancelFunc
 		bridge, cancelBridge, err = e.startBridgeForJob(ctx, job, input.DryRun, heldRWStores)
 		if err != nil {
@@ -1180,6 +1721,7 @@ func (e *Engine) ExecuteJob(ctx context.Context, jobID string, input RunScriptIn
 	res, runErr := e.runner(ctx, e.cfg, job, input)
 	if bridge != nil {
 		res.ToolCalls = bridge.Traces()
+		res.EmittedEvents = bridge.EventTraces()
 	}
 	if input.DryRun {
 		return res, runErr
@@ -1545,12 +2087,25 @@ func (e *Engine) finalizeJobSuccess(
 			job.ID, triggerType, durationMS, mode, shouldNotify, notified)
 	}
 
-	// 5. Chain emit_events through Engine.EmitEvent (ctx already carries the incremented depth
-	// when this job itself was triggered by an event).
+	// 5. Chain emit_events through Engine (ctx already carries the incremented depth
+	// when this job itself was triggered by an event). adapter.* events require
+	// explicit declaration in job.AllowedEvents.
 	if len(out.EmitEvents) > 0 {
 		for _, ev := range out.EmitEvents {
-			if _, err := e.EmitEvent(ctx, ev.Name, ev.Payload); err != nil {
+			if _, err := e.emitEventFromJobOutput(ctx, job, ev.Name, ev.Payload); err != nil {
 				log.Printf("engine: emit_events from %q (%q): %v", job.ID, ev.Name, err)
+				if errors.Is(err, ErrEventNotAllowed) {
+					warnMsg := fmt.Sprintf("ジョブ「%s」(%s)が許可されていないシグナル %q の発火を要求したためブロックしました（allowed_events: [%s]）。",
+						jobDisplayName(job), job.ID, strings.TrimSpace(ev.Name), strings.Join(job.AllowedEvents, ", "))
+					if _, wErr := e.dispatcher.DispatchNotification(ctx, Notification{
+						JobID:    job.ID,
+						Channel:  e.cfg.SystemLogNotificationChannel(),
+						Priority: PriorityUrgent,
+						Message:  warnMsg,
+					}); wErr != nil {
+						log.Printf("engine: dispatch event-rejection alert for %q: %v", job.ID, wErr)
+					}
+				}
 			}
 		}
 	}

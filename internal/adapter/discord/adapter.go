@@ -353,6 +353,27 @@ func (a *Adapter) baseContext() context.Context {
 // Name implements core.FrontendSink.
 func (a *Adapter) Name() string { return "discord" }
 
+func (a *Adapter) sendTextToChannel(chID, text string) error {
+	chunks := prepareDiscordMessages(text)
+	for _, chunk := range chunks {
+		sent, err := a.session.ChannelMessageSend(chID, chunk)
+		if err != nil {
+			return err
+		}
+		if sent != nil {
+			a.recordLatestChannelMessage(chID, sent.ID)
+			a.recordChannelContext(chID, channelContextEntry{
+				MessageID: sent.ID,
+				AuthorID:  a.getBotUserID(),
+				IsBot:     true,
+				Content:   chunk,
+				CreatedAt: a.currentTime().UTC(),
+			})
+		}
+	}
+	return nil
+}
+
 // Start opens the Discord gateway connection.
 func (a *Adapter) Start(ctx context.Context) error {
 	a.mu.Lock()
@@ -391,24 +412,7 @@ func (a *Adapter) SendNotification(_ context.Context, n core.Notification) error
 			return err
 		}
 	}
-	chunks := prepareDiscordMessages(n.Message)
-	for _, chunk := range chunks {
-		sent, err := a.session.ChannelMessageSend(chID, chunk)
-		if err != nil {
-			return err
-		}
-		if sent != nil {
-			a.recordLatestChannelMessage(chID, sent.ID)
-			a.recordChannelContext(chID, channelContextEntry{
-				MessageID: sent.ID,
-				AuthorID:  a.getBotUserID(),
-				IsBot:     true,
-				Content:   chunk,
-				CreatedAt: a.currentTime().UTC(),
-			})
-		}
-	}
-	return nil
+	return a.sendTextToChannel(chID, n.Message)
 }
 
 // SendApprovalRequest implements core.FrontendSink, posting a read-only notification

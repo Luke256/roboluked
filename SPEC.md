@@ -276,6 +276,7 @@ agent_trace:
   "attachment_ids": [],
   "allowed_channels": ["discord_main", "traq_times"],
   "allowed_tools": ["weather_fetch"],
+  "allowed_events": ["core.send_message"],
   "model_profile": "strong_flex",
   "timeout_seconds": 30,
   "max_consecutive_failures": 3,
@@ -291,6 +292,7 @@ agent_trace:
 
 * `allowed_channels`（任意）: 指定した論理チャンネル以外への通知要求をブロックし、`system_log_channel` へ警告通知する。
 * `allowed_tools`（任意）: このジョブから `roboluke.call_tool(...)` で呼び出しを許可する承認済みカスタムツール ID の配列。宣言がある場合のみ実行ごとの使い捨てローカルツールブリッジを起動し、ジョブと宣言ツールの `rw` ストアロックを和集合で一括取得してデッドロックを防止する。参照中のカスタムツールは削除できない（参照チェック付き）。
+* `allowed_events`（任意）: このジョブから `emit_events` または `roboluke.emit_event(...)` で発火を許可するシグナル／イベント名の配列。特に Core／アダプタシグナル（`core.*` / `adapter.*`）の発火には明示宣言＆人間承認が必須（未宣言時はブロックし `system_log_channel` へ警告通知）。`system.*` は予約済みのため宣言不可。
 * `model_profile`（任意）: `mode: "agent"` で起動する際に `llm.routes.auto_job` の代わりに使う名前付きモデルプロファイル（`llm.models` に定義済みであること）。
 * `attachment_ids`（任意）: ジョブが参照するキャッシュ済み添付ファイル ID 配列。`dry_run` では実ファイルを渡さず、承認後の本番実行時のみ `runTmpDir/attachments/` へ使い捨てコピーを配置して `context.attachments` で渡す。
 
@@ -311,6 +313,9 @@ agent_trace:
     * `system.approval.requested`: 承認依頼作成時（`request_id`, `kind` (`"job"`/`"tool"`), `target_id`, `summary`, `requested_at`）
     * `system.approval.approved`: 承認・本番昇格時（`request_id`, `kind`, `target_id`, `name`, `summary`, `resolved_by`, `resolved_at`）
     * `system.approval.rejected`: 承認却下時（`request_id`, `kind`, `target_id`, `summary`, `resolved_by`, `resolved_at`）
+  * **Core／アダプタシグナルエンドポイント（`core.*` / `adapter.*` 予約プレフィックス）:** Core 組み込み機能やアダプタ固有機能（`EventEndpointRegistrar` / `Engine.RegisterEventEndpoint` 経由で登録）を非同期実行するアクションエンドポイント。外部 Webhook からは発火不可（HTTP 403）。Agent は `emit_event` ツールから直接発火でき、ジョブ（`emit_events` / `roboluke.emit_event`）およびカスタムツール（`roboluke.emit_event`）は `meta.allowed_events` での明示宣言＆承認が必要。デバウンス対象外で、ペイロード検証はディスパッチ前に同期実行される。
+    * `core.send_message`: 論理チャンネル（`channel` / `channels`、省略時は `default_channel`）へ `Dispatcher` 経由でメッセージを送信（`message` 必須、`priority`: `"urgent"` 既定 / `"casual"` 任意）。`casual` のおやすみ時間・クールダウン・日次上限、ジョブ発火時の `allowed_channels`、および送信成功時の `messages` タイムライン記録を含め通常の送信と同様に扱う。
+    * `adapter.<name>.*`: アダプタ固有機能用の拡張名前空間（各アダプタが `EventEndpointRegistrar` を実装すると `RegisterSink` 時に自動登録）。
 
 ### ドラフト昇格・破棄・ロールバック
 1. 承認依頼時に `script.draft.py` / `meta.draft.json` の SHA-256 ハッシュと変更サマリを `approvals.payload_json` に保存する。
@@ -344,6 +349,7 @@ Agent が対話・自律処理中に直接呼び出せる再利用可能な Pyth
     { "name": "tasks", "mode": "rw" }
   ],
   "env_keys": [],
+  "allowed_events": [],
   "timeout_seconds": 30,
   "created_at": "2026-12-05T12:00:00+09:00",
   "updated_at": "2026-12-05T12:00:00+09:00"
@@ -362,13 +368,13 @@ Agent が対話・自律処理中に直接呼び出せる再利用可能な Pyth
 ジョブ（`RunScript`）とカスタムツール（`RunToolScript`）は共通の `runPythonSandbox` 経由で `uv run --no-project --quiet <script>` を実行する。
 
 ### 入力（Core → スクリプト）
-* **共通 Python SDK（`roboluke` モジュール）:** ジョブ・カスタムツール共通で標準ライブラリのみの極小モジュール `roboluke.py` を `runTmpDir/_sdk/` へ配置し `PYTHONPATH` で自動注入する（PEP 723 `dependencies = []` のまま利用可、従来の直接 `sys.stdin` / `print(json.dumps(...))` とも完全互換）。提供関数: `load_input()`, `args()`, `context()`, `is_dry_run()`, `stores()`, `open_store(name)`, `attachments()`, `allowed_tools()`, `call_tool(tool_id, args)`（ジョブ専用・失敗時 `ToolCallError`）, `log(...)`（stderr）, `emit({...})`（stdout JSON）。
+* **共通 Python SDK（`roboluke` モジュール）:** ジョブ・カスタムツール共通で標準ライブラリのみの極小モジュール `roboluke.py` を `runTmpDir/_sdk/` へ配置し `PYTHONPATH` で自動注入する（PEP 723 `dependencies = []` のまま利用可、従来の直接 `sys.stdin` / `print(json.dumps(...))` とも完全互換）。提供関数: `load_input()`, `args()`, `context()`, `is_dry_run()`, `stores()`, `open_store(name)`, `attachments()`, `allowed_tools()`, `allowed_events()`, `call_tool(tool_id, args)`（ジョブ専用・失敗時 `ToolCallError`）, `emit_event(name, payload)`（ジョブ・カスタムツール共通・`meta.allowed_events` 宣言必須・失敗時 `EventEmitError`、`dry_run` 中は検証のみで実送信抑止）, `log(...)`（stderr）, `emit({...})`（stdout JSON）。
 * **環境変数（ホワイトリスト方式）:** 親プロセス（Core）の環境変数は継承しない。以下のみ渡す。
   * 最小実行環境: `PATH`, `PYTHONPATH`（`runTmpDir/_sdk`）, `TZ`, `UV_CACHE_DIR`, `UV_PYTHON_INSTALL_DIR`（`<uv_cache_dir>/python`）, `HOME`（実行ごとの一時ディレクトリ）
   * Windows のみ追加: `USERPROFILE`, `TEMP`, `TMP`, `SYSTEMROOT`
-  * Core 自動注入: ジョブは `JOB_ID`、カスタムツールは `TOOL_ID`。`meta.allowed_tools` を宣言したジョブのみ使い捨てツールブリッジ用の `ROBOLUKE_TOOL_BRIDGE_URL` / `ROBOLUKE_TOOL_BRIDGE_TOKEN`（32B ランダムワンタイム Bearer トークン）を注入
+  * Core 自動注入: ジョブは `JOB_ID`、カスタムツールは `TOOL_ID`。`meta.allowed_tools` または `meta.allowed_events` を宣言したジョブ、および `meta.allowed_events` を宣言したカスタムツール実行時のみ使い捨てローカルブリッジ用の `ROBOLUKE_TOOL_BRIDGE_URL` / `ROBOLUKE_TOOL_BRIDGE_TOKEN`（32B ランダムワンタイム Bearer トークン）を注入
   * 許可シークレット: `meta.json` の `env_keys` に列挙されたキーのみ `job_secrets.env` から抽出して注入（予約済みシステム変数名は拒否）
-* **ジョブからのカスタムツール呼び出し（ローカルツールブリッジ）:** `meta.allowed_tools` が非空のジョブ実行中のみ `127.0.0.1:0` で一時 HTTP サーバー（`POST /v1/tools/{tool_id}`、リクエストは `{"args": {...}}` のみ）を起動する。定数時間 Bearer 認証・`allowed_tools` 認可・`status == active` 確認・回数上限（`runner.max_tool_calls_per_job`）・出力リダクション（ツール側シークレット隔離）を強制し、`dry_run` はツール側へも自動伝播する。カスタムツール実行時はブリッジを起動しないため再帰呼び出しは不可（ジョブ → ツールの 1 段固定）。
+* **ジョブ／カスタムツールからのローカルブリッジ:** `meta.allowed_tools` または `meta.allowed_events` が非空のジョブ、あるいは `meta.allowed_events` が非空のカスタムツール実行中のみ `127.0.0.1:0` で一時 HTTP サーバー（`POST /v1/tools/{tool_id}` および `POST /v1/events`）を起動する。定数時間 Bearer 認証・`allowed_tools` / `allowed_events` 認可・回数上限（`runner.max_tool_calls_per_job`）・出力リダクションを強制し、`dry_run` 中のイベント発火は認可とペイロード検証のみ行い副作用を抑止する。カスタムツール実行時は `POST /v1/tools/{tool_id}` を常に拒否（HTTP 403）し、ツール再帰呼び出し不可を維持する。
 * **OS ユーザー隔離（Linux / Docker 本番）:** Core が `root` で起動し `runner.sandbox_user`（既定 `"runner"`、コンテナ内 UID/GID `10001`）が存在する場合、`uv run` 子プロセスのみ `SysProcAttr.Credential` で非特権 UID/GID へ降格する。起動時に `data/` 配下の `other` 権限（`o-rwx`）のみを落とし、さらに `jobs/`・`tools/`・`stores/`・`data/` 配下のファイル作成・アトミック上書き時はマウント元の非 root 所有者（例: Arcane の `1000:1000`）を自動継承するため、ホスト・Arcane からの読み書きを保ったまま子プロセスから `/proc/1/environ`・`core.db`・`job_secrets.env`・`attachments/`・スクリプト改ざんを OS 権限で遮断する（コンテナに `user:` を指定して非 root 起動した場合は UID 降格が無効化され、起動ログに理由が出力される）。`jobs/<id>/`・`tools/<id>/` は常に読み取り・通過のみ（書込不可）とし、本番 `mode: "rw"` 宣言された `stores/<name>/` のみ `runner` グループ書込可（`0770` / `0660`）にする。
 * **作業ディレクトリ:** すべてのジョブ・カスタムツールで常に実行ごとの使い捨て一時ディレクトリ（`runTmpDir`）。
 * **名前付きデータストア（`stores`）のマウントと保護:**
@@ -477,6 +483,7 @@ type Reply struct {
 * **ジョブ管理:** `list_jobs`, `read_job`, `list_available_secrets`（キー名のみ、値は非公開）, `save_draft`, `discard_draft`, `dry_run`, `request_approval`
 * **カスタムツール管理・実行:** `list_tools`, `read_tool`, `save_tool_draft`, `discard_tool_draft`, `dry_run_tool`, `request_tool_approval`, および承認済み有効ツールの動的登録 `tool_<tool_id>`
 * **記憶・履歴・リマインダー:** `save_memory`, `delete_memory`, `search_messages`, `create_reminder`, `list_reminders`, `cancel_reminder`
+* **シグナル・イベント:** `list_event_endpoints`（登録済み `core.*` / `adapter.*` エンドポイント一覧・スキーマ参照）, `emit_event`（Core／アダプタシグナルまたはカスタムイベントの非同期発火、`system.*` は不可）
 * **名前付きデータストア（読み取り専用）:** `list_stores`, `inspect_store`（DDL・行数・参照元確認）, `query_store`（`mode=ro` + `PRAGMA query_only=ON`・タイムアウト／行数上限付き任意 `SELECT`/`WITH`/`EXPLAIN`）
 * **情報取得・添付:** `fetch_url`（SSRF 対策付き読み取り専用 HTTP GET）, `web_search`（`llm.routes.search` による Google Search Grounding 独立サブ呼び出し）, `list_attachments`, `read_attachment`（テキスト部分読み取り・バイナリ拒否）
 * **自己診断（読み取り専用）:** `list_agent_traces`, `read_agent_trace`, `list_job_runs`
@@ -507,7 +514,7 @@ type Reply struct {
 
 ### Webhook サーバー（`internal/adapter/webhook`）
 * `GET /healthz`: ヘルスチェック
-* `POST /events/{name}`: 外部イベントを `Engine.EmitEvent` へ投入。`Authorization: Bearer <token>` または `X-Webhook-Token: <token>` による定数時間比較認証が必須（`WEBHOOK_TOKEN` 未設定時は起動拒否）。ボディ上限 1MiB。予約済み `system.*` イベント名は HTTP 403、デバウンス超過・連鎖深度超過は HTTP 429 を返す。
+* `POST /events/{name}`: 外部イベントを `Engine.EmitEvent` へ投入。`Authorization: Bearer <token>` または `X-Webhook-Token: <token>` による定数時間比較認証が必須（`WEBHOOK_TOKEN` 未設定時は起動拒否）。ボディ上限 1MiB。予約済み `system.*` および内部エンドポイント用 `core.*` / `adapter.*` イベント名は HTTP 403、デバウンス超過・連鎖深度超過は HTTP 429 を返す。
 
 ### 管理用ダッシュボード（`internal/adapter/dashboard` + `web/`）
 * Tailscale / LAN 内限定利用を前提とした管理 UI（認証なし、`http.NewCrossOriginProtection()` による CSRF 保護のみ）。

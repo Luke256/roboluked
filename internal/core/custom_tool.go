@@ -46,6 +46,7 @@ type ToolMeta struct {
 	AcceptsAttachments bool           `json:"accepts_attachments,omitempty"`
 	Stores             []StoreAccess  `json:"stores,omitempty"`
 	EnvKeys            []string       `json:"env_keys"`
+	AllowedEvents      []string       `json:"allowed_events,omitempty"`
 	TimeoutSeconds     int            `json:"timeout_seconds"`
 	CreatedAt          time.Time      `json:"created_at"`
 	UpdatedAt          time.Time      `json:"updated_at"`

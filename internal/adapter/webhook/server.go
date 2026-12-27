@@ -132,6 +132,12 @@ func (s *Server) handleEvent(w http.ResponseWriter, r *http.Request) {
 				"event":  name,
 				"error":  "system.* event names are reserved for internal engine events",
 			})
+		case errors.Is(err, core.ErrEndpointEventForbidden):
+			writeJSON(w, http.StatusForbidden, map[string]any{
+				"status": "forbidden_event_name",
+				"event":  name,
+				"error":  "core.* and adapter.* event names are restricted to internal Agent and authorized jobs/tools",
+			})
 		case errors.Is(err, core.ErrEventDebounced):
 			writeJSON(w, http.StatusTooManyRequests, map[string]any{
 				"status": "debounced",

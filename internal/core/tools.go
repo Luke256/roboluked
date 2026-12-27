@@ -133,8 +133,8 @@ func NewStandardToolRegistry(eng *Engine, httpClient *http.Client, fetchMaxChars
 			"type": "object",
 			"properties": map[string]any{
 				"job_id":       map[string]any{"type": "string", "description": "Job ID (safe directory name)"},
-				"meta":         map[string]any{"type": "object", "description": "Optional meta.draft.json object or partial patch (name, description, status, triggers [{type:'once'|'schedule'|'event', after, at, on_approve, expr, name}], args, stores [{name, mode:'ro'|'rw'}], env_keys, attachment_ids, allowed_channels, allowed_tools, model_profile, timeout_seconds, max_consecutive_failures)"},
-				"script":       map[string]any{"type": "string", "description": "Optional PEP 723 Python script for script.draft.py. Use `import roboluke` (standard-library SDK: args(), context(), is_dry_run(), open_store(name), attachments(), call_tool(tool_id, args), log(...), emit({...})) or sys.stdin/stdout JSON directly. Only declared meta.env_keys secrets are injected via os.environ; stdout must print a single JSON object (include notify:true to send notifications)."},
+				"meta":         map[string]any{"type": "object", "description": "Optional meta.draft.json object or partial patch (name, description, status, triggers [{type:'once'|'schedule'|'event', after, at, on_approve, expr, name}], args, stores [{name, mode:'ro'|'rw'}], env_keys, attachment_ids, allowed_channels, allowed_tools, allowed_events, model_profile, timeout_seconds, max_consecutive_failures)"},
+				"script":       map[string]any{"type": "string", "description": "Optional PEP 723 Python script for script.draft.py. Use `import roboluke` (standard-library SDK: args(), context(), is_dry_run(), open_store(name), attachments(), call_tool(tool_id, args), emit_event(name, payload), log(...), emit({...})) or sys.stdin/stdout JSON directly. Only declared meta.env_keys secrets are injected via os.environ; stdout must print a single JSON object (include notify:true to send notifications)."},
 				"replace_meta": map[string]any{"type": "boolean", "description": "If true, replace meta.draft.json instead of merging into existing job metadata (default false)"},
 			},
 			"required": []string{"job_id"},
@@ -517,6 +517,54 @@ func NewStandardToolRegistry(eng *Engine, httpClient *http.Client, fetchMaxChars
 
 	// 12d. Named SQLite data stores (read-only inspection & querying)
 	registerStoreTools(reg, eng)
+
+	// 12e. Signal / Event emission and endpoint discovery
+	reg.Register(llm.ToolDef{
+		Name:        "list_event_endpoints",
+		Description: "List registered Core and adapter signal endpoints (core.*, adapter.*) that can be invoked via emit_event or declared in job/tool meta.allowed_events, including their payload schemas.",
+		Parameters: map[string]any{
+			"type":       "object",
+			"properties": map[string]any{},
+		},
+	}, func(_ context.Context, _ map[string]any) (map[string]any, error) {
+		eps := eng.EventEndpoints()
+		return map[string]any{
+			"endpoints": eps,
+			"count":     len(eps),
+		}, nil
+	})
+
+	reg.Register(llm.ToolDef{
+		Name:        "emit_event",
+		Description: "Emit a signal/event asynchronously to trigger subscribed event-driven jobs or invoke a registered Core/adapter signal endpoint (e.g. core.send_message). Reserved system.* events cannot be emitted.",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"name":    map[string]any{"type": "string", "description": "Event or signal endpoint name (e.g. 'core.send_message', an adapter.* endpoint, or a custom event name)"},
+				"payload": map[string]any{"type": "object", "description": "Optional JSON object payload passed to the signal endpoint or subscribed jobs"},
+			},
+			"required": []string{"name"},
+		},
+	}, func(ctx context.Context, args map[string]any) (map[string]any, error) {
+		name := strings.TrimSpace(stringArg(args, "name"))
+		if name == "" {
+			return nil, errors.New("name must not be empty")
+		}
+		var payload any
+		if raw, ok := args["payload"]; ok && raw != nil {
+			payload = raw
+		}
+		res, err := eng.EmitAgentEvent(ctx, name, payload)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"ok":                  true,
+			"event":               res.Event,
+			"triggered_endpoints": res.TriggeredEndpoints,
+			"triggered_jobs":      res.TriggeredJobs,
+		}, nil
+	})
 
 	// 13. Custom tool management + dynamic tool_<id> execution
 	registerCustomToolManagementTools(reg, eng)

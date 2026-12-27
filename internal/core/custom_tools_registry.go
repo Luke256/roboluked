@@ -63,8 +63,8 @@ func registerCustomToolManagementTools(reg *ToolRegistry, eng *Engine) {
 			"type": "object",
 			"properties": map[string]any{
 				"tool_id":      map[string]any{"type": "string", "description": "Custom tool ID matching ^[a-z][a-z0-9_]{0,47}$ (without 'tool_' prefix)"},
-				"meta":         map[string]any{"type": "object", "description": "Optional meta.draft.json object or partial patch (name, description, status, parameters JSON Schema object, accepts_attachments, stores [{name, mode:'ro'|'rw'}], env_keys, timeout_seconds)"},
-				"script":       map[string]any{"type": "string", "description": "Optional PEP 723 Python script for script.draft.py. Use `import roboluke` (standard-library SDK: args(), context(), is_dry_run(), open_store(name), attachments(), log(...), emit({...})) or sys.stdin/stdout JSON directly — declared meta.env_keys secrets are injected via os.environ — and print a single JSON object to stdout."},
+				"meta":         map[string]any{"type": "object", "description": "Optional meta.draft.json object or partial patch (name, description, status, parameters JSON Schema object, accepts_attachments, stores [{name, mode:'ro'|'rw'}], env_keys, allowed_events, timeout_seconds)"},
+				"script":       map[string]any{"type": "string", "description": "Optional PEP 723 Python script for script.draft.py. Use `import roboluke` (standard-library SDK: args(), context(), is_dry_run(), open_store(name), attachments(), emit_event(name, payload), log(...), emit({...})) or sys.stdin/stdout JSON directly — declared meta.env_keys secrets are injected via os.environ — and print a single JSON object to stdout."},
 				"replace_meta": map[string]any{"type": "boolean", "description": "If true, replace meta.draft.json instead of merging into existing tool metadata (default false)"},
 			},
 			"required": []string{"tool_id"},
@@ -290,6 +290,7 @@ func toolListCustomTools(eng *Engine) (map[string]any, error) {
 			"accepts_attachments": meta.AcceptsAttachments,
 			"stores":              meta.Stores,
 			"env_keys":            meta.EnvKeys,
+			"allowed_events":      meta.AllowedEvents,
 			"timeout_seconds":     meta.TimeoutSeconds,
 			"has_draft":           hasDraft,
 		}
@@ -373,8 +374,12 @@ func toolSaveCustomToolDraft(eng *Engine, args map[string]any) (map[string]any, 
 
 	effectiveAcceptsAtt := resolveEffectiveToolAcceptsAttachments(eng, toolID, metaPatch, replaceMeta)
 	effectiveStores := resolveEffectiveToolStores(eng, toolID, metaPatch, replaceMeta)
+	effectiveAllowedEvents := resolveEffectiveToolAllowedEvents(eng, toolID, metaPatch, replaceMeta)
+	if err := validateDraftAllowedEventsAvailable(eng, effectiveAllowedEvents); err != nil {
+		return nil, err
+	}
 	if scriptPtr != nil {
-		if err := validateCustomToolScript(effectiveAcceptsAtt, effectiveStores, *scriptPtr); err != nil {
+		if err := validateCustomToolScript(effectiveAcceptsAtt, effectiveStores, effectiveAllowedEvents, *scriptPtr); err != nil {
 			return nil, err
 		}
 	}
@@ -393,7 +398,7 @@ func toolSaveCustomToolDraft(eng *Engine, args map[string]any) (map[string]any, 
 	}
 	if scriptPtr == nil {
 		if existingScript, ok := readEffectiveCustomToolScript(eng, toolID); ok {
-			if err := validateCustomToolScript(savedMeta.AcceptsAttachments, savedMeta.Stores, existingScript); err != nil {
+			if err := validateCustomToolScript(savedMeta.AcceptsAttachments, savedMeta.Stores, savedMeta.AllowedEvents, existingScript); err != nil {
 				resp["warnings"] = []string{err.Error()}
 			}
 		}
@@ -447,6 +452,15 @@ func toolDryRunCustomTool(ctx context.Context, eng *Engine, args map[string]any)
 		}
 	}
 
+	var effectiveAllowedEvents []string
+	if useDraft && fileExists(filepath.Join(dir, "meta.draft.json")) {
+		if m, err := LoadToolMeta(filepath.Join(dir, "meta.draft.json")); err == nil {
+			effectiveAllowedEvents = m.AllowedEvents
+		}
+	} else if m, err := eng.CustomTools().GetTool(toolID); err == nil {
+		effectiveAllowedEvents = m.AllowedEvents
+	}
+
 	out := map[string]any{
 		"exit_code":   res.ExitCode,
 		"timed_out":   res.TimedOut,
@@ -457,10 +471,14 @@ func toolDryRunCustomTool(ctx context.Context, eng *Engine, args map[string]any)
 		"stdin_input": ToolScriptInput{
 			Args: scriptArgs,
 			Context: ToolScriptContext{
-				DryRun:      true,
-				Attachments: dryAtts,
+				DryRun:        true,
+				Attachments:   dryAtts,
+				AllowedEvents: effectiveAllowedEvents,
 			},
 		},
+	}
+	if len(res.EmittedEvents) > 0 {
+		out["emitted_events"] = res.EmittedEvents
 	}
 	if runErr != nil {
 		out["error"] = runErr.Error()
@@ -468,7 +486,7 @@ func toolDryRunCustomTool(ctx context.Context, eng *Engine, args map[string]any)
 	return redactToolOutput(eng, out), nil
 }
 
-func validateCustomToolScript(acceptsAttachments bool, stores []StoreAccess, script string) error {
+func validateCustomToolScript(acceptsAttachments bool, stores []StoreAccess, allowedEvents []string, script string) error {
 	for _, badEnv := range nonexistentJobEnvVars {
 		if strings.Contains(script, badEnv) {
 			return fmt.Errorf(
@@ -497,6 +515,9 @@ func validateCustomToolScript(acceptsAttachments bool, stores []StoreAccess, scr
 	if len(stores) > 0 && !scriptReadsInput(script) {
 		return errors.New("tool declares stores, but script does not read input; use `import roboluke` (roboluke.open_store(name)) or `json.load(sys.stdin)`")
 	}
+	if err := validateScriptEmitEventUsage(allowedEvents, script); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -513,8 +534,42 @@ func validateSavedToolDraftBeforeApproval(eng *Engine, toolID string) error {
 	} else if m, err := eng.CustomTools().GetTool(toolID); err == nil {
 		meta = m
 	}
+	if err := validateDraftAllowedEventsAvailable(eng, meta.AllowedEvents); err != nil {
+		return err
+	}
 	if script, ok := readEffectiveCustomToolScript(eng, toolID); ok {
-		return validateCustomToolScript(meta.AcceptsAttachments, meta.Stores, script)
+		return validateCustomToolScript(meta.AcceptsAttachments, meta.Stores, meta.AllowedEvents, script)
+	}
+	return nil
+}
+
+func resolveEffectiveToolAllowedEvents(eng *Engine, toolID string, metaPatch map[string]any, replaceMeta bool) []string {
+	if metaPatch != nil {
+		if raw, exists := metaPatch["allowed_events"]; exists {
+			if raw == nil {
+				return nil
+			}
+			var names []string
+			if err := decodePatchField("allowed_events", raw, &names); err == nil {
+				return names
+			}
+			return nil
+		}
+		if replaceMeta {
+			return nil
+		}
+	}
+	dir, err := eng.CustomTools().ToolDir(toolID)
+	if err != nil {
+		return nil
+	}
+	if fileExists(filepath.Join(dir, "meta.draft.json")) {
+		if m, err := LoadToolMeta(filepath.Join(dir, "meta.draft.json")); err == nil {
+			return m.AllowedEvents
+		}
+	}
+	if m, err := eng.CustomTools().GetTool(toolID); err == nil {
+		return m.AllowedEvents
 	}
 	return nil
 }

@@ -57,6 +57,7 @@ func toolListJobs(eng *Engine) (map[string]any, error) {
 			"attachment_ids":   meta.AttachmentIDs,
 			"allowed_channels": meta.AllowedChannels,
 			"allowed_tools":    meta.AllowedTools,
+			"allowed_events":   meta.AllowedEvents,
 			"model_profile":    meta.ModelProfile,
 			"state":            meta.State,
 			"has_draft":        hasDraft,
@@ -138,14 +139,18 @@ func toolSaveDraft(eng *Engine, args map[string]any) (map[string]any, error) {
 	effectiveArgs := resolveEffectiveDraftArgs(eng, jobID, metaPatch, replaceMeta)
 	effectiveStores := resolveEffectiveDraftStores(eng, jobID, metaPatch, replaceMeta)
 	effectiveAllowedTools := resolveEffectiveDraftAllowedTools(eng, jobID, metaPatch, replaceMeta)
+	effectiveAllowedEvents := resolveEffectiveDraftAllowedEvents(eng, jobID, metaPatch, replaceMeta)
 	if err := validateAgentDraftArgs(effectiveAttIDs, effectiveArgs); err != nil {
 		return nil, err
 	}
 	if err := validateDraftAllowedToolsAvailable(eng, effectiveAllowedTools); err != nil {
 		return nil, err
 	}
+	if err := validateDraftAllowedEventsAvailable(eng, effectiveAllowedEvents); err != nil {
+		return nil, err
+	}
 	if scriptPtr != nil {
-		if err := validateAgentDraftScript(effectiveAttIDs, effectiveStores, effectiveAllowedTools, *scriptPtr); err != nil {
+		if err := validateAgentDraftScript(effectiveAttIDs, effectiveStores, effectiveAllowedTools, effectiveAllowedEvents, *scriptPtr); err != nil {
 			return nil, err
 		}
 	}
@@ -163,7 +168,7 @@ func toolSaveDraft(eng *Engine, args map[string]any) (map[string]any, error) {
 	}
 	if scriptPtr == nil {
 		if existingScript, ok := readEffectiveJobScript(eng, jobID); ok {
-			if err := validateAgentDraftScript(savedMeta.AttachmentIDs, savedMeta.Stores, savedMeta.AllowedTools, existingScript); err != nil {
+			if err := validateAgentDraftScript(savedMeta.AttachmentIDs, savedMeta.Stores, savedMeta.AllowedTools, savedMeta.AllowedEvents, existingScript); err != nil {
 				resp["warnings"] = []string{err.Error()}
 			}
 		}
@@ -230,6 +235,9 @@ func toolDryRun(ctx context.Context, eng *Engine, args map[string]any) (map[stri
 	if len(res.ToolCalls) > 0 {
 		out["tool_calls"] = res.ToolCalls
 	}
+	if len(res.EmittedEvents) > 0 {
+		out["emitted_events"] = res.EmittedEvents
+	}
 	if hasEffectiveJob {
 		stdinArgs := effectiveJob.Args
 		if argsOverride != nil {
@@ -247,12 +255,13 @@ func toolDryRun(ctx context.Context, eng *Engine, args map[string]any) (map[stri
 		out["stdin_input"] = ScriptInput{
 			Args: stdinArgs,
 			Context: ScriptContext{
-				Trigger:      trigger,
-				EventName:    eventName,
-				EventPayload: args["event_payload"],
-				DryRun:       true,
-				Attachments:  dryAtts,
-				AllowedTools: effectiveJob.AllowedTools,
+				Trigger:       trigger,
+				EventName:     eventName,
+				EventPayload:  args["event_payload"],
+				DryRun:        true,
+				Attachments:   dryAtts,
+				AllowedTools:  effectiveJob.AllowedTools,
+				AllowedEvents: effectiveJob.AllowedEvents,
 			},
 		}
 	}
@@ -304,8 +313,10 @@ var storeContextRefPatterns = []string{
 }
 
 var (
-	callToolLiteralPattern = regexp.MustCompile(`\bcall_tool\(\s*["']([a-z][a-z0-9_]{0,47})["']`)
-	callToolInvokePattern  = regexp.MustCompile(`\bcall_tool\(`)
+	callToolLiteralPattern  = regexp.MustCompile(`\bcall_tool\(\s*["']([a-z][a-z0-9_]{0,47})["']`)
+	callToolInvokePattern   = regexp.MustCompile(`\bcall_tool\(`)
+	emitEventLiteralPattern = regexp.MustCompile(`\bemit_event\(\s*["']([^"'\r\n]+)["']`)
+	emitEventInvokePattern  = regexp.MustCompile(`\bemit_event\(`)
 )
 
 func scriptUsesRobolukeSDK(script string) bool {
@@ -368,6 +379,73 @@ func extractCalledToolIDs(script string) (ids []string, hasAnyCall bool) {
 	return ids, hasAnyCall
 }
 
+func extractEmittedBridgeEvents(script string) (names []string, hasAnyCall bool) {
+	hasAnyCall = emitEventInvokePattern.MatchString(script)
+	matches := emitEventLiteralPattern.FindAllStringSubmatch(script, -1)
+	if len(matches) == 0 {
+		return nil, hasAnyCall
+	}
+	seen := make(map[string]struct{}, len(matches))
+	for _, m := range matches {
+		if len(m) < 2 {
+			continue
+		}
+		name := strings.TrimSpace(m[1])
+		if name == "" {
+			continue
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names, hasAnyCall
+}
+
+func validateDraftAllowedEventsAvailable(eng *Engine, allowedEvents []string) error {
+	if len(allowedEvents) == 0 {
+		return nil
+	}
+	normalized, err := ValidateAllowedEvents(allowedEvents)
+	if err != nil {
+		return err
+	}
+	if eng == nil {
+		return nil
+	}
+	for _, ev := range normalized {
+		if IsEndpointEvent(ev) && !eng.HasEventEndpoint(ev) {
+			return fmt.Errorf("allowed_events references unknown or unregistered signal endpoint %q; check list_event_endpoints", ev)
+		}
+	}
+	return nil
+}
+
+func validateScriptEmitEventUsage(allowedEvents []string, script string) error {
+	emittedNames, hasAnyEmit := extractEmittedBridgeEvents(script)
+	if hasAnyEmit && len(allowedEvents) == 0 {
+		return errors.New("script calls emit_event(...), but meta.allowed_events is empty; declare top-level meta.allowed_events: [\"<event_name>\"] so roboluked enables event emission on the bridge")
+	}
+	if len(emittedNames) > 0 {
+		allowSet := make(map[string]struct{}, len(allowedEvents))
+		for _, ev := range allowedEvents {
+			allowSet[strings.TrimSpace(ev)] = struct{}{}
+		}
+		var undeclared []string
+		for _, ev := range emittedNames {
+			if _, ok := allowSet[ev]; !ok {
+				undeclared = append(undeclared, ev)
+			}
+		}
+		if len(undeclared) > 0 {
+			return fmt.Errorf("script invokes emit_event(%q), which is not declared in meta.allowed_events", strings.Join(undeclared, ", "))
+		}
+	}
+	return nil
+}
+
 func validateDraftAllowedToolsAvailable(eng *Engine, allowedTools []string) error {
 	if len(allowedTools) == 0 || eng == nil || eng.CustomTools() == nil {
 		return nil
@@ -413,7 +491,7 @@ func validateAgentDraftArgs(attachmentIDs []string, args map[string]any) error {
 	return nil
 }
 
-func validateAgentDraftScript(attachmentIDs []string, stores []StoreAccess, allowedTools []string, script string) error {
+func validateAgentDraftScript(attachmentIDs []string, stores []StoreAccess, allowedTools []string, allowedEvents []string, script string) error {
 	for _, badEnv := range nonexistentJobEnvVars {
 		if strings.Contains(script, badEnv) {
 			return fmt.Errorf(
@@ -458,6 +536,9 @@ func validateAgentDraftScript(attachmentIDs []string, stores []StoreAccess, allo
 			return fmt.Errorf("script invokes call_tool(%q), which is not declared in meta.allowed_tools", strings.Join(undeclared, ", "))
 		}
 	}
+	if err := validateScriptEmitEventUsage(allowedEvents, script); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -480,8 +561,42 @@ func validateSavedDraftBeforeApproval(eng *Engine, jobID string) error {
 	if err := validateDraftAllowedToolsAvailable(eng, meta.AllowedTools); err != nil {
 		return err
 	}
+	if err := validateDraftAllowedEventsAvailable(eng, meta.AllowedEvents); err != nil {
+		return err
+	}
 	if script, ok := readEffectiveJobScript(eng, jobID); ok {
-		return validateAgentDraftScript(meta.AttachmentIDs, meta.Stores, meta.AllowedTools, script)
+		return validateAgentDraftScript(meta.AttachmentIDs, meta.Stores, meta.AllowedTools, meta.AllowedEvents, script)
+	}
+	return nil
+}
+
+func resolveEffectiveDraftAllowedEvents(eng *Engine, jobID string, metaPatch map[string]any, replaceMeta bool) []string {
+	if metaPatch != nil {
+		if raw, exists := metaPatch["allowed_events"]; exists {
+			if raw == nil {
+				return nil
+			}
+			var names []string
+			if err := decodePatchField("allowed_events", raw, &names); err == nil {
+				return names
+			}
+			return nil
+		}
+		if replaceMeta {
+			return nil
+		}
+	}
+	dir, err := eng.Jobs().JobDir(jobID)
+	if err != nil {
+		return nil
+	}
+	if fileExists(filepath.Join(dir, "meta.draft.json")) {
+		if m, err := LoadJobMeta(filepath.Join(dir, "meta.draft.json")); err == nil {
+			return m.AllowedEvents
+		}
+	}
+	if m, err := eng.Jobs().GetJob(jobID); err == nil {
+		return m.AllowedEvents
 	}
 	return nil
 }

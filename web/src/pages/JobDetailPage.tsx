@@ -283,7 +283,7 @@ export function JobDetailPage(props: { jobID: string }) {
                       </div>
                     </div>
                     <div>
-                      <div class="kv-label">許可チャンネル / 許可ツール</div>
+                      <div class="kv-label">許可チャンネル / 許可ツール / 許可シグナル</div>
                       <div class="kv-val mono">
                         {(meta().allowed_channels?.length ?? 0) > 0
                           ? meta().allowed_channels!.join(", ")
@@ -304,6 +304,15 @@ export function JobDetailPage(props: { jobID: string }) {
                                 </a>{" "}
                               </>
                             )}
+                          </For>
+                        </Show>
+                        {" · "}
+                        <Show
+                          when={(meta().allowed_events?.length ?? 0) > 0}
+                          fallback={<span>シグナルなし</span>}
+                        >
+                          <For each={meta().allowed_events}>
+                            {(ev) => <span class="badge badge-accent">{ev}</span>}
                           </For>
                         </Show>
                       </div>

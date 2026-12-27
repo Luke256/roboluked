@@ -365,10 +365,13 @@ func TestJobToolBridgeAuthValidation(t *testing.T) {
 	bridge, err := startJobToolBridge(
 		context.Background(),
 		[]string{"demo"},
+		nil,
 		4,
+		false,
 		func(_ context.Context, _ string, _ map[string]any) (RunToolResult, error) {
 			return RunToolResult{Output: map[string]any{"ok": true}}, nil
 		},
+		nil,
 		nil,
 		nil,
 	)

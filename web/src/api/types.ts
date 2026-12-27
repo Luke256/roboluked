@@ -313,6 +313,7 @@ export interface JobMeta {
   attachment_ids?: string[];
   allowed_channels?: string[];
   allowed_tools?: string[];
+  allowed_events?: string[];
   model_profile?: string;
   timeout_seconds: number;
   max_consecutive_failures: number;
@@ -337,6 +338,7 @@ export interface JobListItem {
   env_keys?: string[];
   allowed_channels?: string[];
   allowed_tools?: string[];
+  allowed_events?: string[];
   model_profile?: string;
   timeout_seconds: number;
   max_consecutive_failures: number;
@@ -383,6 +385,7 @@ export interface ToolMeta {
   accepts_attachments?: boolean;
   stores?: StoreAccess[];
   env_keys?: string[];
+  allowed_events?: string[];
   timeout_seconds: number;
   created_at: string;
   updated_at: string;
@@ -405,6 +408,7 @@ export interface ToolListItem {
   accepts_attachments: boolean;
   stores?: StoreAccess[];
   env_keys?: string[];
+  allowed_events?: string[];
   timeout_seconds: number;
   parameters?: Record<string, unknown>;
   created_at: string;

@@ -1539,3 +1539,78 @@ func TestDiscordTopLevelChannelsListenAndAlwaysRespond(t *testing.T) {
 		t.Fatalf("expected plain notification in ch-approval, got %+v", sess.sent)
 	}
 }
+
+func TestDiscordViaCoreSendMessageSignal(t *testing.T) {
+	adapter, sess, eng := setupDiscordTest(t, nil)
+	ctx := context.Background()
+
+	if !eng.HasEventEndpoint(core.CoreEventSendMessage) {
+		t.Fatalf("expected %s to be registered on engine", core.CoreEventSendMessage)
+	}
+
+	// Send to logical channel and default fallback (with >2000 rune splitting) via core.send_message.
+	if _, err := eng.EmitAgentEvent(ctx, core.CoreEventSendMessage, map[string]any{
+		"channel": "urgent",
+		"message": "signal to urgent",
+	}); err != nil {
+		t.Fatalf("EmitAgentEvent urgent: %v", err)
+	}
+	if _, err := eng.EmitAgentEvent(ctx, core.CoreEventSendMessage, map[string]any{
+		"message": strings.Repeat("あ", 2100),
+	}); err != nil {
+		t.Fatalf("EmitAgentEvent default long message: %v", err)
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := eng.WaitIdle(waitCtx); err != nil {
+		t.Fatalf("WaitIdle: %v", err)
+	}
+
+	sess.mu.Lock()
+	sent := append([]sentMessage(nil), sess.sent...)
+	sess.mu.Unlock()
+
+	if len(sent) != 3 {
+		t.Fatalf("sent count = %d, want 3 (1 urgent + 2 split default): %+v", len(sent), sent)
+	}
+	byCh := make(map[string][]string)
+	for _, s := range sent {
+		byCh[s.channelID] = append(byCh[s.channelID], s.content)
+	}
+	if got := byCh["ch-urgent-222"]; len(got) != 1 || got[0] != "signal to urgent" {
+		t.Fatalf("urgent channel messages = %+v", got)
+	}
+	if got := byCh["ch-default-111"]; len(got) != 2 || len([]rune(got[0]+got[1])) != 2100 {
+		t.Fatalf("default split messages = %d chunks", len(got))
+	}
+
+	// Verify both channel context and messages timeline recorded the sent message.
+	adapter.recordChannelContext("ch-urgent-222", channelContextEntry{
+		MessageID:    "tp-1",
+		AuthorID:     "other-user",
+		AuthorName:   "Alice",
+		IsThirdParty: true,
+		Content:      "hello",
+		CreatedAt:    time.Now().UTC(),
+	})
+	snap := eng.SnapshotChannelContext(ctx, "discord", "ch-urgent-222", "", time.Now(), true)
+	foundSignal := false
+	for _, entry := range snap {
+		if entry.Content == "signal to urgent" && entry.IsBot {
+			foundSignal = true
+			break
+		}
+	}
+	if !foundSignal {
+		t.Fatalf("expected signal message in channel context, got %+v", snap)
+	}
+
+	msgs, err := eng.DB().ListRecentMessages(ctx, db.DefaultSessionID, 10, nil)
+	if err != nil {
+		t.Fatalf("ListRecentMessages: %v", err)
+	}
+	if len(msgs) != 2 {
+		t.Fatalf("expected 2 timeline records for core.send_message, got %+v", msgs)
+	}
+}

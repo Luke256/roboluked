@@ -170,6 +170,11 @@ func (jm *JobManager) SaveJob(meta JobMeta) (JobMeta, error) {
 		return JobMeta{}, err
 	}
 	meta.AllowedTools = allowedTools
+	allowedEvents, err := ValidateAllowedEvents(meta.AllowedEvents)
+	if err != nil {
+		return JobMeta{}, err
+	}
+	meta.AllowedEvents = allowedEvents
 	modelProfile, err := ValidateModelProfile(meta.ModelProfile, jm.cfg)
 	if err != nil {
 		return JobMeta{}, err
@@ -256,6 +261,11 @@ func (jm *JobManager) SaveDraft(jobID string, meta *JobMeta, script *string) err
 			return err
 		}
 		m.AllowedTools = allowedTools
+		allowedEvents, err := ValidateAllowedEvents(m.AllowedEvents)
+		if err != nil {
+			return err
+		}
+		m.AllowedEvents = allowedEvents
 		modelProfile, err := ValidateModelProfile(m.ModelProfile, jm.cfg)
 		if err != nil {
 			return err
@@ -451,6 +461,17 @@ func (jm *JobManager) SaveDraftPatch(jobID string, metaPatch map[string]any, scr
 					base.AllowedTools = v
 				}
 				changedFields = append(changedFields, key)
+			case "allowed_events":
+				if rawVal == nil {
+					base.AllowedEvents = nil
+				} else {
+					var v []string
+					if err := decodePatchField(key, rawVal, &v); err != nil {
+						return JobMeta{}, nil, err
+					}
+					base.AllowedEvents = v
+				}
+				changedFields = append(changedFields, key)
 			case "model_profile":
 				if rawVal == nil {
 					base.ModelProfile = ""
@@ -518,6 +539,11 @@ func (jm *JobManager) SaveDraftPatch(jobID string, metaPatch map[string]any, scr
 			return JobMeta{}, nil, err
 		}
 		base.AllowedTools = allowedTools
+		allowedEvents, err := ValidateAllowedEvents(base.AllowedEvents)
+		if err != nil {
+			return JobMeta{}, nil, err
+		}
+		base.AllowedEvents = allowedEvents
 		modelProfile, err := ValidateModelProfile(base.ModelProfile, jm.cfg)
 		if err != nil {
 			return JobMeta{}, nil, err
@@ -674,6 +700,11 @@ func (jm *JobManager) PromoteDraft(ctx context.Context, requestID, resolvedBy st
 			return JobMeta{}, fmt.Errorf("validate draft allowed_tools: %w", err)
 		}
 		draftMeta.AllowedTools = allowedTools
+		allowedEvents, err := ValidateAllowedEvents(draftMeta.AllowedEvents)
+		if err != nil {
+			return JobMeta{}, fmt.Errorf("validate draft allowed_events: %w", err)
+		}
+		draftMeta.AllowedEvents = allowedEvents
 		modelProfile, err := ValidateModelProfile(draftMeta.ModelProfile, jm.cfg)
 		if err != nil {
 			return JobMeta{}, fmt.Errorf("validate draft model_profile: %w", err)
@@ -1072,6 +1103,9 @@ func (jm *JobManager) buildDraftChangeSummary(ctx context.Context, dir string, h
 				if len(draftMeta.AllowedTools) > 0 {
 					summary.Changes = append(summary.Changes, "allowed_tools: "+strings.Join(draftMeta.AllowedTools, ", "))
 				}
+				if len(draftMeta.AllowedEvents) > 0 {
+					summary.Changes = append(summary.Changes, "allowed_events: "+strings.Join(draftMeta.AllowedEvents, ", "))
+				}
 				if draftMeta.ModelProfile != "" {
 					summary.Changes = append(summary.Changes, "model_profile: "+draftMeta.ModelProfile)
 				}
@@ -1110,6 +1144,11 @@ func (jm *JobManager) buildDraftChangeSummary(ctx context.Context, dir string, h
 					summary.Changes = append(summary.Changes, fmt.Sprintf("allowed_tools: [%s] -> [%s]",
 						strings.Join(prodMeta.AllowedTools, ", "),
 						strings.Join(draftMeta.AllowedTools, ", ")))
+				}
+				if !equalStringSlices(prodMeta.AllowedEvents, draftMeta.AllowedEvents) {
+					summary.Changes = append(summary.Changes, fmt.Sprintf("allowed_events: [%s] -> [%s]",
+						strings.Join(prodMeta.AllowedEvents, ", "),
+						strings.Join(draftMeta.AllowedEvents, ", ")))
 				}
 				if prodMeta.ModelProfile != draftMeta.ModelProfile {
 					summary.Changes = append(summary.Changes, fmt.Sprintf("model_profile: %s -> %s",

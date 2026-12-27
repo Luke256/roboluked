@@ -37,6 +37,22 @@ class ToolCallError(RuntimeError):
         super().__init__(f"tool {tool_id!r} failed: {error}")
 
 
+class EventEmitError(RuntimeError):
+    """Raised when emitting an event/signal via the roboluked bridge fails."""
+
+    def __init__(
+        self,
+        event_name: str,
+        error: str,
+        *,
+        status_code: int | None = None,
+    ) -> None:
+        self.event_name = event_name
+        self.error = error
+        self.status_code = status_code
+        super().__init__(f"event {event_name!r} failed: {error}")
+
+
 def load_input() -> dict[str, Any]:
     """Read and cache the JSON payload passed by roboluked on stdin."""
     global _INPUT_CACHE
@@ -104,6 +120,12 @@ def attachments() -> list[dict[str, Any]]:
 def allowed_tools() -> list[str]:
     """Return custom tool IDs allowed for this job (`context.allowed_tools`)."""
     val = context().get("allowed_tools")
+    return [str(x) for x in val] if isinstance(val, list) else []
+
+
+def allowed_events() -> list[str]:
+    """Return event/signal names allowed for this script (`context.allowed_events`)."""
+    val = context().get("allowed_events")
     return [str(x) for x in val] if isinstance(val, list) else []
 
 
@@ -207,6 +229,102 @@ def call_tool(
 
     output = parsed.get("output")
     return output if isinstance(output, dict) else {}
+
+
+def emit_event(
+    event_name: str,
+    payload: dict[str, Any] | None = None,
+    *,
+    timeout: float | None = None,
+) -> dict[str, Any]:
+    """Emit an authorized event/signal (including adapter.* endpoints) via the local bridge.
+
+    The event name must be declared in the job's or custom tool's `meta.allowed_events`.
+    In dry_run mode, roboluked validates authorization and payload without executing side effects.
+    """
+    if not isinstance(event_name, str) or not event_name.strip():
+        raise ValueError("event_name must be a non-empty string")
+    ev = event_name.strip()
+
+    if payload is None:
+        event_payload: dict[str, Any] = {}
+    elif isinstance(payload, dict):
+        event_payload = payload
+    else:
+        raise TypeError("payload must be a dict or None")
+
+    base_url = os.environ.get("ROBOLUKE_TOOL_BRIDGE_URL", "").strip().rstrip("/")
+    token = os.environ.get("ROBOLUKE_TOOL_BRIDGE_TOKEN", "").strip()
+    if not base_url or not token:
+        raise EventEmitError(
+            ev,
+            "bridge is not available (declare the event in meta.allowed_events)",
+        )
+
+    url = f"{base_url}/v1/events"
+    body = json.dumps({"name": ev, "payload": event_payload}, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+    )
+
+    try:
+        urlopen_kwargs: dict[str, Any] = {}
+        if timeout is not None:
+            urlopen_kwargs["timeout"] = timeout
+        with urllib.request.urlopen(req, **urlopen_kwargs) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            status_code = getattr(resp, "status", 200)
+    except urllib.error.HTTPError as exc:
+        status_code = exc.code
+        raw = ""
+        try:
+            raw = exc.read().decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        try:
+            err_body = json.loads(raw) if raw else {}
+        except json.JSONDecodeError:
+            err_body = {}
+        msg = err_body.get("error") or raw or f"HTTP {status_code}"
+        raise EventEmitError(ev, str(msg), status_code=status_code) from None
+    except urllib.error.URLError as exc:
+        raise EventEmitError(ev, f"bridge request failed: {exc.reason}") from None
+    except TimeoutError:
+        raise EventEmitError(ev, "bridge request timed out") from None
+    except OSError as exc:
+        raise EventEmitError(ev, f"bridge connection error: {exc}") from None
+
+    try:
+        parsed = json.loads(raw) if raw else {}
+    except json.JSONDecodeError as exc:
+        raise EventEmitError(
+            ev,
+            f"invalid JSON response from bridge: {exc}",
+            status_code=status_code,
+        ) from None
+
+    if not isinstance(parsed, dict):
+        raise EventEmitError(
+            ev,
+            "unexpected non-object response from bridge",
+            status_code=status_code,
+        )
+
+    if not parsed.get("ok"):
+        raise EventEmitError(
+            ev,
+            str(parsed.get("error") or "event emission failed"),
+            status_code=status_code,
+        )
+
+    return parsed
 
 
 def log(*values: Any, sep: str = " ") -> None:

@@ -38,6 +38,16 @@ type ToolCallTrace struct {
 	Error      string         `json:"error,omitempty"`
 }
 
+// EventEmitTrace records a single event/signal emission performed by a job or custom tool via the bridge.
+type EventEmitTrace struct {
+	Event              string   `json:"event"`
+	OK                 bool     `json:"ok"`
+	DryRun             bool     `json:"dry_run,omitempty"`
+	TriggeredEndpoints []string `json:"triggered_endpoints,omitempty"`
+	TriggeredJobs      []string `json:"triggered_jobs,omitempty"`
+	Error              string   `json:"error,omitempty"`
+}
+
 // ToolBridgeConfig carries the per-run local tool bridge endpoint and secret token into RunScript.
 type ToolBridgeConfig struct {
 	URL   string
@@ -45,24 +55,30 @@ type ToolBridgeConfig struct {
 }
 
 type jobToolExecFunc func(ctx context.Context, toolID string, args map[string]any) (RunToolResult, error)
+type scriptEventEmitFunc func(ctx context.Context, eventName string, payload any) (EmitResult, error)
 
 type jobToolBridge struct {
-	url          string
-	token        string
-	allowedSet   map[string]struct{}
-	maxCalls     int
-	execFn       jobToolExecFunc
-	redactString func(string) string
-	redactAny    func(any) any
+	url           string
+	token         string
+	allowedSet    map[string]struct{}
+	allowedEvents map[string]struct{}
+	maxCalls      int
+	dryRun        bool
+	execFn        jobToolExecFunc
+	emitEventFn   scriptEventEmitFunc
+	redactString  func(string) string
+	redactAny     func(any) any
 
 	parentCtx context.Context
 	cancel    context.CancelFunc
 	server    *http.Server
 	listener  net.Listener
 
-	mu     sync.Mutex
-	calls  int
-	traces []ToolCallTrace
+	mu          sync.Mutex
+	calls       int
+	eventCalls  int
+	traces      []ToolCallTrace
+	eventTraces []EventEmitTrace
 }
 
 func stagePythonSDK(runTmpDir string) (string, error) {
@@ -88,8 +104,11 @@ func newRandomBridgeToken() (string, error) {
 func startJobToolBridge(
 	parentCtx context.Context,
 	allowedTools []string,
+	allowedEvents []string,
 	maxCalls int,
+	dryRun bool,
 	execFn jobToolExecFunc,
+	emitEventFn scriptEventEmitFunc,
 	redactString func(string) string,
 	redactAny func(any) any,
 ) (*jobToolBridge, error) {
@@ -111,6 +130,12 @@ func startJobToolBridge(
 			allowedSet[trimmed] = struct{}{}
 		}
 	}
+	allowedEventSet := make(map[string]struct{}, len(allowedEvents))
+	for _, ev := range allowedEvents {
+		if trimmed := strings.TrimSpace(ev); trimmed != "" {
+			allowedEventSet[trimmed] = struct{}{}
+		}
+	}
 
 	if parentCtx == nil {
 		parentCtx = context.Background()
@@ -118,20 +143,24 @@ func startJobToolBridge(
 	bridgeCtx, cancel := context.WithCancel(parentCtx)
 
 	b := &jobToolBridge{
-		url:          "http://" + ln.Addr().String(),
-		token:        token,
-		allowedSet:   allowedSet,
-		maxCalls:     maxCalls,
-		execFn:       execFn,
-		redactString: redactString,
-		redactAny:    redactAny,
-		parentCtx:    bridgeCtx,
-		cancel:       cancel,
-		listener:     ln,
+		url:           "http://" + ln.Addr().String(),
+		token:         token,
+		allowedSet:    allowedSet,
+		allowedEvents: allowedEventSet,
+		maxCalls:      maxCalls,
+		dryRun:        dryRun,
+		execFn:        execFn,
+		emitEventFn:   emitEventFn,
+		redactString:  redactString,
+		redactAny:     redactAny,
+		parentCtx:     bridgeCtx,
+		cancel:        cancel,
+		listener:      ln,
 	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/tools/{tool_id}", b.handleCallTool)
+	mux.HandleFunc("POST /v1/events", b.handleEmitEvent)
 	b.server = &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
@@ -179,9 +208,29 @@ func (b *jobToolBridge) Traces() []ToolCallTrace {
 	return out
 }
 
+func (b *jobToolBridge) EventTraces() []EventEmitTrace {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.eventTraces) == 0 {
+		return nil
+	}
+	out := make([]EventEmitTrace, len(b.eventTraces))
+	copy(out, b.eventTraces)
+	return out
+}
+
 func (b *jobToolBridge) recordTrace(tr ToolCallTrace) {
 	b.mu.Lock()
 	b.traces = append(b.traces, tr)
+	b.mu.Unlock()
+}
+
+func (b *jobToolBridge) recordEventTrace(tr EventEmitTrace) {
+	b.mu.Lock()
+	b.eventTraces = append(b.eventTraces, tr)
 	b.mu.Unlock()
 }
 
@@ -199,22 +248,31 @@ func (b *jobToolBridge) safeRedactAny(v any) any {
 	return b.redactAny(v)
 }
 
-func (b *jobToolBridge) handleCallTool(w http.ResponseWriter, r *http.Request) {
+func (b *jobToolBridge) authorizeRequest(w http.ResponseWriter, r *http.Request) bool {
 	drainBody := func() {
 		_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, maxToolBridgeRequestBytes))
 	}
-
 	auth := strings.TrimSpace(r.Header.Get("Authorization"))
 	const prefix = "Bearer "
 	if !strings.HasPrefix(auth, prefix) {
 		drainBody()
 		writeBridgeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "missing bearer token"})
-		return
+		return false
 	}
 	provided := strings.TrimSpace(strings.TrimPrefix(auth, prefix))
 	if subtle.ConstantTimeCompare([]byte(provided), []byte(b.token)) != 1 {
 		drainBody()
 		writeBridgeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "invalid bearer token"})
+		return false
+	}
+	return true
+}
+
+func (b *jobToolBridge) handleCallTool(w http.ResponseWriter, r *http.Request) {
+	drainBody := func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, maxToolBridgeRequestBytes))
+	}
+	if !b.authorizeRequest(w, r) {
 		return
 	}
 
@@ -222,6 +280,13 @@ func (b *jobToolBridge) handleCallTool(w http.ResponseWriter, r *http.Request) {
 	if err := ValidateToolID(toolID); err != nil {
 		drainBody()
 		writeBridgeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "tool_id": toolID, "error": err.Error()})
+		return
+	}
+	if b.execFn == nil {
+		drainBody()
+		errMsg := "custom tools cannot invoke other custom tools"
+		b.recordTrace(ToolCallTrace{ToolID: toolID, OK: false, Error: errMsg})
+		writeBridgeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "tool_id": toolID, "error": errMsg})
 		return
 	}
 	if _, ok := b.allowedSet[toolID]; !ok {
@@ -327,6 +392,112 @@ func (b *jobToolBridge) handleCallTool(w http.ResponseWriter, r *http.Request) {
 		"tool_id":     toolID,
 		"duration_ms": durMS,
 		"output":      redactedOutput,
+	})
+}
+
+func (b *jobToolBridge) handleEmitEvent(w http.ResponseWriter, r *http.Request) {
+	if !b.authorizeRequest(w, r) {
+		return
+	}
+
+	var reqBody struct {
+		Name    string `json:"name"`
+		Payload any    `json:"payload"`
+	}
+	limited := io.LimitReader(r.Body, maxToolBridgeRequestBytes+1)
+	raw, err := io.ReadAll(limited)
+	if err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "failed to read request body"})
+		return
+	}
+	if len(raw) > maxToolBridgeRequestBytes {
+		writeBridgeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"ok": false, "error": "request body exceeds 1 MiB limit"})
+		return
+	}
+	if err := json.Unmarshal(raw, &reqBody); err != nil {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": fmt.Sprintf("invalid JSON body: %v", err)})
+		return
+	}
+
+	eventName := strings.TrimSpace(reqBody.Name)
+	if eventName == "" {
+		writeBridgeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "event name must not be empty"})
+		return
+	}
+	if IsReservedSystemEvent(eventName) {
+		errMsg := fmt.Sprintf("event %q uses reserved system. prefix", eventName)
+		b.recordEventTrace(EventEmitTrace{Event: eventName, OK: false, DryRun: b.dryRun, Error: errMsg})
+		writeBridgeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "event": eventName, "error": errMsg})
+		return
+	}
+	if b.emitEventFn == nil {
+		errMsg := "event emission is not enabled for this script (declare meta.allowed_events)"
+		b.recordEventTrace(EventEmitTrace{Event: eventName, OK: false, DryRun: b.dryRun, Error: errMsg})
+		writeBridgeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "event": eventName, "error": errMsg})
+		return
+	}
+	if _, ok := b.allowedEvents[eventName]; !ok {
+		errMsg := fmt.Sprintf("event %q is not allowed for this script (declare it in meta.allowed_events)", eventName)
+		b.recordEventTrace(EventEmitTrace{Event: eventName, OK: false, DryRun: b.dryRun, Error: errMsg})
+		writeBridgeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "event": eventName, "error": errMsg})
+		return
+	}
+
+	b.mu.Lock()
+	if b.eventCalls >= b.maxCalls {
+		b.mu.Unlock()
+		errMsg := fmt.Sprintf("max event emissions (%d) exceeded", b.maxCalls)
+		b.recordEventTrace(EventEmitTrace{Event: eventName, OK: false, DryRun: b.dryRun, Error: errMsg})
+		writeBridgeJSON(w, http.StatusTooManyRequests, map[string]any{"ok": false, "event": eventName, "error": errMsg})
+		return
+	}
+	b.eventCalls++
+	b.mu.Unlock()
+
+	callCtx, cancelCall := context.WithCancel(b.parentCtx)
+	defer cancelCall()
+	go func() {
+		select {
+		case <-r.Context().Done():
+			cancelCall()
+		case <-callCtx.Done():
+		}
+	}()
+
+	res, emitErr := b.emitEventFn(callCtx, eventName, reqBody.Payload)
+	if emitErr != nil {
+		errMsg := b.safeRedactString(emitErr.Error())
+		b.recordEventTrace(EventEmitTrace{Event: eventName, OK: false, DryRun: b.dryRun, Error: errMsg})
+		status := http.StatusBadRequest
+		switch {
+		case errors.Is(emitErr, ErrReservedEventName), errors.Is(emitErr, ErrEventNotAllowed), errors.Is(emitErr, ErrEndpointEventForbidden):
+			status = http.StatusForbidden
+		case errors.Is(emitErr, ErrUnknownEventEndpoint):
+			status = http.StatusNotFound
+		case errors.Is(emitErr, ErrEventDebounced), errors.Is(emitErr, ErrMaxEventDepthExceeded):
+			status = http.StatusTooManyRequests
+		}
+		writeBridgeJSON(w, status, map[string]any{
+			"ok":    false,
+			"event": eventName,
+			"error": errMsg,
+		})
+		return
+	}
+
+	b.recordEventTrace(EventEmitTrace{
+		Event:              res.Event,
+		OK:                 true,
+		DryRun:             b.dryRun,
+		TriggeredEndpoints: res.TriggeredEndpoints,
+		TriggeredJobs:      res.TriggeredJobs,
+	})
+	writeBridgeJSON(w, http.StatusOK, map[string]any{
+		"ok":                  true,
+		"event":               res.Event,
+		"dry_run":             b.dryRun,
+		"triggered_endpoints": res.TriggeredEndpoints,
+		"triggered_jobs":      res.TriggeredJobs,
 	})
 }
 

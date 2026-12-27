@@ -508,7 +508,8 @@ func (s *Server) handleConfig(w http.ResponseWriter, _ *http.Request) {
 			"cross_frontend_history_limit": cfg.Bot.CrossFrontendHistoryLimit,
 			"history_max_age_hours":        cfg.Bot.HistoryMaxAgeHours,
 		},
-		"channels": channels,
+		"channels":        channels,
+		"event_endpoints": s.engine.EventEndpoints(),
 		"dispatcher": map[string]any{
 			"quiet_hours": map[string]any{
 				"enabled": cfg.Dispatcher.QuietHours.Enabled,

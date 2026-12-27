@@ -263,6 +263,12 @@ export function ToolDetailPage(props: { toolID: string }) {
                         {(meta().env_keys?.length ?? 0) > 0
                           ? meta().env_keys!.join(", ")
                           : "envなし"}
+                        <Show when={(meta().allowed_events?.length ?? 0) > 0}>
+                          {" · "}
+                          <For each={meta().allowed_events}>
+                            {(ev) => <span class="badge badge-accent">{ev}</span>}
+                          </For>
+                        </Show>
                       </div>
                     </div>
                     <div>

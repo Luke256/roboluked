@@ -192,6 +192,9 @@ func (e *Engine) HandleCommand(ctx context.Context, text string) (bool, string, 
 			if len(j.AllowedTools) > 0 {
 				fmt.Fprintf(&b, " tools=[%s]", strings.Join(j.AllowedTools, ","))
 			}
+			if len(j.AllowedEvents) > 0 {
+				fmt.Fprintf(&b, " events=[%s]", strings.Join(j.AllowedEvents, ","))
+			}
 			if len(j.AllowedChannels) > 0 {
 				fmt.Fprintf(&b, " channels=[%s]", strings.Join(j.AllowedChannels, ","))
 			}
@@ -296,6 +299,9 @@ func (e *Engine) HandleCommand(ctx context.Context, text string) (bool, string, 
 			}
 			if len(t.EnvKeys) > 0 {
 				fmt.Fprintf(&b, " env=[%s]", strings.Join(t.EnvKeys, ","))
+			}
+			if len(t.AllowedEvents) > 0 {
+				fmt.Fprintf(&b, " events=[%s]", strings.Join(t.AllowedEvents, ","))
 			}
 			if desc := strings.TrimSpace(t.Description); desc != "" {
 				fmt.Fprintf(&b, " — %s", truncateRunes(desc, 80))

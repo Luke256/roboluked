@@ -848,3 +848,50 @@ func TestTraQWebSocketLoopRetriesAndStopsOnCancel(t *testing.T) {
 		t.Fatalf("adapter.Close: %v", err)
 	}
 }
+
+func TestTraQViaCoreSendMessageSignal(t *testing.T) {
+	_, client, _, eng, _ := setupTraQTestEnv(t)
+	ctx := context.Background()
+
+	if !eng.HasEventEndpoint(core.CoreEventSendMessage) {
+		t.Fatalf("expected %s to be registered on engine", core.CoreEventSendMessage)
+	}
+
+	beforeCount := len(client.snapshotPosts())
+
+	if _, err := eng.EmitAgentEvent(ctx, core.CoreEventSendMessage, map[string]any{
+		"channel": "traq_times",
+		"message": "traq signal logical",
+	}); err != nil {
+		t.Fatalf("EmitAgentEvent traq_times: %v", err)
+	}
+	if _, err := eng.EmitAgentEvent(ctx, core.CoreEventSendMessage, map[string]any{
+		"message": "traq signal default",
+	}); err != nil {
+		t.Fatalf("EmitAgentEvent default: %v", err)
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := eng.WaitIdle(waitCtx); err != nil {
+		t.Fatalf("WaitIdle: %v", err)
+	}
+
+	posts := client.snapshotPosts()[beforeCount:]
+	if len(posts) != 2 {
+		t.Fatalf("posts count = %d, want 2: %+v", len(posts), posts)
+	}
+	for _, p := range posts {
+		if p.channelID != "ch-times" {
+			t.Fatalf("unexpected channelID %q in %+v", p.channelID, posts)
+		}
+	}
+
+	msgs, err := eng.DB().ListRecentMessages(ctx, db.DefaultSessionID, 10, nil)
+	if err != nil {
+		t.Fatalf("ListRecentMessages: %v", err)
+	}
+	if len(msgs) != 2 || msgs[0].Source != "traq" || msgs[0].Role != "assistant" {
+		t.Fatalf("expected traq assistant timeline records, got %+v", msgs)
+	}
+}

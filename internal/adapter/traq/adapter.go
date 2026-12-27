@@ -556,7 +556,11 @@ func (a *Adapter) SendNotification(ctx context.Context, n core.Notification) err
 	if chID == "" {
 		return fmt.Errorf("%w: %q", ErrChannelNotConfigured, n.Channel)
 	}
-	chunks := splitTraQMessage(n.Message, traqMaxMsgRunes)
+	return a.sendTextToChannel(ctx, chID, n.Message)
+}
+
+func (a *Adapter) sendTextToChannel(ctx context.Context, chID, text string) error {
+	chunks := splitTraQMessage(text, traqMaxMsgRunes)
 	for _, chunk := range chunks {
 		msgID, err := a.client.PostMessage(ctx, chID, chunk)
 		if err != nil {

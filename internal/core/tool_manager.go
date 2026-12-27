@@ -136,6 +136,11 @@ func (tm *CustomToolManager) SaveTool(meta ToolMeta) (ToolMeta, error) {
 		return ToolMeta{}, err
 	}
 	meta.EnvKeys = envKeys
+	allowedEvents, err := ValidateAllowedEvents(meta.AllowedEvents)
+	if err != nil {
+		return ToolMeta{}, err
+	}
+	meta.AllowedEvents = allowedEvents
 	stores, err := ValidateStoreAccesses(meta.Stores)
 	if err != nil {
 		return ToolMeta{}, err
@@ -273,6 +278,17 @@ func (tm *CustomToolManager) SaveDraftPatch(toolID string, metaPatch map[string]
 				}
 				merged.EnvKeys = v
 				changedFields = append(changedFields, "env_keys")
+			case "allowed_events":
+				if rawVal == nil {
+					merged.AllowedEvents = nil
+				} else {
+					var v []string
+					if err := decodePatchField(key, rawVal, &v); err != nil {
+						return ToolMeta{}, nil, err
+					}
+					merged.AllowedEvents = v
+				}
+				changedFields = append(changedFields, "allowed_events")
 			case "timeout_seconds":
 				var v int
 				if err := decodePatchField(key, rawVal, &v); err != nil {
@@ -298,6 +314,11 @@ func (tm *CustomToolManager) SaveDraftPatch(toolID string, metaPatch map[string]
 			return ToolMeta{}, nil, err
 		}
 		merged.EnvKeys = envKeys
+		allowedEvents, err := ValidateAllowedEvents(merged.AllowedEvents)
+		if err != nil {
+			return ToolMeta{}, nil, err
+		}
+		merged.AllowedEvents = allowedEvents
 		stores, err := ValidateStoreAccesses(merged.Stores)
 		if err != nil {
 			return ToolMeta{}, nil, err
@@ -428,6 +449,11 @@ func (tm *CustomToolManager) PromoteDraft(ctx context.Context, requestID, resolv
 			return ToolMeta{}, fmt.Errorf("validate draft env_keys: %w", err)
 		}
 		draftMeta.EnvKeys = envKeys
+		allowedEvents, err := ValidateAllowedEvents(draftMeta.AllowedEvents)
+		if err != nil {
+			return ToolMeta{}, fmt.Errorf("validate draft allowed_events: %w", err)
+		}
+		draftMeta.AllowedEvents = allowedEvents
 		stores, err := ValidateStoreAccesses(draftMeta.Stores)
 		if err != nil {
 			return ToolMeta{}, fmt.Errorf("validate draft stores: %w", err)
@@ -607,6 +633,9 @@ func (tm *CustomToolManager) buildDraftChangeSummary(dir string, hasMetaDraft, h
 				if len(draftMeta.EnvKeys) > 0 {
 					summary.Changes = append(summary.Changes, "env_keys: "+strings.Join(draftMeta.EnvKeys, ", "))
 				}
+				if len(draftMeta.AllowedEvents) > 0 {
+					summary.Changes = append(summary.Changes, "allowed_events: "+strings.Join(draftMeta.AllowedEvents, ", "))
+				}
 				if props := parameterPropertyKeys(draftMeta.Parameters); len(props) > 0 {
 					summary.Changes = append(summary.Changes, "parameters: ["+strings.Join(props, ", ")+"]")
 				}
@@ -630,6 +659,11 @@ func (tm *CustomToolManager) buildDraftChangeSummary(dir string, hasMetaDraft, h
 				}
 				if !equalStringSlices(prodMeta.EnvKeys, draftMeta.EnvKeys) {
 					summary.Changes = append(summary.Changes, fmt.Sprintf("env_keys: [%s] -> [%s]", strings.Join(prodMeta.EnvKeys, ", "), strings.Join(draftMeta.EnvKeys, ", ")))
+				}
+				if !equalStringSlices(prodMeta.AllowedEvents, draftMeta.AllowedEvents) {
+					summary.Changes = append(summary.Changes, fmt.Sprintf("allowed_events: [%s] -> [%s]",
+						strings.Join(prodMeta.AllowedEvents, ", "),
+						strings.Join(draftMeta.AllowedEvents, ", ")))
 				}
 				if prodMeta.TimeoutSeconds != draftMeta.TimeoutSeconds {
 					summary.Changes = append(summary.Changes, fmt.Sprintf("timeout_seconds: %d -> %d", prodMeta.TimeoutSeconds, draftMeta.TimeoutSeconds))

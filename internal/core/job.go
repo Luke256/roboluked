@@ -52,6 +52,7 @@ type JobMeta struct {
 	AttachmentIDs          []string       `json:"attachment_ids,omitempty"`
 	AllowedChannels        []string       `json:"allowed_channels,omitempty"`
 	AllowedTools           []string       `json:"allowed_tools,omitempty"`
+	AllowedEvents          []string       `json:"allowed_events,omitempty"`
 	ModelProfile           string         `json:"model_profile,omitempty"`
 	TimeoutSeconds         int            `json:"timeout_seconds"`
 	MaxConsecutiveFailures int            `json:"max_consecutive_failures"`
