@@ -45,9 +45,9 @@ func (a *Agent) chatSessionMaxTurns() int {
 	return a.cfg.Bot.ChatSessionMaxTurns
 }
 
-func (a *Agent) chatSessionKey(ctx context.Context, mode string) string {
+func (a *Agent) chatSessionKey(ctx context.Context, _ string) string {
 	origin := TurnOriginFromContext(ctx)
-	return fmt.Sprintf("%s\x00%s\x00%s", origin.Source, origin.Channel, mode)
+	return fmt.Sprintf("%s\x00%s", origin.Source, origin.Channel)
 }
 
 func (a *Agent) takeChatSession(key, sysPrompt, model string, now time.Time) *chatCacheSession {

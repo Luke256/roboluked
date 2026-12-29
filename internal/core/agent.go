@@ -21,12 +21,16 @@ const (
 	ReplyActionReact  = "react"
 	ReplyActionSilent = "silent"
 
-	ToolNameReactMessage   = "react_message"
-	ToolNameStaySilent     = "stay_silent"
-	ToolNameEscalateModel  = "escalate_model"
-	ToolNameNotifyProgress = "notify_progress"
+	ToolNameReactMessage    = "react_message"
+	ToolNameStaySilent      = "stay_silent"
+	ToolNameEscalateModel   = "escalate_model"
+	ToolNameNotifyProgress  = "notify_progress"
+	ToolNameEnableOpsTools  = "enable_ops_tools"
+	ToolNameEnableAuthoring = "enable_authoring"
 
-	defaultChatMaxSteps = 20
+	defaultChatMaxSteps     = 20
+	maxAutoJobPrefetchCalls = 8
+	maxAutoJobPrefetchChars = 32000
 )
 
 // ErrAgentMaxStepsExceeded is returned when an Agent tool loop hits its configured step cap
@@ -293,11 +297,18 @@ func (a *Agent) runInteractive(ctx context.Context, mode, userMessage string, ex
 	if err != nil {
 		return Reply{}, err
 	}
-	sysPrompt := a.formatSystemPrompt(mode, snap, escTarget != nil)
+	initialOpts := promptOptions{
+		opsEnabled:       escTarget == nil,
+		authoringEnabled: escTarget == nil,
+	}
+	sysPrompt := a.formatSystemPromptWithOptions(mode, snap, escTarget != nil, initialOpts)
 	turnStartedAt := a.now().UTC()
 	sessionKey := a.chatSessionKey(ctx, mode)
 	sess := a.takeChatSession(sessionKey, sysPrompt, target.Model, turnStartedAt)
 
+	turnOpts := turnMessageOptions{
+		reminders: snap.reminders,
+	}
 	var (
 		turnMsg          string
 		priorMessages    []llm.Message
@@ -310,20 +321,27 @@ func (a *Agent) runInteractive(ctx context.Context, mode, userMessage string, ex
 		}
 		priorMessages = sess.messages
 		buildFullTurnMsg = func() (string, error) {
-			return a.buildTurnUserMessage(ctx, mode, excludeMessageID, channelContext, userMessage)
+			return a.buildTurnUserMessageWithOptions(ctx, mode, excludeMessageID, channelContext, userMessage, turnOpts)
 		}
 	} else {
-		turnMsg, err = a.buildTurnUserMessage(ctx, mode, excludeMessageID, channelContext, userMessage)
+		turnMsg, err = a.buildTurnUserMessageWithOptions(ctx, mode, excludeMessageID, channelContext, userMessage, turnOpts)
 		if err != nil {
 			return Reply{}, err
 		}
 	}
 
 	rec := a.newTraceRecorder(mode, excludeMessageID, "", target.Model, sysPrompt, userMessage, turnMsg)
-	loopRes, err := a.runToolLoop(ctx, mode, target, escTarget, snap, sysPrompt, priorMessages, turnMsg, buildFullTurnMsg, a.chatMaxSteps, rec)
+	loopRes, err := a.runToolLoop(ctx, mode, target, escTarget, snap, initialOpts, sysPrompt, priorMessages, turnMsg, buildFullTurnMsg, a.chatMaxSteps, rec)
 	rec.finish(ctx, loopRes.reply, err)
 
-	if err == nil && !loopRes.escalated && !loopRes.fellBack && !loopRes.hitMaxRounds && loopRes.reply.Action == ReplyActionReply && len(loopRes.messages) > 0 {
+	keepSession := err == nil &&
+		!loopRes.escalated &&
+		!loopRes.fellBack &&
+		!loopRes.hitMaxRounds &&
+		!loopRes.toolsExpanded &&
+		(loopRes.reply.Action == ReplyActionReply || loopRes.reply.Action == ReplyActionReact || loopRes.reply.Action == ReplyActionSilent) &&
+		len(loopRes.messages) > 0
+	if keepSession {
 		nextTurnCount := 1
 		if sess != nil {
 			nextTurnCount = sess.turnCount + 1
@@ -331,6 +349,10 @@ func (a *Agent) runInteractive(ctx context.Context, mode, userMessage string, ex
 		var ctxCopy []ChannelContextMessage
 		if len(channelContext) > 0 {
 			ctxCopy = append([]ChannelContextMessage(nil), channelContext...)
+		}
+		lastReplyText := ""
+		if loopRes.reply.Action == ReplyActionReply {
+			lastReplyText = loopRes.reply.Text
 		}
 		a.saveChatSession(sessionKey, &chatCacheSession{
 			sysPrompt:            sysPrompt,
@@ -341,13 +363,69 @@ func (a *Agent) runInteractive(ctx context.Context, mode, userMessage string, ex
 			lastUsedAt:           a.now().UTC(),
 			lastExcludeMessageID: excludeMessageID,
 			lastUserPrompt:       userMessage,
-			lastReplyText:        loopRes.reply.Text,
+			lastReplyText:        lastReplyText,
 			lastChannelCtx:       ctxCopy,
 		})
 	} else {
 		a.clearChatSession(sessionKey)
 	}
 	return loopRes.reply, err
+}
+
+func isAllowedAutoJobPrefetchTool(name string) bool {
+	switch strings.TrimSpace(name) {
+	case "search_messages", "list_job_runs", "list_agent_traces",
+		"query_store", "list_reminders", "list_stores", "inspect_store",
+		"list_jobs", "list_tools":
+		return true
+	default:
+		return false
+	}
+}
+
+func (a *Agent) executeAutoJobPrefetch(ctx context.Context, specs []AutoJobPrefetchSpec) string {
+	if len(specs) == 0 || a.tools == nil {
+		return ""
+	}
+	var b strings.Builder
+	executed := 0
+	for _, spec := range specs {
+		if executed >= maxAutoJobPrefetchCalls {
+			break
+		}
+		toolName := strings.TrimSpace(spec.Tool)
+		if !isAllowedAutoJobPrefetchTool(toolName) {
+			log.Printf("agent: auto_job prefetch skipped disallowed tool %q", toolName)
+			continue
+		}
+		executed++
+		args := spec.Args
+		if args == nil {
+			args = map[string]any{}
+		}
+		argsJSON := "{}"
+		if raw, err := json.Marshal(args); err == nil {
+			argsJSON = string(raw)
+		}
+		out, err := a.tools.Execute(ctx, toolName, args)
+		var entry strings.Builder
+		fmt.Fprintf(&entry, "### %d. %s(%s)\n", executed, toolName, argsJSON)
+		if err != nil {
+			fmt.Fprintf(&entry, "error: %s\n\n", err.Error())
+		} else if raw, mErr := json.Marshal(out); mErr == nil {
+			fmt.Fprintf(&entry, "%s\n\n", string(raw))
+		}
+		if b.Len()+entry.Len() > maxAutoJobPrefetchChars {
+			remaining := maxAutoJobPrefetchChars - b.Len()
+			if remaining > 100 {
+				b.WriteString(truncateRunes(entry.String(), remaining))
+				b.WriteByte('\n')
+			}
+			break
+		}
+		b.WriteString(entry.String())
+	}
+	return strings.TrimSpace(b.String())
 }
 
 // RunAutoJob executes the unified Agent autonomously for a job with mode: "agent",
@@ -362,7 +440,26 @@ func (a *Agent) RunAutoJob(ctx context.Context, job JobMeta, out *ScriptOutput) 
 	if err != nil {
 		return Reply{}, err
 	}
-	sysPrompt := a.formatSystemPrompt("auto_job", snap, escTarget != nil)
+	var (
+		enableAuthoring    bool
+		skipRecentTimeline bool
+		prefetchSection    string
+	)
+	if out != nil && out.AgentOptions != nil {
+		enableAuthoring = out.AgentOptions.EnableAuthoring
+		skipRecentTimeline = out.AgentOptions.SkipRecentTimeline
+		if len(out.AgentOptions.Prefetch) > 0 {
+			prefetchSection = a.executeAutoJobPrefetch(ctx, out.AgentOptions.Prefetch)
+		}
+	}
+	// When no escalation target exists (e.g. strong/strong_flex auto_job), keep Layer 1 ops
+	// enabled from step 1, while deferring heavy Layer 2 authoring rules+tools unless
+	// explicitly pre-enabled (or auto-unlocked via read_job/read_tool/enable_authoring).
+	initialOpts := promptOptions{
+		opsEnabled:       true,
+		authoringEnabled: escTarget == nil && enableAuthoring,
+	}
+	sysPrompt := a.formatSystemPromptWithOptions("auto_job", snap, escTarget != nil, initialOpts)
 
 	var dataJSON string
 	if out != nil && out.Data != nil {
@@ -392,12 +489,16 @@ func (a *Agent) RunAutoJob(ctx context.Context, job JobMeta, out *ScriptOutput) 
 	if a.engine != nil {
 		channelCtx = a.engine.SnapshotActiveChannelContexts(ctx, a.now())
 	}
-	turnMsg, err := a.buildTurnUserMessage(ctx, "auto_job", 0, channelCtx, userPrompt)
+	turnMsg, err := a.buildTurnUserMessageWithOptions(ctx, "auto_job", 0, channelCtx, userPrompt, turnMessageOptions{
+		reminders:          snap.reminders,
+		skipRecentTimeline: skipRecentTimeline,
+		prefetchSection:    prefetchSection,
+	})
 	if err != nil {
 		return Reply{}, err
 	}
 	rec := a.newTraceRecorder("auto_job", 0, job.ID, target.Model, sysPrompt, userPrompt, turnMsg)
-	loopRes, err := a.runToolLoop(ctx, "auto_job", target, escTarget, snap, sysPrompt, nil, turnMsg, nil, maxSteps, rec)
+	loopRes, err := a.runToolLoop(ctx, "auto_job", target, escTarget, snap, initialOpts, sysPrompt, nil, turnMsg, nil, maxSteps, rec)
 	rec.finish(ctx, loopRes.reply, err)
 	return loopRes.reply, err
 }

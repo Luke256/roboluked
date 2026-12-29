@@ -151,6 +151,7 @@ bot:
   history_max_age_hours: 24         # プロンプトに含めるメッセージの最大経過時間
   chat_session_ttl_minutes: 5       # 暗黙キャッシュ向け継続チャットセッションの TTL（0 で無効）
   chat_session_max_turns: 10        # 継続チャットセッションの最大連続ターン数
+  ambient_debounce_ms: 2500         # 常時反応チャンネルのメンション無し連投を 1 ターンへまとめる待機時間（ms、0 で無効）
 
 channels:                           # 論理チャンネル定義（単一ターゲットまたは targets 配列で複数配信可）
   discord_main:
@@ -428,6 +429,13 @@ Agent が対話・自律処理中に直接呼び出せる再利用可能な Pyth
     "channels": ["discord_main", "traq_times"],
     "message": "夕方から雨予報（70%）だよ。",
     "data": { "rain_prob": 70 },
+    "agent_options": {
+      "enable_authoring": false,
+      "skip_recent_timeline": true,
+      "prefetch": [
+        { "tool": "search_messages", "args": { "since": "8h", "limit": 100 } }
+      ]
+    },
     "memory_note": {
       "content": "12/4の東京は夕方から雨予報",
       "ttl_hours": 24
@@ -474,10 +482,14 @@ type Reply struct {
 ```
 * 通常返信（`reply`）はプレーンテキストで返し、リアクションのみ（`react`）と沈黙終了（`silent`）は終端ツール `react_message` / `stay_silent` で表現する（`auto_job` は `stay_silent` のみ）。
 * **ターン内フィードバック（`OnWorking` / `OnInterimMessage`、`notify_progress`）:** 実作業（通常ツール実行・`escalate_model`・`/run`）に入ったタイミングで `OnWorking` を発火（Discord は完了まで `ChannelTyping` を継続）。時間がかかる処理では非終端ツール `notify_progress`（対話モード限定・他ツールと並列可・1 ステップ最大 1 通）で途中経過を送信できる（途中発話は `messages` に保存しない）。
-* **マルチモデル・動的ハンドオフ（`escalate_model`）と自動フォールバック（`fallback`）:** `llm.routes.escalate` が初期ルートと異なるモデルを指す場合、初期モデルへ `escalate_model` を付与する（同時にジョブ／カスタムツール作成系ツールは初期モデルから隠し、必要時に上位モデルへ移譲させる）。1 ターン 1 回限り上位モデルへ引き継ぐ。また、プロファイルに `fallback` が設定されている場合、HTTP 503/429 などの一時的 LLM エラーでリトライ上限に達すると自動的に代替プロファイルへ切り替えて続行する（異モデル切替時は既実行ツール結果をクリーンな引き継ぎメッセージへ変換して安全に継続）。
+* **マルチモデル・動的ハンドオフ（`escalate_model`）と 3 層オンデマンドツール展開（`enable_ops_tools` / `enable_authoring`）:**
+  * `llm.routes.escalate` が初期ルートと異なるモデルを指す場合、初期チャット（`chat` / `ambient_chat`）は最小限の日常会話層（Layer 0：応答制御・検索・記憶・単発リマインド・過去ログ検索＋軽量 1 行インデックス）で起動し、管理・参照・自己診断・カスタムツール群は `enable_ops_tools` でオンデマンド展開する。ジョブ／ツール作成や複雑な相談時は `escalate_model` で上位モデルへ現行フル装備（Layer 0+1+2）のまま引き継ぐ。
+  * 自律ジョブ（`auto_job`）は運用・参照・カスタムツール（Layer 0+1）を初期から有効化し、作成系ルール全文＋作成系 7 ツール（Layer 2）は `agent_options.enable_authoring: true` で事前有効化するか、実行中の `read_job` / `read_tool` または `enable_authoring` 呼び出しで自動解禁する。また `agent_options.prefetch`（ホワイトリスト制の読み取り専用ツール事前注入）と `agent_options.skip_recent_timeline` により初手 1 ステップを削減できる。
+  * プロファイルに `fallback` が設定されている場合、HTTP 503/429 などの一時的 LLM エラーでリトライ上限に達すると自動的に代替プロファイルへ切り替えて続行する（異モデル切替時は既実行ツール結果をクリーンな引き継ぎメッセージへ変換して安全に継続）。
 * **Implicit Context Caching 最適化 & 継続チャットセッション（`chatCacheSession`）:**
-  * `systemInstruction` は完全固定ルール → 半固定情報（登録済みジョブ・記憶）の順で構成し、`chat` と `ambient_chat` で共通化する。変動する現在時刻・タイムライン・チャンネル直近ログは `contents` 側に配置し、上限到達時の最終まとめステップでも直前と同じ `Tools` 定義を維持する。
-  * さらに `bot.chat_session_ttl_minutes` / `bot.chat_session_max_turns` の範囲内で、同一システムプロンプト・同一モデルの対話履歴をメモリに保持し、連続ターンでは差分タイムライン／差分チャンネルコンテキストのみを追記することで Prefix キャッシュヒット率を高める（エスカレーション発生時や上限到達時・非 `reply` 終了時はセッションを破棄）。
+  * `systemInstruction` は完全固定ルール → 半固定情報（登録済みジョブ・記憶）の順で構成し、`chat` と `ambient_chat` で共通化する。変動しやすい現在時刻・予約中リマインダー・タイムライン・チャンネル直近ログは `contents` 側に配置し、上限到達時の最終まとめステップでも直前と同じ `Tools` 定義を維持する。
+  * さらに `bot.chat_session_ttl_minutes` / `bot.chat_session_max_turns` の範囲内で、同一チャンネル（`chat` / `ambient_chat` 共通キー）・同一システムプロンプト・同一モデルの対話履歴をメモリに保持し、`reply` だけでなく `react` / `silent` 終了後もセッションを継続して差分のみを追記することで Prefix キャッシュヒット率を高める（エスカレーション・ツール展開・上限到達時はセッションを破棄し軽量状態へ戻す）。
+  * Discord の常時反応チャンネルでは `bot.ambient_debounce_ms` によりメンション無し連投を 1 ターンにまとめてムダ打ちを防止する。
 
 ### Agent に提供する標準ツール（`ToolRegistry`）
 * **ジョブ管理:** `list_jobs`, `read_job`, `list_available_secrets`（キー名のみ、値は非公開）, `save_draft`, `discard_draft`, `dry_run`, `request_approval`

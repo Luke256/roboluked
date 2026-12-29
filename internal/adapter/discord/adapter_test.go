@@ -1092,8 +1092,9 @@ func TestDiscordThirdPartyInMemoryContextAndIsolation(t *testing.T) {
 	if len(reqs) != 3 {
 		t.Fatalf("LLM calls = %d, want 3", len(reqs))
 	}
-	if strings.Contains(reqs[2].Messages[0].Text, "third_party:MEたん") {
-		t.Errorf("expired third-party context leaked into prompt:\n%s", reqs[2].Messages[0].Text)
+	latestTurn := reqs[2].Messages[len(reqs[2].Messages)-1].Text
+	if strings.Contains(latestTurn, "third_party:MEたん") {
+		t.Errorf("expired third-party context leaked into prompt:\n%s", latestTurn)
 	}
 
 	// 5. DB must still contain ONLY owner messages, never third-party text.
@@ -1612,5 +1613,83 @@ func TestDiscordViaCoreSendMessageSignal(t *testing.T) {
 	}
 	if len(msgs) != 2 {
 		t.Fatalf("expected 2 timeline records for core.send_message, got %+v", msgs)
+	}
+}
+
+func TestDiscordAmbientDebounceBatchesBurstMessages(t *testing.T) {
+	mock := &mockLLM{
+		responses: []llm.GenerateResponse{
+			{Text: "まとめて了解！"},
+			{Text: "メンション分も合流したよ"},
+		},
+	}
+	adapter, sess, _ := setupDiscordTest(t, mock)
+	defer adapter.Close()
+	adapter.cfg.Discord.AllowedUserIDs = []string{"owner-1"}
+	adapter.cfg.Bot.AmbientDebounceMS = 40
+	adapter.cfg.Channels["auto"] = config.ChannelConfig{Frontend: "discord", ChannelID: "ch-auto-debounce", AlwaysRespond: true}
+
+	// 1. Burst of 3 unaddressed messages within debounce window -> collapsed into 1 LLM call.
+	adapter.handleMessageCreate(&discordgo.Message{
+		ID:        "m-b1",
+		ChannelID: "ch-auto-debounce",
+		Author:    &discordgo.User{ID: "owner-1"},
+		Content:   "毎晩やるとAPIコストがまずいので",
+	})
+	adapter.handleMessageCreate(&discordgo.Message{
+		ID:        "m-b2",
+		ChannelID: "ch-auto-debounce",
+		Author:    &discordgo.User{ID: "owner-1"},
+		Content:   "週3くらいで",
+	})
+	adapter.handleMessageCreate(&discordgo.Message{
+		ID:        "m-b3",
+		ChannelID: "ch-auto-debounce",
+		Author:    &discordgo.User{ID: "owner-1"},
+		Content:   "↑朝のツール改造のやつ",
+	})
+
+	deadline := time.Now().Add(2 * time.Second)
+	for mock.calls.Load() < 1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if mock.calls.Load() != 1 {
+		t.Fatalf("expected 1 batched LLM call, got %d", mock.calls.Load())
+	}
+	reqs := mock.Requests()
+	firstTurn := reqs[0].Messages[0].Text
+	for _, part := range []string{"毎晩やるとAPIコストがまずいので", "週3くらいで", "↑朝のツール改造のやつ"} {
+		if !strings.Contains(firstTurn, part) {
+			t.Errorf("batched ambient turn missing %q:\n%s", part, firstTurn)
+		}
+	}
+
+	// 2. Pending ambient message followed immediately by an explicit mention -> drained and combined synchronously.
+	adapter.handleMessageCreate(&discordgo.Message{
+		ID:        "m-b4",
+		ChannelID: "ch-auto-debounce",
+		Author:    &discordgo.User{ID: "owner-1"},
+		Content:   "そういえばさ",
+	})
+	adapter.handleMessageCreate(&discordgo.Message{
+		ID:        "m-b5",
+		ChannelID: "ch-auto-debounce",
+		Author:    &discordgo.User{ID: "owner-1"},
+		Mentions:  []*discordgo.User{{ID: "bot-999"}},
+		Content:   "<@bot-999> 天気どう？",
+	})
+	if mock.calls.Load() != 2 {
+		t.Fatalf("expected immediate 2nd LLM call on mention, got %d", mock.calls.Load())
+	}
+	reqs = mock.Requests()
+	secondTurn := reqs[1].Messages[len(reqs[1].Messages)-1].Text
+	if !strings.Contains(secondTurn, "そういえばさ") || !strings.Contains(secondTurn, "天気どう？") {
+		t.Errorf("mention should drain and combine pending ambient text:\n%s", secondTurn)
+	}
+	sess.mu.Lock()
+	sentCnt := len(sess.sent)
+	sess.mu.Unlock()
+	if sentCnt != 2 {
+		t.Errorf("expected 2 discord replies sent, got %d", sentCnt)
 	}
 }

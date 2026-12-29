@@ -213,6 +213,7 @@ type BotConfig struct {
 	HistoryMaxAgeHours        int      `yaml:"history_max_age_hours"`
 	ChatSessionTTLMinutes     int      `yaml:"chat_session_ttl_minutes"`
 	ChatSessionMaxTurns       int      `yaml:"chat_session_max_turns"`
+	AmbientDebounceMS         int      `yaml:"ambient_debounce_ms"`
 }
 
 type DispatcherConfig struct {
@@ -562,6 +563,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Bot.ChatSessionMaxTurns <= 0 {
 		return errors.New("bot.chat_session_max_turns must be positive")
+	}
+	if c.Bot.AmbientDebounceMS < 0 {
+		return errors.New("bot.ambient_debounce_ms must be non-negative")
 	}
 	for name, ch := range c.Channels {
 		if strings.TrimSpace(name) == "" {

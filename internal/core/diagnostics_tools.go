@@ -24,20 +24,20 @@ func registerDiagnosticsTools(reg *ToolRegistry, eng *Engine) {
 	// list_agent_traces
 	reg.Register(llm.ToolDef{
 		Name:        "list_agent_traces",
-		Description: "List your own recent Agent execution traces (turns, tool calls, errors, token usage, latency) from core.db for self-diagnostics and review. Returns lightweight summaries newest first; use read_agent_trace to inspect step details.",
+		Description: "List recent Agent execution trace summaries (errors, tool counts, tokens, latency) newest first; inspect details with read_agent_trace.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"mode":            map[string]any{"type": "string", "description": "Optional mode filter: 'chat', 'ambient_chat', 'auto_job', or 'llm_wrap'"},
-				"job_id":          map[string]any{"type": "string", "description": "Optional job_id filter (for auto_job / llm_wrap traces)"},
-				"final_action":    map[string]any{"type": "string", "description": "Optional final action filter: 'reply', 'react', 'silent', or 'error'"},
-				"errors_only":     map[string]any{"type": "boolean", "description": "If true, return only traces with a turn-level error or any failed/rejected tool step"},
-				"min_tool_calls":  map[string]any{"type": "integer", "description": "Optional minimum tool_calls count (e.g. 3 to find complex/struggling turns)"},
-				"min_duration_ms": map[string]any{"type": "integer", "description": "Optional minimum turn duration in milliseconds"},
-				"since":           map[string]any{"type": "string", "description": "Optional lower time bound: RFC3339, local 'YYYY-MM-DD HH:MM', 'YYYY-MM-DD', or relative duration like '6h', '24h', '7d', '2w'"},
-				"until":           map[string]any{"type": "string", "description": "Optional upper time bound in the same formats as 'since'"},
-				"before_id":       map[string]any{"type": "integer", "description": "Optional pagination cursor: return traces with id < before_id"},
-				"limit":           map[string]any{"type": "integer", "description": "Max traces to return (default 20, max 50)"},
+				"mode":            map[string]any{"type": "string", "description": "'chat'|'ambient_chat'|'auto_job'|'llm_wrap'"},
+				"job_id":          map[string]any{"type": "string", "description": "Filter by job_id"},
+				"final_action":    map[string]any{"type": "string", "description": "'reply'|'react'|'silent'|'error'"},
+				"errors_only":     map[string]any{"type": "boolean", "description": "Only traces with turn or tool errors"},
+				"min_tool_calls":  map[string]any{"type": "integer", "description": "Minimum tool_calls count"},
+				"min_duration_ms": map[string]any{"type": "integer", "description": "Minimum duration in ms"},
+				"since":           map[string]any{"type": "string", "description": "Lower bound (RFC3339, YYYY-MM-DD[ HH:MM], or relative like '24h','7d')"},
+				"until":           map[string]any{"type": "string", "description": "Upper bound (same format as since)"},
+				"before_id":       map[string]any{"type": "integer", "description": "Pagination cursor: id < before_id"},
+				"limit":           map[string]any{"type": "integer", "description": "Max results (default 20, max 50)"},
 			},
 		},
 	}, func(ctx context.Context, args map[string]any) (map[string]any, error) {
@@ -47,14 +47,14 @@ func registerDiagnosticsTools(reg *ToolRegistry, eng *Engine) {
 	// read_agent_trace
 	reg.Register(llm.ToolDef{
 		Name:        "read_agent_trace",
-		Description: "Read step-by-step details (tool calls, tool results, errors, model escalations, token usage) of a specific Agent trace by its numeric ID.",
+		Description: "Read step-by-step details of an Agent trace by ID.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"trace_id":              map[string]any{"type": "integer", "description": "Agent trace ID from list_agent_traces"},
-				"include_thoughts":      map[string]any{"type": "boolean", "description": "Include model thoughts text per step (default false to save context)"},
-				"include_system_prompt": map[string]any{"type": "boolean", "description": "Include truncated system_prompt snapshot (default false)"},
-				"max_field_chars":       map[string]any{"type": "integer", "description": "Max characters per text/tool field (default 1500, max 6000)"},
+				"trace_id":              map[string]any{"type": "integer", "description": "Trace ID"},
+				"include_thoughts":      map[string]any{"type": "boolean", "description": "Include model thoughts (default false)"},
+				"include_system_prompt": map[string]any{"type": "boolean", "description": "Include truncated system_prompt (default false)"},
+				"max_field_chars":       map[string]any{"type": "integer", "description": "Max chars per field (default 1500, max 6000)"},
 			},
 			"required": []string{"trace_id"},
 		},
@@ -65,18 +65,18 @@ func registerDiagnosticsTools(reg *ToolRegistry, eng *Engine) {
 	// list_job_runs
 	reg.Register(llm.ToolDef{
 		Name:        "list_job_runs",
-		Description: "List job execution history across all jobs (or one job) from core.db with per-job summary counts. Useful for patrolling job health, failure rates, slow runs, and notification delivery.",
+		Description: "List job execution history and per-job summary counts from core.db.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"job_id":       map[string]any{"type": "string", "description": "Optional job_id filter (omit to inspect all jobs)"},
-				"trigger_type": map[string]any{"type": "string", "description": "Optional trigger filter: 'schedule', 'once', 'event', 'manual', or 'next_run'"},
-				"failed_only":  map[string]any{"type": "boolean", "description": "If true, return only failed runs (exit_code != 0)"},
-				"notified":     map[string]any{"type": "boolean", "description": "Optional filter by whether the run sent a notification (true or false)"},
-				"since":        map[string]any{"type": "string", "description": "Optional lower time bound: RFC3339, local 'YYYY-MM-DD HH:MM', 'YYYY-MM-DD', or relative duration like '6h', '24h', '7d', '2w'"},
-				"until":        map[string]any{"type": "string", "description": "Optional upper time bound in the same formats as 'since'"},
-				"before_id":    map[string]any{"type": "integer", "description": "Optional pagination cursor: return runs with id < before_id"},
-				"limit":        map[string]any{"type": "integer", "description": "Max runs to return (default 30, max 100)"},
+				"job_id":       map[string]any{"type": "string", "description": "Filter by job_id"},
+				"trigger_type": map[string]any{"type": "string", "description": "'schedule'|'once'|'event'|'manual'|'next_run'"},
+				"failed_only":  map[string]any{"type": "boolean", "description": "Only failed runs (exit_code != 0)"},
+				"notified":     map[string]any{"type": "boolean", "description": "Filter by notification sent"},
+				"since":        map[string]any{"type": "string", "description": "Lower bound (RFC3339, YYYY-MM-DD[ HH:MM], or relative like '24h','7d')"},
+				"until":        map[string]any{"type": "string", "description": "Upper bound (same format as since)"},
+				"before_id":    map[string]any{"type": "integer", "description": "Pagination cursor: id < before_id"},
+				"limit":        map[string]any{"type": "integer", "description": "Max results (default 30, max 100)"},
 			},
 		},
 	}, func(ctx context.Context, args map[string]any) (map[string]any, error) {

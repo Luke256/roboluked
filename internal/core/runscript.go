@@ -84,18 +84,41 @@ type EmittedEvent struct {
 	Payload map[string]any `json:"payload,omitempty"`
 }
 
+// AutoJobPrefetchSpec requests Core to execute a whitelisted read-only tool
+// before launching an autonomous job's Agent and inject its output into the
+// initial turn prompt, saving a full LLM round-trip on predictable initial reads.
+type AutoJobPrefetchSpec struct {
+	Tool string         `json:"tool"`
+	Args map[string]any `json:"args,omitempty"`
+}
+
+// AutoJobAgentOptions customizes mode="agent" startup for an autonomous job.
+type AutoJobAgentOptions struct {
+	// EnableAuthoring pre-loads full job/custom-tool authoring rules and tools
+	// from step 1 (e.g., scheduled implementation slots). When false (default),
+	// authoring stays deferred until enable_authoring or read_job/read_tool runs.
+	EnableAuthoring bool `json:"enable_authoring,omitempty"`
+	// SkipRecentTimeline omits the default recent messages timeline sections when
+	// the job already prefetches or queries its own message window (channelContext
+	// for third-party/other-bot messages is still retained).
+	SkipRecentTimeline bool `json:"skip_recent_timeline,omitempty"`
+	// Prefetch lists whitelisted read-only tools to execute before step 1.
+	Prefetch []AutoJobPrefetchSpec `json:"prefetch,omitempty"`
+}
+
 // ScriptOutput matches the stdout JSON protocol defined in SPEC.md Section 7.
 type ScriptOutput struct {
-	Notify     bool           `json:"notify"`
-	Mode       string         `json:"mode,omitempty"`
-	Priority   string         `json:"priority,omitempty"`
-	Channel    string         `json:"channel,omitempty"`
-	Channels   []string       `json:"channels,omitempty"`
-	Message    string         `json:"message,omitempty"`
-	Data       any            `json:"data,omitempty"`
-	MemoryNote *MemoryNote    `json:"memory_note,omitempty"`
-	NextRun    *NextRunSpec   `json:"next_run,omitempty"`
-	EmitEvents []EmittedEvent `json:"emit_events,omitempty"`
+	Notify       bool                 `json:"notify"`
+	Mode         string               `json:"mode,omitempty"`
+	Priority     string               `json:"priority,omitempty"`
+	Channel      string               `json:"channel,omitempty"`
+	Channels     []string             `json:"channels,omitempty"`
+	Message      string               `json:"message,omitempty"`
+	Data         any                  `json:"data,omitempty"`
+	AgentOptions *AutoJobAgentOptions `json:"agent_options,omitempty"`
+	MemoryNote   *MemoryNote          `json:"memory_note,omitempty"`
+	NextRun      *NextRunSpec         `json:"next_run,omitempty"`
+	EmitEvents   []EmittedEvent       `json:"emit_events,omitempty"`
 }
 
 // RunScriptResult captures execution outcome, logs, timing, and parsed output.

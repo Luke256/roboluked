@@ -12,11 +12,12 @@ import (
 )
 
 type toolLoopResult struct {
-	reply        Reply
-	messages     []llm.Message
-	escalated    bool
-	fellBack     bool
-	hitMaxRounds bool
+	reply         Reply
+	messages      []llm.Message
+	escalated     bool
+	fellBack      bool
+	hitMaxRounds  bool
+	toolsExpanded bool
 }
 
 func hasModelHistory(messages []llm.Message) bool {
@@ -88,6 +89,28 @@ func escalateToolDef() llm.ToolDef {
 	}
 }
 
+func enableOpsToolsDef() llm.ToolDef {
+	return llm.ToolDef{
+		Name:        ToolNameEnableOpsTools,
+		Description: "Unlock operational, diagnostic, store, reminder-management, event-sending, and custom tools (list_jobs, read_job, list_tools, read_tool, list_stores, inspect_store, query_store, list_agent_traces, read_agent_trace, list_job_runs, list_reminders, cancel_reminder, emit_event, and tool_* custom tools such as diary_log / improvement_backlog) in the current turn. Call this immediately whenever the user asks about jobs, custom tools, diaries, backlogs, stores, past errors/traces, job history, or reminder listing/cancellation instead of guessing.",
+		Parameters: map[string]any{
+			"type":       "object",
+			"properties": map[string]any{},
+		},
+	}
+}
+
+func enableAuthoringToolDef() llm.ToolDef {
+	return llm.ToolDef{
+		Name:        ToolNameEnableAuthoring,
+		Description: "Unlock job and custom tool authoring tools (save_draft, dry_run, request_approval, save_tool_draft, dry_run_tool, request_tool_approval, list_available_secrets) and load the full authoring rules. Call before creating a new job or custom tool (calling read_job or read_tool also unlocks authoring automatically).",
+		Parameters: map[string]any{
+			"type":       "object",
+			"properties": map[string]any{},
+		},
+	}
+}
+
 func isAuthoringOnlyTool(name string) bool {
 	switch name {
 	case "save_draft", "dry_run", "request_approval",
@@ -99,30 +122,73 @@ func isAuthoringOnlyTool(name string) bool {
 	}
 }
 
+func isOpsOnlyTool(name string) bool {
+	if _, ok := ParseCustomToolFunctionName(name); ok {
+		return true
+	}
+	switch name {
+	case "list_jobs", "read_job", "discard_draft",
+		"list_tools", "read_tool", "discard_tool_draft",
+		"list_stores", "inspect_store", "query_store",
+		"list_agent_traces", "read_agent_trace", "list_job_runs",
+		"list_event_endpoints", "emit_event",
+		"list_reminders", "cancel_reminder":
+		return true
+	default:
+		return false
+	}
+}
+
 func isAttachmentTool(name string) bool {
 	return name == "list_attachments" || name == "read_attachment"
 }
 
-func buildToolDefs(base, action []llm.ToolDef, includeEscalate, hasAttachments bool) []llm.ToolDef {
-	extra := 0
-	if includeEscalate {
-		extra = 1
-	}
-	defs := make([]llm.ToolDef, 0, len(base)+len(action)+extra)
+type toolBuildOptions struct {
+	opsEnabled       bool
+	authoringEnabled bool
+	includeEscalate  bool
+	hasAttachments   bool
+}
+
+func buildToolDefs(base, action []llm.ToolDef, opts toolBuildOptions) []llm.ToolDef {
+	defs := make([]llm.ToolDef, 0, len(base)+len(action)+3)
 	for _, td := range base {
-		if includeEscalate && isAuthoringOnlyTool(td.Name) {
+		if !opts.authoringEnabled && isAuthoringOnlyTool(td.Name) {
 			continue
 		}
-		if !hasAttachments && isAttachmentTool(td.Name) {
+		if !opts.opsEnabled && isOpsOnlyTool(td.Name) {
+			continue
+		}
+		if !opts.hasAttachments && isAttachmentTool(td.Name) {
 			continue
 		}
 		defs = append(defs, td)
 	}
 	defs = append(defs, action...)
-	if includeEscalate {
+	if !opts.opsEnabled {
+		defs = append(defs, enableOpsToolsDef())
+	}
+	if !opts.authoringEnabled && !opts.includeEscalate {
+		defs = append(defs, enableAuthoringToolDef())
+	}
+	if opts.includeEscalate {
 		defs = append(defs, escalateToolDef())
 	}
 	return defs
+}
+
+func terminalModelSummary(r Reply) string {
+	switch r.Action {
+	case ReplyActionReact:
+		if r.Reaction != "" {
+			return fmt.Sprintf("[リアクション済み: %s]", r.Reaction)
+		}
+		return "[リアクション済み]"
+	case ReplyActionSilent:
+		return "[無言で終了]"
+	default:
+		return r.Text
+	}
 }
 
 func isAllowedResponseActionTool(mode, name string) bool {
@@ -206,6 +272,7 @@ func (a *Agent) runToolLoop(
 	initialTarget llm.ModelTarget,
 	escalateTarget *llm.ModelTarget,
 	snap promptSnapshot,
+	initialOpts promptOptions,
 	sysPrompt string,
 	priorMessages []llm.Message,
 	initialUserText string,
@@ -218,12 +285,23 @@ func (a *Agent) runToolLoop(
 	activeTarget := initialTarget
 	escalated := false
 	fellBack := false
+	opsEnabled := initialOpts.opsEnabled
+	authoringEnabled := initialOpts.authoringEnabled
+	toolsExpanded := false
 	allowFallback := !isModelFallbackSuppressed(ctx)
 	failedProfiles := make(map[string]bool)
 	trackHistory := escalateTarget != nil ||
 		(allowFallback && (a.hasFallbackFor(initialTarget.Profile) ||
 			(escalateTarget != nil && a.hasFallbackFor(escalateTarget.Profile))))
-	toolDefs := buildToolDefs(baseToolDefs, actionToolDefs, escalateTarget != nil, snap.hasAttachments)
+	rebuildTools := func() []llm.ToolDef {
+		return buildToolDefs(baseToolDefs, actionToolDefs, toolBuildOptions{
+			opsEnabled:       opsEnabled,
+			authoringEnabled: authoringEnabled,
+			includeEscalate:  escalateTarget != nil && !escalated,
+			hasAttachments:   snap.hasAttachments,
+		})
+	}
+	toolDefs := rebuildTools()
 	messages := make([]llm.Message, 0, len(priorMessages)+1)
 	messages = append(messages, priorMessages...)
 	messages = append(messages, llm.Message{Role: llm.RoleUser, Text: initialUserText})
@@ -272,9 +350,14 @@ func (a *Agent) runToolLoop(
 		if !escalated && escalateTarget != nil &&
 			(failedProfiles[escalateTarget.Profile] || isSameUnderlyingModel(activeTarget, *escalateTarget)) {
 			escalateTarget = nil
+			opsEnabled = true
+			authoringEnabled = true
 			prevSysPrompt := sysPrompt
-			sysPrompt = a.formatSystemPrompt(mode, snap, false)
-			toolDefs = buildToolDefs(baseToolDefs, actionToolDefs, false, snap.hasAttachments)
+			sysPrompt = a.formatSystemPromptWithOptions(mode, snap, false, promptOptions{
+				opsEnabled:       opsEnabled,
+				authoringEnabled: authoringEnabled,
+			})
+			toolDefs = rebuildTools()
 			toolsRecorded = false
 			if sysPrompt != prevSysPrompt {
 				pendingSysPrompt = sysPrompt
@@ -347,10 +430,11 @@ func (a *Agent) runToolLoop(
 				ProviderParts: resp.ProviderParts,
 			})
 			return toolLoopResult{
-				reply:     reply,
-				messages:  messages,
-				escalated: escalated,
-				fellBack:  fellBack,
+				reply:         reply,
+				messages:      messages,
+				escalated:     escalated,
+				fellBack:      fellBack,
+				toolsExpanded: toolsExpanded,
 			}, nil
 		}
 
@@ -440,9 +524,14 @@ func (a *Agent) runToolLoop(
 				rec.recordStep(step)
 				activeTarget = *escalateTarget
 				escalated = true
+				opsEnabled = true
+				authoringEnabled = true
 				prevSysPrompt := sysPrompt
-				sysPrompt = a.formatSystemPrompt(mode, snap, false)
-				toolDefs = buildToolDefs(baseToolDefs, actionToolDefs, false, snap.hasAttachments)
+				sysPrompt = a.formatSystemPromptWithOptions(mode, snap, false, promptOptions{
+					opsEnabled:       true,
+					authoringEnabled: true,
+				})
+				toolDefs = rebuildTools()
 				escBaseText := resolveEscalationBaseText()
 				nextUserText := appendSentInterimNotices(escBaseText, sentInterimNotices)
 				messages = []llm.Message{{
@@ -472,6 +561,16 @@ func (a *Agent) runToolLoop(
 							"to_model":   escalateTarget.Model,
 							"reason":     reason,
 							"handoff":    "summary",
+						},
+					})
+					continue
+				}
+				if tc.Name == ToolNameEnableOpsTools || tc.Name == ToolNameEnableAuthoring {
+					step.ToolResults = append(step.ToolResults, TraceToolResult{
+						Name: tc.Name,
+						Result: map[string]any{
+							"deferred": true,
+							"reason":   "escalated to stronger model (full tools unlocked)",
 						},
 					})
 					continue
@@ -528,9 +627,14 @@ func (a *Agent) runToolLoop(
 			rec.recordStep(step)
 			activeTarget = *escalateTarget
 			escalated = true
+			opsEnabled = true
+			authoringEnabled = true
 			prevSysPrompt := sysPrompt
-			sysPrompt = a.formatSystemPrompt(mode, snap, false)
-			toolDefs = buildToolDefs(baseToolDefs, actionToolDefs, false, snap.hasAttachments)
+			sysPrompt = a.formatSystemPromptWithOptions(mode, snap, false, promptOptions{
+				opsEnabled:       true,
+				authoringEnabled: true,
+			})
+			toolDefs = rebuildTools()
 			handoffText := buildHandoffUserMessage(resolveEscalationBaseText(), reason, executedHistory, sentInterimNotices)
 			messages = []llm.Message{{
 				Role: llm.RoleUser,
@@ -600,6 +704,101 @@ func (a *Agent) runToolLoop(
 				})
 				continue
 			}
+			if tc.Name == ToolNameEnableOpsTools {
+				executedNonTerminalInTurn = true
+				var resMap map[string]any
+				var traceResMap map[string]any
+				if opsEnabled {
+					resMap = map[string]any{"ok": true, "already_enabled": true}
+					traceResMap = resMap
+				} else {
+					opsEnabled = true
+					toolsExpanded = true
+					toolDefs = rebuildTools()
+					toolsRecorded = false
+					unlocked := make([]string, 0)
+					for _, td := range toolDefs {
+						if isOpsOnlyTool(td.Name) {
+							unlocked = append(unlocked, td.Name)
+						}
+					}
+					guide := a.formatOpsContextGuide(snap)
+					resMap = map[string]any{
+						"ok":             true,
+						"unlocked_tools": unlocked,
+						"guide":          guide,
+					}
+					traceResMap = map[string]any{
+						"ok":             true,
+						"unlocked_tools": unlocked,
+						"guide_chars":    len([]rune(guide)),
+					}
+				}
+				step.ToolResults = append(step.ToolResults, TraceToolResult{
+					Name:   tc.Name,
+					Result: traceResMap,
+				})
+				results = append(results, llm.ToolResult{
+					CallID:  tc.ID,
+					Name:    tc.Name,
+					Content: resMap,
+				})
+				continue
+			}
+			if tc.Name == ToolNameEnableAuthoring {
+				executedNonTerminalInTurn = true
+				var resMap map[string]any
+				var traceResMap map[string]any
+				if escalateTarget != nil && !escalated {
+					regularToolErr = true
+					errMsg := "authoring requires escalate_model first on this profile"
+					resMap = map[string]any{"error": errMsg}
+					step.ToolResults = append(step.ToolResults, TraceToolResult{
+						Name:     tc.Name,
+						Rejected: true,
+						Error:    errMsg,
+					})
+				} else if authoringEnabled {
+					resMap = map[string]any{"ok": true, "already_enabled": true}
+					traceResMap = resMap
+					step.ToolResults = append(step.ToolResults, TraceToolResult{
+						Name:   tc.Name,
+						Result: traceResMap,
+					})
+				} else {
+					authoringEnabled = true
+					toolsExpanded = true
+					toolDefs = rebuildTools()
+					toolsRecorded = false
+					unlocked := make([]string, 0)
+					for _, td := range toolDefs {
+						if isAuthoringOnlyTool(td.Name) {
+							unlocked = append(unlocked, td.Name)
+						}
+					}
+					rules := a.formatAuthoringRules(snap.hasAttachments)
+					resMap = map[string]any{
+						"ok":              true,
+						"unlocked_tools":  unlocked,
+						"authoring_rules": rules,
+					}
+					traceResMap = map[string]any{
+						"ok":                    true,
+						"unlocked_tools":        unlocked,
+						"authoring_rules_chars": len([]rune(rules)),
+					}
+					step.ToolResults = append(step.ToolResults, TraceToolResult{
+						Name:   tc.Name,
+						Result: traceResMap,
+					})
+				}
+				results = append(results, llm.ToolResult{
+					CallID:  tc.ID,
+					Name:    tc.Name,
+					Content: resMap,
+				})
+				continue
+			}
 			if tc.Name == ToolNameNotifyProgress && mode != "auto_job" {
 				executedNonTerminalInTurn = true
 				msg := strings.TrimSpace(stringArg(tc.Args, "message"))
@@ -654,12 +853,33 @@ func (a *Agent) runToolLoop(
 					})
 				}
 			} else {
-				traceRes.Result = truncateTraceValue(out, rec.maxFieldChars)
+				traceOut := out
+				if !authoringEnabled && (escalateTarget == nil || escalated) && (tc.Name == "read_job" || tc.Name == "read_tool") {
+					authoringEnabled = true
+					toolsExpanded = true
+					toolDefs = rebuildTools()
+					toolsRecorded = false
+					rules := a.formatAuthoringRules(snap.hasAttachments)
+					enriched := make(map[string]any, len(out)+2)
+					for k, v := range out {
+						enriched[k] = v
+					}
+					enriched["authoring_unlocked"] = true
+					enriched["authoring_rules"] = rules
+					out = enriched
+					traceCopy := make(map[string]any, len(traceOut)+1)
+					for k, v := range traceOut {
+						traceCopy[k] = v
+					}
+					traceCopy["authoring_unlocked"] = true
+					traceOut = traceCopy
+				}
+				traceRes.Result = truncateTraceValue(traceOut, rec.maxFieldChars)
 				if trackHistory {
 					executedHistory = append(executedHistory, handoffToolRecord{
 						Name:   tc.Name,
 						Args:   tc.Args,
-						Result: out,
+						Result: traceOut,
 					})
 				}
 			}
@@ -679,6 +899,7 @@ func (a *Agent) runToolLoop(
 					if r.Action == ReplyActionReact {
 						resMap["reaction"] = r.Reaction
 					}
+					results[pt.idx].Content = resMap
 					step.ToolResults = append(step.ToolResults, TraceToolResult{
 						Name:   pt.tc.Name,
 						Result: resMap,
@@ -689,7 +910,23 @@ func (a *Agent) runToolLoop(
 					}
 				}
 				rec.recordStep(step)
-				return toolLoopResult{reply: *terminalReply, escalated: escalated, fellBack: fellBack}, nil
+				messages = append(messages,
+					llm.Message{
+						Role:        llm.RoleTool,
+						ToolResults: results,
+					},
+					llm.Message{
+						Role: llm.RoleModel,
+						Text: terminalModelSummary(*terminalReply),
+					},
+				)
+				return toolLoopResult{
+					reply:         *terminalReply,
+					messages:      messages,
+					escalated:     escalated,
+					fellBack:      fellBack,
+					toolsExpanded: toolsExpanded,
+				}, nil
 			}
 			for _, pt := range terminals {
 				resMap := map[string]any{

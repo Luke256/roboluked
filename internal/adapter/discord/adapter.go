@@ -42,6 +42,13 @@ type discordSession interface {
 	Close() error
 }
 
+type pendingAmbientBatch struct {
+	lastMsg    *discordgo.Message
+	cleaned    []string
+	channelCtx []core.ChannelContextMessage
+	timer      *time.Timer
+}
+
 // Adapter connects Discord (via discordgo) to the Core Engine as both an input adapter
 // and a FrontendSink output adapter.
 type Adapter struct {
@@ -60,6 +67,9 @@ type Adapter struct {
 	channelContext     *core.ChannelContextBuffer
 	runCtx             context.Context
 	runCancel          context.CancelFunc
+
+	ambientMu      sync.Mutex
+	pendingAmbient map[string]*pendingAmbientBatch
 }
 
 // NewAdapter constructs a production Discord Adapter using the given bot token.
@@ -391,6 +401,15 @@ func (a *Adapter) Start(ctx context.Context) error {
 
 // Close closes the Discord gateway connection gracefully.
 func (a *Adapter) Close() error {
+	a.ambientMu.Lock()
+	for chID, b := range a.pendingAmbient {
+		if b != nil && b.timer != nil {
+			b.timer.Stop()
+		}
+		delete(a.pendingAmbient, chID)
+	}
+	a.ambientMu.Unlock()
+
 	a.mu.Lock()
 	cancel := a.runCancel
 	a.runCancel = nil
@@ -528,6 +547,106 @@ func (a *Adapter) handleMessageCreate(m *discordgo.Message) {
 		}
 	}
 
+	debounceMS := 0
+	if a.cfg != nil {
+		debounceMS = a.cfg.Bot.AmbientDebounceMS
+	}
+	isDebouncedAmbient := debounceMS > 0 &&
+		isAlwaysRespond &&
+		!isMention &&
+		!core.MatchesBotName(cleaned, a.cfg.Bot.Names) &&
+		!core.IsCommand(cleaned) &&
+		len(m.Attachments) == 0
+
+	if isDebouncedAmbient {
+		a.enqueueAmbientMessage(m, cleaned, channelCtx, time.Duration(debounceMS)*time.Millisecond)
+		return
+	}
+
+	// If a non-debounced message arrives on the same channel while an ambient batch is pending,
+	// drain the pending batch first so burst messages are not lost or processed out of order.
+	if pending := a.takePendingAmbient(m.ChannelID); pending != nil {
+		if !core.IsCommand(cleaned) && len(pending.cleaned) > 0 {
+			combined := make([]string, 0, len(pending.cleaned)+1)
+			combined = append(combined, pending.cleaned...)
+			if cleaned != "" {
+				combined = append(combined, cleaned)
+			}
+			cleaned = strings.Join(combined, "\n")
+			if len(pending.channelCtx) > 0 {
+				channelCtx = pending.channelCtx
+			}
+		} else if len(pending.cleaned) > 0 {
+			logicalCh := a.cfg.LookupLogicalChannel("discord", m.ChannelID)
+			if _, recErr := a.engine.RecordUserMessage(a.baseContext(), "discord", logicalCh, strings.Join(pending.cleaned, "\n")); recErr != nil {
+				log.Printf("discord: record drained ambient batch failed: %v", recErr)
+			}
+		}
+	}
+
+	a.dispatchIncomingMessage(m, cleaned, isMention, isAlwaysRespond, channelCtx)
+}
+
+func (a *Adapter) enqueueAmbientMessage(m *discordgo.Message, cleaned string, channelCtx []core.ChannelContextMessage, delay time.Duration) {
+	chID := m.ChannelID
+	a.ambientMu.Lock()
+	if a.pendingAmbient == nil {
+		a.pendingAmbient = make(map[string]*pendingAmbientBatch)
+	}
+	batch, exists := a.pendingAmbient[chID]
+	if !exists || batch == nil {
+		batch = &pendingAmbientBatch{
+			channelCtx: channelCtx,
+		}
+		a.pendingAmbient[chID] = batch
+	} else if batch.timer != nil {
+		batch.timer.Stop()
+	}
+	batch.lastMsg = m
+	if cleaned != "" {
+		batch.cleaned = append(batch.cleaned, cleaned)
+	}
+	targetBatch := batch
+	batch.timer = time.AfterFunc(delay, func() {
+		a.flushAmbientBatch(chID, targetBatch)
+	})
+	a.ambientMu.Unlock()
+}
+
+func (a *Adapter) takePendingAmbient(channelID string) *pendingAmbientBatch {
+	a.ambientMu.Lock()
+	defer a.ambientMu.Unlock()
+	batch, ok := a.pendingAmbient[channelID]
+	if !ok || batch == nil {
+		return nil
+	}
+	if batch.timer != nil {
+		batch.timer.Stop()
+	}
+	delete(a.pendingAmbient, channelID)
+	return batch
+}
+
+func (a *Adapter) flushAmbientBatch(channelID string, target *pendingAmbientBatch) {
+	a.ambientMu.Lock()
+	cur, ok := a.pendingAmbient[channelID]
+	if !ok || cur != target {
+		a.ambientMu.Unlock()
+		return
+	}
+	delete(a.pendingAmbient, channelID)
+	a.ambientMu.Unlock()
+
+	if target == nil || target.lastMsg == nil || len(target.cleaned) == 0 {
+		return
+	}
+	if a.baseContext().Err() != nil {
+		return
+	}
+	a.dispatchIncomingMessage(target.lastMsg, strings.Join(target.cleaned, "\n"), false, true, target.channelCtx)
+}
+
+func (a *Adapter) dispatchIncomingMessage(m *discordgo.Message, cleaned string, isMention, isAlwaysRespond bool, channelCtx []core.ChannelContextMessage) {
 	ctx := a.baseContext()
 	var incomingAtts []core.IncomingAttachment
 	if len(m.Attachments) > 0 {

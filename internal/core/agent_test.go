@@ -757,8 +757,9 @@ func TestAlwaysRespondAmbientChatAndCommandGuard(t *testing.T) {
 	if !strings.Contains(reqs[0].Messages[0].Text, "[常時反応チャンネル / メンション無し]") {
 		t.Errorf("ambient_chat user message should include ambient marker, got: %s", reqs[0].Messages[0].Text)
 	}
-	if strings.Contains(reqs[3].Messages[0].Text, "[常時反応チャンネル / メンション無し]") {
-		t.Errorf("explicitly addressed chat user message must not include ambient marker, got: %s", reqs[3].Messages[0].Text)
+	latestTurn4 := reqs[3].Messages[len(reqs[3].Messages)-1].Text
+	if strings.Contains(latestTurn4, "[常時反応チャンネル / メンション無し]") {
+		t.Errorf("explicitly addressed chat user message must not include ambient marker, got: %s", latestTurn4)
 	}
 }
 
@@ -1085,11 +1086,19 @@ func TestAgentPromptPrefixStableAcrossTurnsAndTime(t *testing.T) {
 	if strings.Contains(reqs[0].SystemPrompt, "2026-12-05") || strings.Contains(reqs[0].SystemPrompt, "直近のタイムライン") {
 		t.Errorf("volatile context leaked into SystemPrompt: %s", reqs[0].SystemPrompt)
 	}
-	if !strings.Contains(reqs[1].Messages[0].Text, "直近のタイムライン") || !strings.Contains(reqs[1].Messages[0].Text, "おはよう！") {
-		t.Errorf("expected timeline in turn 2 user message, got: %s", reqs[1].Messages[0].Text)
+	// Turn 2 (3 minutes later, same channel, switching chat -> ambient_chat) continues the cached session
+	// while keeping SystemPrompt identical and appending a lightweight delta user message with the new timestamp.
+	if len(reqs[1].Messages) != 3 {
+		t.Fatalf("expected turn 2 to continue session across chat -> ambient_chat (3 messages), got %d", len(reqs[1].Messages))
 	}
-	if !strings.Contains(reqs[0].Messages[0].Text, "2026-12-05T11:00:00+09:00") || !strings.Contains(reqs[1].Messages[0].Text, "2026-12-05T11:03:00+09:00") {
-		t.Errorf("expected per-turn timestamps in Messages[0].Text")
+	if reqs[1].Messages[0].Text != reqs[0].Messages[0].Text {
+		t.Errorf("turn 2 Messages[0] must preserve turn 1 prefix byte-for-byte for cache hit")
+	}
+	if reqs[1].Messages[1].Text != "おはよう！" {
+		t.Errorf("expected turn 1 assistant reply in session history, got: %s", reqs[1].Messages[1].Text)
+	}
+	if !strings.Contains(reqs[0].Messages[0].Text, "2026-12-05T11:00:00+09:00") || !strings.Contains(reqs[1].Messages[2].Text, "2026-12-05T11:03:00+09:00") {
+		t.Errorf("expected per-turn timestamps in turn user messages")
 	}
 }
 
@@ -1737,15 +1746,18 @@ func TestPromptAndToolPruningOnEscalationAndAttachments(t *testing.T) {
 	if strings.Contains(fastReq1.SystemPrompt, "## 添付ファイルの扱い") {
 		t.Errorf("fast prompt should omit attachment rules when no active attachments exist")
 	}
-	for _, omitted := range []string{"save_draft", "dry_run", "request_approval", "save_tool_draft", "dry_run_tool", "request_tool_approval", "list_available_secrets", "list_attachments", "read_attachment"} {
+	for _, omitted := range []string{"save_draft", "dry_run", "request_approval", "save_tool_draft", "dry_run_tool", "request_tool_approval", "list_available_secrets", "list_attachments", "read_attachment", "list_jobs", "discard_draft", "query_store", "list_agent_traces", "tool_demo"} {
 		if hasTool(fastReq1.Tools, omitted) {
-			t.Errorf("fast tools should omit %q when pre-escalation and no attachments", omitted)
+			t.Errorf("fast Layer 0 tools should omit %q when pre-escalation and ops not expanded", omitted)
 		}
 	}
-	for _, kept := range []string{"escalate_model", "discard_draft", "list_jobs", "web_search", "tool_demo"} {
+	for _, kept := range []string{"escalate_model", "enable_ops_tools", "web_search", "fetch_url", "save_memory", "create_reminder", "search_messages"} {
 		if !hasTool(fastReq1.Tools, kept) {
-			t.Errorf("fast tools should keep %q", kept)
+			t.Errorf("fast Layer 0 tools should keep %q", kept)
 		}
+	}
+	if !strings.Contains(fastReq1.SystemPrompt, "demo(デモツール)") {
+		t.Errorf("fast Layer 0 prompt should expose compact custom tool index:\n%s", fastReq1.SystemPrompt)
 	}
 
 	if !strings.Contains(strongReq1.SystemPrompt, "## ジョブ作成・編集ルール") ||
@@ -3101,5 +3113,336 @@ func TestAgentAutoJobIncludesCachedChannelContextAcrossRestartAndDeduplicates(t 
 	turnAfterTTL := mock.Requests()[1].Messages[0].Text
 	if strings.Contains(turnAfterTTL, "武蔵小山") || strings.Contains(turnAfterTTL, "三田線の路線図だ") {
 		t.Errorf("expired channel context leaked after TTL:\n%s", turnAfterTTL)
+	}
+}
+
+func TestAgentOnDemandOpsToolsExpansionAndSessionReset(t *testing.T) {
+	cfg := setupTestEnv(t)
+	cfg.LLM.Models = map[string]config.LLMModelConfig{
+		"fast":   {Provider: "gemini", Model: "gemini-3.5-flash-lite"},
+		"strong": {Provider: "gemini", Model: "gemini-helium"},
+	}
+	cfg.LLM.Routes.Chat = "fast"
+	cfg.LLM.Routes.Escalate = "strong"
+	jst, _ := time.LoadLocation("Asia/Tokyo")
+	clock := newFakeClock(time.Date(2026, 12, 29, 18, 0, 0, 0, jst))
+	eng, _ := newTestEngine(t, cfg, WithClock(clock.Now))
+	ctx := context.Background()
+
+	if _, err := eng.Jobs().SaveJob(JobMeta{
+		ID:          "daily_check",
+		Name:        "日次チェック",
+		Description: "毎日のチェック",
+		Status:      JobStatusActive,
+	}); err != nil {
+		t.Fatalf("SaveJob: %v", err)
+	}
+	if _, err := eng.CustomTools().SaveTool(ToolMeta{
+		ID:          "diary_log",
+		Name:        "会話日記",
+		Description: "日記ツール",
+		Status:      ToolStatusActive,
+	}); err != nil {
+		t.Fatalf("SaveTool: %v", err)
+	}
+
+	fastMock := &scriptedLLM{
+		responses: []llm.GenerateResponse{
+			// Turn 1: unlocks Layer 1 ops tools, then calls list_jobs, then replies.
+			{ToolCalls: []llm.ToolCall{{ID: "ops1", Name: ToolNameEnableOpsTools, Args: map[string]any{}}}},
+			{ToolCalls: []llm.ToolCall{{ID: "j1", Name: "list_jobs", Args: map[string]any{}}}},
+			{Text: "日次チェックが稼働中だよ"},
+			// Turn 2: subsequent casual turn must return to lightweight Layer 0 (fresh session).
+			{Text: "りょうかい！"},
+		},
+	}
+	strongMock := &scriptedLLM{}
+	router, err := llm.NewRouter(
+		map[string]llm.ModelTarget{
+			"fast":   {Provider: "gemini", Model: "gemini-3.5-flash-lite", Client: fastMock},
+			"strong": {Provider: "gemini", Model: "gemini-helium", Client: strongMock},
+		},
+		map[string]string{"chat": "fast"},
+		"strong",
+	)
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	ag, err := NewAgentWithRouter(eng, router)
+	if err != nil {
+		t.Fatalf("NewAgentWithRouter: %v", err)
+	}
+	eng.SetAgent(ag)
+
+	hasTool := func(defs []llm.ToolDef, name string) bool {
+		for _, td := range defs {
+			if td.Name == name {
+				return true
+			}
+		}
+		return false
+	}
+
+	r1, err := eng.HandleIncomingMessage(ctx, IncomingMessage{Source: "discord", Channel: "discord_main", Content: "ジョブ一覧見せて", Addressed: true})
+	if err != nil || r1.Action != ReplyActionReply || !strings.Contains(r1.Text, "日次チェック") {
+		t.Fatalf("turn 1 = (%+v, %v)", r1, err)
+	}
+	clock.Advance(20 * time.Second)
+	r2, err := eng.HandleIncomingMessage(ctx, IncomingMessage{Source: "discord", Channel: "discord_main", Content: "ありがとう", Addressed: true})
+	if err != nil || r2.Action != ReplyActionReply {
+		t.Fatalf("turn 2 = (%+v, %v)", r2, err)
+	}
+
+	reqs := fastMock.Requests()
+	if len(reqs) != 4 {
+		t.Fatalf("fast requests = %d, want 4", len(reqs))
+	}
+	// Step 1 of Turn 1: Layer 0 only.
+	if hasTool(reqs[0].Tools, "list_jobs") || hasTool(reqs[0].Tools, "tool_diary_log") || !hasTool(reqs[0].Tools, ToolNameEnableOpsTools) {
+		t.Errorf("turn 1 step 1 should be Layer 0 only, got tools=%v", toolDefNames(reqs[0].Tools))
+	}
+	// Step 2 of Turn 1: Layer 1 unlocked (including tool_diary_log), Layer 2 authoring still excluded.
+	if !hasTool(reqs[1].Tools, "list_jobs") || !hasTool(reqs[1].Tools, "tool_diary_log") || hasTool(reqs[1].Tools, ToolNameEnableOpsTools) {
+		t.Errorf("turn 1 step 2 should unlock Layer 1 ops tools, got tools=%v", toolDefNames(reqs[1].Tools))
+	}
+	if hasTool(reqs[1].Tools, "save_draft") {
+		t.Errorf("enable_ops_tools must not unlock Layer 2 authoring tools on fast profile")
+	}
+	// Tool result of enable_ops_tools must carry detailed Layer 1 guide.
+	opsRes := reqs[1].Messages[len(reqs[1].Messages)-1].ToolResults[0].Content
+	guide, _ := opsRes["guide"].(string)
+	if !strings.Contains(guide, "## 登録済みジョブ (jobs)") || !strings.Contains(guide, "daily_check") {
+		t.Errorf("enable_ops_tools result missing Layer 1 guide: %#v", opsRes)
+	}
+	// Turn 2: back to lightweight Layer 0 fresh session (1 user message, no tool_diary_log).
+	if len(reqs[3].Messages) != 1 || hasTool(reqs[3].Tools, "tool_diary_log") || !hasTool(reqs[3].Tools, ToolNameEnableOpsTools) {
+		t.Errorf("turn 2 after ops expansion should reset to lightweight Layer 0, msgs=%d tools=%v", len(reqs[3].Messages), toolDefNames(reqs[3].Tools))
+	}
+}
+
+func TestAgentAutoJobAuthoringDeferredAutoUnlockAndPrefetch(t *testing.T) {
+	cfg := setupTestEnv(t)
+	cfg.LLM.Models = map[string]config.LLMModelConfig{
+		"fast":        {Provider: "gemini", Model: "gemini-3.5-flash-lite"},
+		"strong_flex": {Provider: "gemini", Model: "gemini-helium", ServiceTier: "flex"},
+		"strong":      {Provider: "gemini", Model: "gemini-helium"},
+	}
+	cfg.LLM.Routes.Chat = "fast"
+	cfg.LLM.Routes.Escalate = "strong"
+	jst, _ := time.LoadLocation("Asia/Tokyo")
+	now := time.Date(2026, 12, 29, 17, 0, 0, 0, jst)
+	eng, _ := newTestEngine(t, cfg, WithClock(func() time.Time { return now }))
+	ctx := context.Background()
+
+	if _, err := eng.Jobs().SaveJob(JobMeta{
+		ID:          "heartbeat",
+		Name:        "自律巡回",
+		Status:      JobStatusActive,
+		ModelProfile: "strong_flex",
+	}); err != nil {
+		t.Fatalf("SaveJob: %v", err)
+	}
+	if _, err := eng.DB().InsertMessage(ctx, db.Message{
+		Role:      "user",
+		Source:    "discord",
+		Channel:   "discord_main",
+		Content:   "prefetched user message xyz",
+		CreatedAt: now.Add(-1 * time.Hour).UTC(),
+	}); err != nil {
+		t.Fatalf("InsertMessage: %v", err)
+	}
+
+	hasTool := func(defs []llm.ToolDef, name string) bool {
+		for _, td := range defs {
+			if td.Name == name {
+				return true
+			}
+		}
+		return false
+	}
+
+	strongMock := &scriptedLLM{
+		responses: []llm.GenerateResponse{
+			// Case 1 (normal run): read_job auto-unlocks Layer 2 authoring for step 2!
+			{ToolCalls: []llm.ToolCall{{ID: "r1", Name: "read_job", Args: map[string]any{"job_id": "heartbeat"}}}},
+			{ToolCalls: []llm.ToolCall{{ID: "s1", Name: ToolNameStaySilent, Args: map[string]any{}}}},
+			// Case 2 (normal run): explicit enable_authoring unlocks Layer 2.
+			{ToolCalls: []llm.ToolCall{{ID: "a1", Name: ToolNameEnableAuthoring, Args: map[string]any{}}}},
+			{ToolCalls: []llm.ToolCall{{ID: "s2", Name: ToolNameStaySilent, Args: map[string]any{}}}},
+			// Case 3 (scheduled authoring slot): EnableAuthoring=true loads Layer 2 from step 1.
+			{ToolCalls: []llm.ToolCall{{ID: "s3", Name: ToolNameStaySilent, Args: map[string]any{}}}},
+		},
+	}
+	router, err := llm.NewRouter(
+		map[string]llm.ModelTarget{
+			"fast":        {Provider: "gemini", Model: "gemini-3.5-flash-lite", Client: &scriptedLLM{}},
+			"strong_flex": {Provider: "gemini", Model: "gemini-helium", ServiceTier: "flex", Client: strongMock},
+			"strong":      {Provider: "gemini", Model: "gemini-helium", Client: strongMock},
+		},
+		map[string]string{"chat": "fast", "auto_job": "fast"},
+		"strong",
+	)
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	ag, err := NewAgentWithRouter(eng, router)
+	if err != nil {
+		t.Fatalf("NewAgentWithRouter: %v", err)
+	}
+
+	job := JobMeta{ID: "heartbeat", Name: "自律巡回", ModelProfile: "strong_flex"}
+
+	// Case 1: Normal run with Prefetch + SkipRecentTimeline + deferred authoring -> read_job auto-unlocks Layer 2.
+	if _, err := ag.RunAutoJob(ctx, job, &ScriptOutput{
+		Notify:  true,
+		Mode:    "agent",
+		Message: "通常巡回",
+		AgentOptions: &AutoJobAgentOptions{
+			EnableAuthoring:    false,
+			SkipRecentTimeline: true,
+			Prefetch: []AutoJobPrefetchSpec{
+				{Tool: "search_messages", Args: map[string]any{"since": "6h", "limit": 20}},
+				{Tool: "save_draft", Args: map[string]any{"job_id": "evil"}}, // must be blocked by whitelist
+			},
+		},
+	}); err != nil {
+		t.Fatalf("RunAutoJob case 1: %v", err)
+	}
+
+	// Case 2: Normal run calling enable_authoring explicitly.
+	if _, err := ag.RunAutoJob(ctx, job, &ScriptOutput{
+		Notify:  true,
+		Mode:    "agent",
+		Message: "新規作成巡回",
+	}); err != nil {
+		t.Fatalf("RunAutoJob case 2: %v", err)
+	}
+
+	// Case 3: Implementation slot with EnableAuthoring=true.
+	if _, err := ag.RunAutoJob(ctx, job, &ScriptOutput{
+		Notify:  true,
+		Mode:    "agent",
+		Message: "週3実装枠",
+		AgentOptions: &AutoJobAgentOptions{
+			EnableAuthoring: true,
+		},
+	}); err != nil {
+		t.Fatalf("RunAutoJob case 3: %v", err)
+	}
+
+	reqs := strongMock.Requests()
+	if len(reqs) != 5 {
+		t.Fatalf("strong requests = %d, want 5", len(reqs))
+	}
+
+	// Case 1 Step 1: Layer 1 ops present, Layer 2 authoring omitted, enable_authoring present, prefetch injected, duplicate timeline skipped.
+	if strings.Contains(reqs[0].SystemPrompt, "## ジョブ作成・編集ルール") {
+		t.Errorf("normal auto_job step 1 should omit Layer 2 authoring rules")
+	}
+	if hasTool(reqs[0].Tools, "save_draft") || !hasTool(reqs[0].Tools, "read_job") || !hasTool(reqs[0].Tools, ToolNameEnableAuthoring) {
+		t.Errorf("normal auto_job step 1 tools mismatch: %v", toolDefNames(reqs[0].Tools))
+	}
+	turn1 := reqs[0].Messages[0].Text
+	if !strings.Contains(turn1, "## 事前取得データ (prefetch)") || !strings.Contains(turn1, "prefetched user message xyz") {
+		t.Errorf("case 1 missing prefetched search_messages output:\n%s", turn1)
+	}
+	if strings.Contains(turn1, "## 直近のタイムライン (messages)") {
+		t.Errorf("case 1 with SkipRecentTimeline=true must omit duplicate timeline:\n%s", turn1)
+	}
+	if strings.Contains(turn1, "save_draft") {
+		t.Errorf("disallowed prefetch tool must be skipped:\n%s", turn1)
+	}
+
+	// Case 1 Step 2 (after read_job): Layer 2 authoring tools & unabridged rules automatically unlocked!
+	if !hasTool(reqs[1].Tools, "save_draft") || !hasTool(reqs[1].Tools, "dry_run") || !hasTool(reqs[1].Tools, "request_approval") || hasTool(reqs[1].Tools, ToolNameEnableAuthoring) {
+		t.Errorf("read_job must auto-unlock Layer 2 authoring tools, got: %v", toolDefNames(reqs[1].Tools))
+	}
+	readRes := reqs[1].Messages[len(reqs[1].Messages)-1].ToolResults[0].Content
+	rulesFromRead, _ := readRes["authoring_rules"].(string)
+	if readRes["authoring_unlocked"] != true || !strings.Contains(rulesFromRead, "## ジョブ作成・編集ルール") || !strings.Contains(rulesFromRead, "roboluke.open_store") {
+		t.Errorf("read_job result must include full authoring_rules on auto-unlock: %#v", readRes)
+	}
+
+	// Case 2 Step 2 (after enable_authoring): Layer 2 authoring unlocked with full rules.
+	if !hasTool(reqs[3].Tools, "save_draft") || !hasTool(reqs[3].Tools, "save_tool_draft") {
+		t.Errorf("enable_authoring must unlock Layer 2 tools, got: %v", toolDefNames(reqs[3].Tools))
+	}
+	authRes := reqs[3].Messages[len(reqs[3].Messages)-1].ToolResults[0].Content
+	rulesFromEnable, _ := authRes["authoring_rules"].(string)
+	if !strings.Contains(rulesFromEnable, "## ジョブ作成・編集ルール") || !strings.Contains(rulesFromEnable, "## カスタムツール (tools) の作成・活用ルール") {
+		t.Errorf("enable_authoring result missing complete authoring_rules")
+	}
+
+	// Case 3 Step 1 (EnableAuthoring=true): full Layer 2 rules & tools loaded upfront.
+	if !strings.Contains(reqs[4].SystemPrompt, "## ジョブ作成・編集ルール") || !hasTool(reqs[4].Tools, "save_draft") || hasTool(reqs[4].Tools, ToolNameEnableAuthoring) {
+		t.Errorf("EnableAuthoring=true must pre-load full Layer 2 rules & tools from step 1")
+	}
+}
+
+func TestAgentChatSessionPreservesCacheAcrossReactSilentModesAndReminders(t *testing.T) {
+	cfg := setupTestEnv(t)
+	jst, _ := time.LoadLocation("Asia/Tokyo")
+	t0 := time.Date(2026, 12, 29, 18, 0, 0, 0, jst)
+	clock := newFakeClock(t0)
+	eng, _ := newTestEngine(t, cfg, WithClock(clock.Now))
+	ctx := context.Background()
+
+	mock := &scriptedLLM{
+		responses: []llm.GenerateResponse{
+			{ToolCalls: []llm.ToolCall{{ID: "c1", Name: ToolNameReactMessage, Args: map[string]any{"reaction": "👍"}}}},
+			{ToolCalls: []llm.ToolCall{{ID: "c2", Name: ToolNameStaySilent, Args: map[string]any{}}}},
+			{Text: "ちゃんと続いてるよ！"},
+		},
+	}
+	ag, err := NewAgent(eng, mock)
+	if err != nil {
+		t.Fatalf("NewAgent: %v", err)
+	}
+	eng.SetAgent(ag)
+
+	// Turn 1: ambient_chat -> react
+	r1, err := eng.HandleIncomingMessage(ctx, IncomingMessage{Source: "discord", Channel: "discord_main", Content: "1つ目", AlwaysRespond: true})
+	if err != nil || r1.Action != ReplyActionReact {
+		t.Fatalf("turn 1 = (%+v, %v)", r1, err)
+	}
+	// Adding a reminder between turns must NOT alter SystemPrompt or bust the cache session!
+	if _, err := eng.CreateReminder(ctx, "買い物", t0.Add(2*time.Hour), PriorityUrgent, "discord_main"); err != nil {
+		t.Fatalf("CreateReminder: %v", err)
+	}
+
+	// Turn 2 (20s later): ambient_chat -> silent (continues session from Turn 1!)
+	clock.Advance(20 * time.Second)
+	r2, err := eng.HandleIncomingMessage(ctx, IncomingMessage{Source: "discord", Channel: "discord_main", Content: "2つ目", AlwaysRespond: true})
+	if err != nil || r2.Action != ReplyActionSilent {
+		t.Fatalf("turn 2 = (%+v, %v)", r2, err)
+	}
+
+	// Turn 3 (20s later): addressed chat -> reply (shares session with ambient_chat!)
+	clock.Advance(20 * time.Second)
+	r3, err := eng.HandleIncomingMessage(ctx, IncomingMessage{Source: "discord", Channel: "discord_main", Content: "相棒 3つ目", Addressed: true, AlwaysRespond: true})
+	if err != nil || r3.Action != ReplyActionReply {
+		t.Fatalf("turn 3 = (%+v, %v)", r3, err)
+	}
+
+	reqs := mock.Requests()
+	if len(reqs) != 3 {
+		t.Fatalf("requests = %d, want 3", len(reqs))
+	}
+	if reqs[0].SystemPrompt != reqs[1].SystemPrompt || reqs[1].SystemPrompt != reqs[2].SystemPrompt {
+		t.Errorf("SystemPrompt must stay byte-identical across react/silent/chat and reminder changes")
+	}
+	// Turn 1 had 1 msg; Turn 2 has [T1 user, T1 model(fc), T1 tool(fr), T1 model(summary), T2 user] = 5 msgs.
+	if len(reqs[1].Messages) != 5 {
+		t.Fatalf("turn 2 after react should continue session with 5 messages, got %d", len(reqs[1].Messages))
+	}
+	if reqs[1].Messages[3].Role != llm.RoleModel || !strings.Contains(reqs[1].Messages[3].Text, "👍") {
+		t.Errorf("expected synthetic model summary after terminal tool response, got %+v", reqs[1].Messages[3])
+	}
+	// Turn 3 continues from Turn 2 (silent) with 9 messages!
+	if len(reqs[2].Messages) != 9 {
+		t.Fatalf("turn 3 after silent should continue session with 9 messages, got %d", len(reqs[2].Messages))
+	}
+	if !strings.Contains(reqs[2].Messages[8].Text, "[継続ターン #3]") || strings.Contains(reqs[2].Messages[8].Text, "[常時反応チャンネル / メンション無し]") {
+		t.Errorf("turn 3 delta malformed: %s", reqs[2].Messages[8].Text)
 	}
 }

@@ -402,15 +402,15 @@ func NewStandardToolRegistry(eng *Engine, httpClient *http.Client, fetchMaxChars
 	// 12. Code-free one-shot reminders (no approval required)
 	reg.Register(llm.ToolDef{
 		Name:        "create_reminder",
-		Description: "Schedule a code-free one-shot notification reminder at a specific time or after a relative duration (no approval required). Use this instead of creating a Python job whenever you just need to notify the user at a future time.",
+		Description: "Schedule a one-shot reminder notification (no approval needed; prefer over Python jobs for simple timed notifications).",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"message":  map[string]any{"type": "string", "description": "Notification message text to deliver at remind_at"},
-				"at":       map[string]any{"type": "string", "description": "Absolute timestamp in RFC3339 (e.g. 2026-12-05T17:00:00+09:00) or local YYYY-MM-DD HH:MM"},
-				"after":    map[string]any{"type": "string", "description": "Relative Go duration from now (e.g. 30m, 2h, 1h30m); mutually exclusive with 'at'"},
-				"priority": map[string]any{"type": "string", "description": "Optional 'urgent' (default, bypasses quiet hours) or 'casual'"},
-				"channel":  map[string]any{"type": "string", "description": "Optional logical notification channel name (defaults to the current conversation's logical channel, or dispatcher default_channel)"},
+				"message":  map[string]any{"type": "string", "description": "Notification text"},
+				"at":       map[string]any{"type": "string", "description": "RFC3339 or local 'YYYY-MM-DD HH:MM'"},
+				"after":    map[string]any{"type": "string", "description": "Relative duration (e.g. 30m, 2h); exclusive with 'at'"},
+				"priority": map[string]any{"type": "string", "description": "'urgent' (default) or 'casual'"},
+				"channel":  map[string]any{"type": "string", "description": "Logical channel name (defaults to current or default channel)"},
 			},
 			"required": []string{"message"},
 		},
@@ -492,20 +492,20 @@ func NewStandardToolRegistry(eng *Engine, httpClient *http.Client, fetchMaxChars
 	// 12b. Historical message search & browsing (read-only over core.db messages)
 	reg.Register(llm.ToolDef{
 		Name:        "search_messages",
-		Description: "Search or browse persisted conversation and notification history in core.db beyond the recent prompt timeline. Omit 'query' to browse messages by time range, source, channel, or role (e.g. reviewing older user messages in discord_listen or traq). Use 'around_id' to read surrounding context for a specific message ID.",
+		Description: "Search or browse persisted conversation/notification history in core.db. Omit 'query' to browse by time/source/channel/role; use 'around_id' for surrounding context.",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"query":     map[string]any{"type": "string", "description": "Optional space-separated AND substring keywords (omit to list messages without keyword filtering)"},
-				"source":    map[string]any{"type": "string", "description": "Optional source filter: 'discord', 'traq', 'web', 'job', or 'reminder'"},
-				"channel":   map[string]any{"type": "string", "description": "Optional logical channel name (e.g. 'discord_main', 'discord_listen', 'traq_playground')"},
-				"role":      map[string]any{"type": "string", "description": "Optional role filter: 'user', 'assistant', or 'job_notification'"},
-				"since":     map[string]any{"type": "string", "description": "Optional lower time bound: RFC3339, local 'YYYY-MM-DD HH:MM', 'YYYY-MM-DD', or relative duration like '6h', '24h', '7d', '2w'"},
-				"until":     map[string]any{"type": "string", "description": "Optional upper time bound in the same formats as 'since'"},
-				"before_id": map[string]any{"type": "integer", "description": "Optional pagination cursor: return messages older than this message ID"},
-				"after_id":  map[string]any{"type": "integer", "description": "Optional pagination cursor: return messages newer than this message ID (scans forward)"},
-				"around_id": map[string]any{"type": "integer", "description": "Optional message ID to retrieve surrounding messages before and after it (cannot be combined with query/since/until/role/before_id/after_id)"},
-				"limit":     map[string]any{"type": "integer", "description": "Max messages to return (default 30, or 11 with around_id; max 100)"},
+				"query":     map[string]any{"type": "string", "description": "Space-separated AND keywords"},
+				"source":    map[string]any{"type": "string", "description": "'discord'|'traq'|'web'|'job'|'reminder'"},
+				"channel":   map[string]any{"type": "string", "description": "Logical channel name"},
+				"role":      map[string]any{"type": "string", "description": "'user'|'assistant'|'job_notification'"},
+				"since":     map[string]any{"type": "string", "description": "Lower bound: RFC3339, 'YYYY-MM-DD[ HH:MM]', or relative ('6h','7d','2w')"},
+				"until":     map[string]any{"type": "string", "description": "Upper bound (same format as 'since')"},
+				"before_id": map[string]any{"type": "integer", "description": "Pagination cursor: id < before_id"},
+				"after_id":  map[string]any{"type": "integer", "description": "Pagination cursor: id > after_id"},
+				"around_id": map[string]any{"type": "integer", "description": "Return messages around this ID (exclusive with query/since/until/role/before_id/after_id)"},
+				"limit":     map[string]any{"type": "integer", "description": "Max results (default 30, around_id 11, max 100)"},
 			},
 		},
 	}, func(ctx context.Context, args map[string]any) (map[string]any, error) {
