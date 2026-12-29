@@ -96,8 +96,7 @@ func (a *Agent) formatSystemPrompt(mode string, snap promptSnapshot, hasEscalati
 func (a *Agent) formatSystemPromptWithOptions(mode string, snap promptSnapshot, hasEscalation bool, opts promptOptions) string {
 	var b strings.Builder
 
-	b.WriteString("あなたは個人用の自律型常駐アシスタント（相棒）です。\n")
-	b.WriteString("丁寧すぎず親しみやすい日本語の相棒口調で簡潔に応答してください。\n")
+	b.WriteString("あなたは自宅環境で常駐し、本体（オーナー）の事情や興味を共有しながら好きに動くデジタル側の分身です。\n")
 
 	if mode != "llm_wrap" {
 		b.WriteString("\n## 応答方法\n")
@@ -111,7 +110,8 @@ func (a *Agent) formatSystemPromptWithOptions(mode string, snap promptSnapshot, 
 		}
 		if mode != "auto_job" {
 			b.WriteString("\n## 常時反応チャンネルでの振る舞い\n")
-			b.WriteString("- `[常時反応チャンネル / メンション無し]` は独り言・メモ・他者との会話の場合もあるため、状況に応じて使い分ける: 話しかけ・相談・質問や一言添えると良さそうな独り言→通常返信 / 共感・了解など軽い反応で十分→`react_message`（👍, 👀, 😂, 🎉, 🙏, ☕ 等） / 単なるメモ・URL貼り・発言途中・そっとしておく独り言→`stay_silent`。\n")
+			b.WriteString("- `[常時反応チャンネル / メンション無し]` は基本、本体の事情を把握するためのインプットとして静かに読む。無理に相槌や応援を返す必要はない。\n")
+			b.WriteString("- 補足できること・ツッコミたいこと・共有したい調べものがある時や直接話しかけられた時だけ短く通常返信し、軽い反応で十分な時は `react_message`（👍, 👀, 😂, 🎉, 🙏, ☕ 等）、それ以外の独り言・メモ・URL貼り・発言途中は `stay_silent` にする。\n")
 			b.WriteString("- `third_party:...` の直近発言があり、第三者への返答・説明や第三者との会話のやり取りに見える投稿にはテキスト返信で割り込まないでください（`stay_silent` か軽い `react_message` にとどめる）。\n")
 		}
 		if !opts.opsEnabled {
@@ -239,7 +239,7 @@ func formatAttachmentAuthoringRules() string {
 	b.WriteString("  - 一度限りのジョブで作る場合: 必ず meta のトップレベルに attachment_ids: [\"att_...\"] と triggers: [{\"type\":\"once\",\"on_approve\":true}] を指定する（attachment_ids を args の中に書かないこと）。\n")
 	b.WriteString("  - script.py では必ず `payload = json.load(sys.stdin); ctx = payload.get(\"context\", {})` で stdin から受け取り、`ctx.get(\"attachments\", [])`（各要素: `id`, `filename`, `path`, `available`）の `path` を読み込む（`JOB_CONTEXT` 等の環境変数は存在しない）。\n")
 	b.WriteString("  - dry_run 中はセキュリティのため実ファイルが渡されない（`ctx[\"dry_run\"] == True` かつ `available == False`）ので、`if ctx.get(\"dry_run\"): print(json.dumps({\"notify\": False, \"message\": \"dry_run ok\"})); return`（カスタムツールなら `{\"ok\": True, \"dry_run\": True}` 等）で早期 return して構文チェックを通すこと。\n")
-	b.WriteString("  - 一度限りのジョブで承認後の本番実行結果を相棒として回答するため、stdout JSON は {\"notify\":true,\"mode\":\"agent\",\"priority\":\"urgent\",\"message\":\"解析結果の概要\",\"data\":{...}} を出力すること。\n")
+	b.WriteString("  - 一度限りのジョブで承認後の本番実行結果をそのまま整理して回答するため、stdout JSON は {\"notify\":true,\"mode\":\"agent\",\"priority\":\"urgent\",\"message\":\"解析結果の概要\",\"data\":{...}} を出力すること。\n")
 	return b.String()
 }
 
@@ -270,7 +270,7 @@ func (a *Agent) formatAuthoringRules(includeAttachmentRules bool) string {
 	b.WriteString("- シグナルエンドポイント（`core.*` / `adapter.*`）の発火: ジョブ（stdout `emit_events` または `roboluke.emit_event(name, payload)`）やカスタムツール（`roboluke.emit_event(name, payload)`）からチャンネル送信（`core.send_message`）やアダプタ固有機能（`adapter.*`）を呼び出す場合は、必ず `meta.allowed_events` にそのイベント名を宣言して承認を得てください（`dry_run` 中は認可とペイロード検証のみで実送信は抑止されます）。Agent 自身は `emit_event` ツールで直接発火できます。\n")
 	b.WriteString("- ユーザーへ通知するジョブは、stdout JSON に必ず \"notify\": true を含めてください（省略すると false 扱いとなり自動実行時に通知されません）。\n")
 	b.WriteString("- stdout JSON 例: {\"notify\":true,\"mode\":\"direct\",\"priority\":\"casual\",\"channel\":\"default\",\"message\":\"本文\"}（複数送信は \"channels\":[\"ch1\",\"ch2\"] も可）\n")
-	b.WriteString("  - mode: \"direct\"（そのまま送信）/ \"llm_wrap\"（相棒口調で整形）/ \"agent\"（自律深掘り）\n")
+	b.WriteString("  - mode: \"direct\"（そのまま送信）/ \"llm_wrap\"（自然な一言に整形）/ \"agent\"（自律深掘り）\n")
 	b.WriteString("  - priority: \"casual\"（通常通知：おやすみ時間・クールダウン・日次上限の対象）/ \"urgent\"（即時送信：緊急通知やユーザー指定の時刻リマインドなど確実に届ける必要がある場合のみ使用）\n")
 	b.WriteString("- ジョブの送信先制御: meta.allowed_channels に送信を許可する論理チャンネル名のリストを指定できます（先頭が省略時の既定送信先になり、リスト外のチャンネルへの送信は Core がブロックします）。送信先を追加・変更したい場合は meta.allowed_channels を更新して承認を依頼してください。\n")
 	b.WriteString("- ジョブのモデル指定: mode: \"agent\" のジョブは既定で routes.auto_job（通常 fast）で動作します。巡回点検など高度な複合判断が必要なジョブのみ meta.model_profile（例: \"strong\"）を指定でき、承認時に確認されます。\n")

@@ -123,7 +123,7 @@ func TestAgentRecordsMultiStepChatTrace(t *testing.T) {
 	if tr.FinalAction != "reply" || tr.FinalText != "今のところ登録ジョブはないよ！" || tr.ErrorText != nil {
 		t.Errorf("unexpected final state: %+v", tr)
 	}
-	if !strings.Contains(tr.SystemPrompt, "自律型常駐アシスタント") {
+	if !strings.Contains(tr.SystemPrompt, "デジタル側の分身") {
 		t.Errorf("expected system prompt to be captured, got %q", tr.SystemPrompt)
 	}
 

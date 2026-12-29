@@ -523,7 +523,7 @@ func (a *Agent) WrapJobData(ctx context.Context, job JobMeta, out *ScriptOutput)
 		}
 	}
 	var prompt strings.Builder
-	fmt.Fprintf(&prompt, "ジョブ「%s」(%s)の結果を、親しみやすい相棒口調の簡潔な一言に整形してください（JSONではなく通常の本文のみ出力）。\n", jobDisplayName(job), job.ID)
+	fmt.Fprintf(&prompt, "ジョブ「%s」(%s)の結果を、簡潔な一言に整形してください（JSONではなく通常の本文のみ出力）。\n", jobDisplayName(job), job.ID)
 	if out != nil && out.Message != "" {
 		fmt.Fprintf(&prompt, "元メッセージ: %s\n", out.Message)
 	}

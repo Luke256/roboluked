@@ -63,7 +63,7 @@ func responseActionToolsForMode(mode string) []llm.ToolDef {
 			"properties": map[string]any{
 				"message": map[string]any{
 					"type":        "string",
-					"description": "Short companion-tone status message (1 sentence) telling the user what you are about to do.",
+					"description": "Short status message (1 sentence) telling the user what you are about to do.",
 				},
 			},
 			"required": []string{"message"},
